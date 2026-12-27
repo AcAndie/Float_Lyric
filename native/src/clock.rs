@@ -355,16 +355,17 @@ impl MediaClock {
             self.anchor = Instant::now();
             self.drift_rate_mult = 1.0;
             self.drift_until = None;
-        } else if abs_drift > 0.045 {
-            // Monotonic PLL smooth catch-up: keep `base_pos = cur` (ZERO visual jump or rewind!)
-            // and gently nudge effective playback speed (`0.42x..1.65x`) to absorb `delta` smoothly.
+        } else if abs_drift > 0.12 {
+            // Ultra-gentle monotonic PLL catch-up: ignores minor 50-110ms SMTC/YouTube heartbeat
+            // transport jitter and gently nudges speed within `0.84x..1.18x` so kinetic words
+            // NEVER visibly brake or surge on heartbeats!
             let now = Instant::now();
             self.base_pos = cur;
             self.anchor = now;
             let rate = self.playback_rate.max(0.25);
-            let absorb_window = (0.45 + abs_drift * 0.35).clamp(0.45, 0.90);
-            let mult = (1.0 + delta / (absorb_window * rate)).clamp(0.42, 1.65);
-            let actual_dur = (delta / ((mult - 1.0) * rate)).clamp(0.15, 1.25);
+            let absorb_window = (0.75 + abs_drift * 0.65).clamp(0.75, 1.50);
+            let mult = (1.0 + delta / (absorb_window * rate)).clamp(0.84, 1.18);
+            let actual_dur = (delta / ((mult - 1.0) * rate)).clamp(0.20, 2.20);
             self.drift_rate_mult = mult;
             self.drift_until = Some(now + Duration::from_secs_f64(actual_dur));
         }

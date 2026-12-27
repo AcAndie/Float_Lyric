@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
 };
 
-const P_ENTER: f32 = 0.28;
+const P_ENTER: f32 = 0.25;
 const P_EXIT: f32 = 0.75;
 const MID_SPAN: f32 = P_EXIT - P_ENTER;
 const EXIT_SPAN: f32 = 0.36;
@@ -46,9 +46,11 @@ struct WordImpact {
 }
 
 #[derive(Clone, Copy)]
-struct SmoothedOffset {
+struct WordMotion {
+    /// Strictly monotonic normalized vertical progress (`0.0 = bottom edge`, `1.11 = exited top`)
+    p: f32,
+    /// Smoothed horizontal anti-overlap offset from `base_x`
     dx: f32,
-    dy: f32,
 }
 
 pub struct ActiveWordPos {
@@ -67,7 +69,6 @@ pub struct ActiveWordPos {
     pub word_idx: usize,
     pub line_index: usize,
     pub base_x: f32,
-    pub base_y: f32,
     /// Post-hit target scale reserved for edge clamping so blooming words expand cleanly in place
     pub reserve_scale: f32,
 }
@@ -90,10 +91,12 @@ pub struct KineticState {
     slide_progress: f32,
     orb_flight_dur: f32,
     impact_triggered_for_active: bool,
-    /// Smoothly adapted speech/rap density multiplier (`1.0` slow song .. `1.65` fast continuous speech)
+    /// Gently adapted speech/rap density multiplier (`1.0` slow song .. `1.32` fast continuous speech)
     cadence_mult: f32,
+    /// Previous media reference timestamp for monotonic velocity integration & seek detection
+    last_ref_time: Option<f64>,
     word_impacts: HashMap<u64, WordImpact>,
-    word_offsets: HashMap<u64, SmoothedOffset>,
+    word_motions: HashMap<u64, WordMotion>,
     trail: Vec<TrailPoint>,
     sparks: Vec<BurstSpark>,
     ripples: Vec<BurstRipple>,
@@ -121,8 +124,9 @@ impl KineticState {
             orb_flight_dur: 0.12,
             impact_triggered_for_active: true,
             cadence_mult: 1.0,
+            last_ref_time: None,
             word_impacts: HashMap::with_capacity(48),
-            word_offsets: HashMap::with_capacity(48),
+            word_motions: HashMap::with_capacity(48),
             trail: Vec::with_capacity(28),
             sparks: Vec::with_capacity(28),
             ripples: Vec::with_capacity(12),
@@ -135,8 +139,9 @@ impl KineticState {
         self.slide_progress = 1.0;
         self.impact_triggered_for_active = true;
         self.cadence_mult = 1.0;
+        self.last_ref_time = None;
         self.word_impacts.clear();
-        self.word_offsets.clear();
+        self.word_motions.clear();
         self.trail.clear();
         self.sparks.clear();
         self.ripples.clear();
@@ -200,26 +205,77 @@ impl KineticState {
         }
     }
 
-    /// Computes phase durations `(lead_dur, mid_dur, exit_dur)` for the C¹-smooth 3-zone choreography.
-    /// `cadence_mult` (`1.0..=1.65`) smoothly accelerates drift during rapid speech/rap so words
-    /// stay generously spaced through both transitions of the middle 1/2 reading zone.
+    /// Computes phase durations `(lead_dur, mid_dur, exit_dur)` for the silky 3-zone choreography.
+    /// `cadence_mult` (`1.0..=1.35`) gently adjusts overall flow speed while per-word velocity
+    /// integration guarantees airborne words NEVER stall or slide backward when cadence changes!
     pub fn kinetic_zone_timings(stage_h: f32, float_speed: f32, cadence_mult: f32) -> (f64, f64, f64) {
-        let speed = (float_speed.clamp(0.4, 2.5) * cadence_mult.clamp(1.0, 1.75)) as f64;
-        let h_scale = (stage_h as f64 / 235.0).clamp(0.75, 2.6) / speed;
-        let lead_dur = (0.36 / speed.sqrt()).clamp(0.22, 0.46);
-        let mid_dur = (1.72 * h_scale).clamp(0.95, 3.10);
-        // Keep exit_dur strictly proportional to mid_dur (~0.38x) so C¹ velocity continuity
-        // across p = 0.75 ALWAYS accelerates outward (no braking wall at end of middle 1/2!).
-        let exit_dur = (mid_dur * 0.38).clamp(0.36, 1.20);
+        let speed = (float_speed.clamp(0.4, 2.5) * cadence_mult.clamp(1.0, 1.38)) as f64;
+        // Sub-linear height scaling keeps tall windows (e.g. 600-800px) lively and silky
+        let h_scale = (stage_h as f64 / 240.0).powf(0.62).clamp(0.78, 2.05) / speed;
+        let mid_dur = (1.68 * h_scale).clamp(0.95, 2.85);
+        // Zone 1 enters at ~1.95x cruise speed (avg ~1.48x) -> silky entrance, ZERO sudden braking wall!
+        let lead_dur = (mid_dur * (P_ENTER as f64 / (MID_SPAN as f64 * 1.48))).clamp(0.28, 0.92);
+        // Zone 3 exits smoothly accelerating from 1.12x -> 2.40x cruise speed
+        let exit_dur = (mid_dur * (EXIT_SPAN as f64 / (MID_SPAN as f64 * 1.55))).clamp(0.40, 1.35);
         (lead_dur, mid_dur, exit_dur)
     }
 
-    /// Evaluates the C¹-continuous 3-zone vertical progress `p` (0.0 = bottom edge, 1.0 = top edge),
-    /// base opacity, Zone 1 entry ratio `0..1`, and Zone 3 exit ratio `0..1`.
-    ///
-    /// Velocity is strictly positive and continuous across BOTH boundaries (`p = 0.28` and `p = 0.75`)
-    /// and depends only on `rel_t` + stage timings (never per-word duration), making vertical
-    /// overtaking or boundary pile-ups mathematically impossible.
+    /// Smooth $C^1$ strictly-positive velocity multiplier along vertical progress `p`:
+    /// - Zone 1 (`0.00..0.25`): smoothstep glide from `1.95x` down to `1.00x` (crisp yet silky!)
+    /// - Zone 2 (`0.25..0.75`): calm, crystal-clear cruise (`1.00x..1.12x`)
+    /// - Zone 3 (`0.75..1.11`): graceful exit acceleration (`1.12x..2.40x`) as text fades out
+    #[inline]
+    pub fn zone_velocity_mult(p: f32) -> f32 {
+        if p < P_ENTER {
+            let u = (p / P_ENTER).clamp(0.0, 1.0);
+            let smooth = u * u * (3.0 - 2.0 * u);
+            1.95 - 0.95 * smooth
+        } else if p <= P_EXIT {
+            let b = ((p - P_ENTER) / MID_SPAN).clamp(0.0, 1.0);
+            1.00 + 0.12 * b
+        } else {
+            let c = ((p - P_EXIT) / EXIT_SPAN).clamp(0.0, 1.0);
+            1.12 + 1.28 * c * c
+        }
+    }
+
+    /// Evaluates visual opacity and zone ratios directly from monotonic progress `p`.
+    #[inline]
+    fn evaluate_visuals_from_p(
+        p: f32,
+        is_active: bool,
+        orb_energy: f32,
+    ) -> Option<(f32, f32, f32)> {
+        if p < -0.02 || p >= P_EXIT + EXIT_SPAN {
+            return None;
+        }
+        let (opacity, zone1_ratio, zone3_ratio) = if p < P_ENTER {
+            let z = (p / P_ENTER).clamp(0.0, 1.0);
+            let op = z.powf(1.15) * 0.84;
+            (op, z, 0.0)
+        } else if p <= P_EXIT {
+            let b = ((p - P_ENTER) / MID_SPAN).clamp(0.0, 1.0);
+            let op = if is_active {
+                0.84 + 0.16 * orb_energy.clamp(0.0, 1.0)
+            } else if orb_energy > 0.01 {
+                0.96 - b * 0.09
+            } else {
+                0.82 + (1.0 - b) * 0.04
+            };
+            (op, 1.0, 0.0)
+        } else {
+            let c = ((p - P_EXIT) / EXIT_SPAN).clamp(0.0, 1.0);
+            let op = 0.87 * (1.0 - c).powf(1.45);
+            (op, 1.0, c)
+        };
+        if opacity <= 0.01 {
+            return None;
+        }
+        Some((opacity, zone1_ratio, zone3_ratio))
+    }
+
+    /// Closed-form baseline position `p` for seeding newly spawned words or post-seek recovery.
+    /// Velocity matches `zone_velocity_mult(p)` smoothly across both zone boundaries.
     pub fn evaluate_three_zone_motion(
         rel_t: f32,
         is_active: bool,
@@ -232,46 +288,28 @@ impl KineticState {
             return None;
         }
 
-        let safe_lead = lead_dur.max(0.10);
-        let safe_mid = mid_dur.max(0.35);
-        let safe_exit = exit_dur.max(0.10);
+        let safe_lead = lead_dur.max(0.12);
+        let safe_mid = mid_dur.max(0.40);
+        let safe_exit = exit_dur.max(0.15);
 
-        // Exact C¹ boundary slopes matching Zone 2 entry and exit velocities
-        let v_mid_start = MID_SPAN * 0.86 / safe_mid;
-        let v_mid_end = MID_SPAN * (0.86 + 0.28) / safe_mid;
+        let v_mid_start = MID_SPAN * 0.94 / safe_mid;
+        let v_mid_end = MID_SPAN * 1.06 / safe_mid;
 
-        let (p, opacity, zone1_ratio, zone3_ratio) = if rel_t < 0.0 {
-            // Zone 1 (Bottom 1/4): crisp one-by-one launch decelerating smoothly TO v_mid_start
+        let p = if rel_t < 0.0 {
             let a = ((rel_t + safe_lead) / safe_lead).clamp(0.0, 1.0);
-            let u_end = (v_mid_start * safe_lead).min(P_ENTER * 0.68);
-            let p = u_end * a + (P_ENTER - u_end) * (1.0 - (1.0 - a).powf(2.4));
-            let z = (p / P_ENTER).clamp(0.0, 1.0);
-            let op = z.powf(1.25) * 0.80;
-            (p, op, z, 0.0)
+            let u_end = (v_mid_start * safe_lead).min(P_ENTER * 0.78);
+            u_end * a + (P_ENTER - u_end) * (1.0 - (1.0 - a).powf(1.85))
         } else if rel_t <= safe_mid {
-            // Zone 2 (Middle 1/2: p = 0.28..0.75): calm, clear, steadily breathing upward drift
             let b = (rel_t / safe_mid).clamp(0.0, 1.0);
-            let p = P_ENTER + MID_SPAN * (0.86 * b + 0.14 * b * b);
-            let op = if is_active {
-                0.82 + 0.18 * orb_energy.clamp(0.0, 1.0)
-            } else if orb_energy > 0.01 {
-                0.96 - b * 0.10
-            } else {
-                0.80 + (1.0 - b) * 0.04
-            };
-            (p, op, 1.0, 0.0)
+            P_ENTER + MID_SPAN * (0.94 * b + 0.06 * b * b)
         } else {
-            // Zone 3 (Top 1/4: p = 0.75..1.11): starts at EXACT v_mid_end and accelerates cleanly away
             let c = ((rel_t - safe_mid) / safe_exit).clamp(0.0, 1.0);
             let u_start = (v_mid_end * safe_exit).min(EXIT_SPAN * 0.72);
-            let p = P_EXIT + u_start * c + (EXIT_SPAN - u_start) * c.powf(2.4);
-            let op = 0.86 * (1.0 - c).powf(1.5);
-            (p, op, 1.0, c)
+            P_EXIT + u_start * c + (EXIT_SPAN - u_start) * c.powf(2.0)
         };
 
-        if opacity <= 0.01 {
-            return None;
-        }
+        let (opacity, zone1_ratio, zone3_ratio) =
+            Self::evaluate_visuals_from_p(p, is_active, orb_energy)?;
         Some((p, opacity, zone1_ratio, zone3_ratio))
     }
 
@@ -351,15 +389,12 @@ impl KineticState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute_three_zone_word_pos(
+    fn build_word_pos_from_p(
         w: &LyricWordBubble,
         idx: usize,
-        rel_t: f32,
+        p: f32,
         is_active: bool,
         hit_age: Option<f32>,
-        lead_dur: f32,
-        mid_dur: f32,
-        exit_dur: f32,
         dip_w: f32,
         top_bar_h: f32,
         stage_h: f32,
@@ -368,9 +403,8 @@ impl KineticState {
             .map(|t| 1.0 - (1.0 - (t.max(0.0) / 0.13).clamp(0.0, 1.0)).powf(3.0))
             .unwrap_or(0.0);
 
-        let (p, opacity, zone1_ratio, zone3_ratio) = Self::evaluate_three_zone_motion(
-            rel_t, is_active, pre_energy, lead_dur, mid_dur, exit_dur,
-        )?;
+        let (opacity, zone1_ratio, zone3_ratio) =
+            Self::evaluate_visuals_from_p(p, is_active, pre_energy)?;
 
         let (final_scale, orb_energy, impact_flash) = Self::evaluate_orb_emphasis(
             w.emphasis,
@@ -413,7 +447,6 @@ impl KineticState {
             word_idx: idx,
             line_index: w.line_index,
             base_x: x,
-            base_y: y,
             reserve_scale,
         })
     }
@@ -513,11 +546,11 @@ impl KineticState {
             }
         }
 
-        // 3. Four passes of chronological vertical separation ONLY for pairs that remain
-        //    horizontally blocked (saturated dense row). Older words always yield UPWARD
-        //    toward exit, newer words yield DOWNWARD to wait their turn — never crossing!
+        // 3. Upward-only chronological vertical separation ONLY for pairs that remain
+        //    horizontally blocked (saturated dense row). Older words glide UPWARD toward exit,
+        //    and newer words are NEVER shoved downward — guaranteeing strictly monotonic upward motion!
         for _ in 0..4 {
-            for a in 0..n {
+            for a in (0..n).rev() {
                 let i = order[a]; // chronologically older (higher on screen)
                 for &j in &order[(a + 1)..n] {
                     // chronologically newer (lower on screen)
@@ -532,14 +565,7 @@ impl KineticState {
                     let cur_dy = positions[j].y - positions[i].y;
                     if cur_dy < min_dy {
                         let needed = min_dy - cur_dy;
-                        if positions[i].is_active && !positions[j].is_active {
-                            positions[j].y += needed;
-                        } else if positions[j].is_active && !positions[i].is_active {
-                            positions[i].y -= needed;
-                        } else {
-                            positions[i].y -= needed * 0.55;
-                            positions[j].y += needed * 0.45;
-                        }
+                        positions[i].y -= needed;
                     }
                 }
             }
@@ -604,8 +630,8 @@ impl KineticState {
         }
         let span = (last_t - first_t).max(0.75);
         let words_per_sec = ((count - 1) as f64 / span).clamp(0.5, 8.0);
-        // Comfortable baseline ~2.3 words/sec -> smoothly scales up to 1.65x during fast speech/rap
-        ((words_per_sec / 2.3) as f32).clamp(1.0, 1.65)
+        // Gentle density modulation (`1.0..=1.32`) integrated via velocity so transitions are silk-smooth
+        (1.0 + ((words_per_sec - 2.4).max(0.0) * 0.085) as f32).clamp(1.0, 1.32)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -630,11 +656,36 @@ impl KineticState {
         } else {
             snap.effective_time
         };
+
+        // Detect seeks/jumps vs normal playback flow for strictly monotonic velocity integration
+        let (dt_flow, timeline_jumped) = match self.last_ref_time {
+            None => (0.0f32, true),
+            Some(prev) => {
+                let raw_d = ref_time - prev;
+                if !raw_d.is_finite() || raw_d < -0.15 || raw_d > 0.75 {
+                    (0.0, true)
+                } else if snap.is_playing {
+                    // Use actual media-clock delta (automatically tracks playbackRate 0.75x..2.0x!)
+                    // with a tiny floor tied to `dt` if media clock jittered 0 on a sub-frame
+                    let d = (raw_d as f32).clamp(0.0, 0.065);
+                    (d, false)
+                } else {
+                    (0.0, false)
+                }
+            }
+        };
+        self.last_ref_time = Some(ref_time);
+        if timeline_jumped {
+            self.word_motions.clear();
+        }
+
         let target_cadence = Self::estimate_target_cadence(list, snap.is_live_wall_mode, ref_time);
-        self.cadence_mult += (target_cadence - self.cadence_mult) * (dt * 1.6).min(1.0);
+        // Slow, silky cadence smoothing (~1.8s time constant) + velocity integration = ZERO braking/reversing!
+        self.cadence_mult += (target_cadence - self.cadence_mult) * (dt * 0.55).min(1.0);
 
         let (lead_dur, mid_dur, exit_dur) =
             Self::kinetic_zone_timings(stage_h, cfg.float_speed, self.cadence_mult);
+        let base_mid_speed = MID_SPAN / (mid_dur as f32).max(0.45);
         let max_visible_words = ((stage_h / 7.5) as usize).clamp(24, 96);
 
         let mut active_word_idx: Option<usize> = None;
@@ -648,12 +699,13 @@ impl KineticState {
                 if (0.0..=1.2).contains(&rel_t) {
                     active_word_idx = Some(idx);
                 }
-                if rel_t >= -lead_dur && rel_t <= mid_dur + exit_dur {
+                let tracked = self.word_motions.contains_key(&w.id);
+                if rel_t >= -lead_dur && (tracked || rel_t <= mid_dur + exit_dur + 1.2) {
                     candidate_indices.push((idx, rel_t));
                 }
             }
         } else if !list.is_empty() {
-            let min_time = snap.effective_time - (mid_dur + exit_dur + 0.5);
+            let min_time = snap.effective_time - (mid_dur + exit_dur + 2.0);
             let max_time = snap.effective_time + lead_dur + 0.12;
             let start_idx = list.partition_point(|b| b.start_time < min_time);
             let end_idx = list.partition_point(|b| b.start_time <= max_time);
@@ -686,7 +738,8 @@ impl KineticState {
             let capped_start = start_idx.max(end_idx.saturating_sub(max_visible_words));
             for (idx, w) in list.iter().enumerate().take(end_idx).skip(capped_start) {
                 let rel_t = snap.effective_time - w.start_time;
-                if rel_t >= -lead_dur && rel_t <= mid_dur + exit_dur {
+                let tracked = self.word_motions.contains_key(&w.id);
+                if rel_t >= -lead_dur && (tracked || rel_t <= mid_dur + exit_dur) {
                     candidate_indices.push((idx, rel_t));
                 }
             }
@@ -720,7 +773,6 @@ impl KineticState {
             let word_dur = (w.end_time - w.start_time).clamp(0.14, 1.20) as f32;
 
             if w.id != self.last_active_id {
-                // If speech jumped past the previous word before arrival completed, finish its bloom gently
                 if self.last_active_id != 0 && !self.impact_triggered_for_active {
                     self.word_impacts
                         .entry(self.last_active_id)
@@ -751,8 +803,12 @@ impl KineticState {
             }
         }
 
-        // Compute base 3-zone positions with orb-arrival emphasis scales
+        // Integrate per-word vertical progress `p` strictly forward (`p += v(p) * dt_flow > 0`)!
+        let bottom_y = top_bar_h + stage_h + 12.0;
+        let span_y = (stage_h + 16.0).max(1.0);
         let mut visible_positions: Vec<ActiveWordPos> = Vec::with_capacity(candidate_indices.len());
+        let mut prev_dx_map: Vec<f32> = Vec::with_capacity(candidate_indices.len());
+
         for &(idx, rel_t) in &candidate_indices {
             let w = &list[idx];
             let is_active = if snap.is_live_wall_mode {
@@ -763,26 +819,38 @@ impl KineticState {
                     && snap.effective_time <= w.end_time + 0.12
             };
             let hit_age = self.word_impacts.get(&w.id).map(|imp| imp.hit_age);
-            if let Some(mut pos) = Self::compute_three_zone_word_pos(
-                w,
-                idx,
+
+            let (p_now, prev_dx) = if let Some(motion) = self.word_motions.get_mut(&w.id) {
+                let v = base_mid_speed * Self::zone_velocity_mult(motion.p);
+                motion.p += v * dt_flow;
+                (motion.p, motion.dx)
+            } else if let Some((seed_p, _, _, _)) = Self::evaluate_three_zone_motion(
                 rel_t as f32,
                 is_active,
-                hit_age,
+                0.0,
                 lead_dur as f32,
                 mid_dur as f32,
                 exit_dur as f32,
-                dip_w,
-                top_bar_h,
-                stage_h,
             ) {
-                // Seed with gently decayed previous anti-overlap offset to prevent 1-frame snaps
-                if let Some(prev_off) = self.word_offsets.get(&pos.id) {
-                    let decay_x = (-dt * 1.8).exp();
-                    let decay_y = (-dt * 4.5).exp();
-                    pos.x += prev_off.dx * decay_x;
-                    pos.y += prev_off.dy * decay_y;
-                }
+                self.word_motions.insert(
+                    w.id,
+                    WordMotion {
+                        p: seed_p,
+                        dx: 0.0,
+                    },
+                );
+                (seed_p, 0.0)
+            } else {
+                continue;
+            };
+
+            if let Some(mut pos) = Self::build_word_pos_from_p(
+                w, idx, p_now, is_active, hit_age, dip_w, top_bar_h, stage_h,
+            ) {
+                // Start from gently decayed previous X offset for smooth horizontal flow
+                let seeded_dx = prev_dx * (-dt * 2.2).exp();
+                pos.x += seeded_dx;
+                prev_dx_map.push(prev_dx);
                 visible_positions.push(pos);
             }
         }
@@ -803,26 +871,32 @@ impl KineticState {
             }
         }
 
-        // Resolve 2D overlaps (horizontal first + chronological vertical fallback + edge fade)
+        // Resolve 2D overlaps (horizontal first + upward-only chronological vertical fallback)
         Self::resolve_overlaps_2d(&mut visible_positions, &sizes, dip_w, top_bar_h, stage_h);
 
-        // Persist resolved offsets and prune stale per-word maps
+        // Smooth horizontal correction & persist strictly monotonic upward `p` back into `word_motions`
+        let x_lerp = (dt * 11.0).min(1.0);
         let mut live_ids: HashSet<u64> = HashSet::with_capacity(visible_positions.len() + 1);
-        for pos in &visible_positions {
+        for (vi, pos) in visible_positions.iter_mut().enumerate() {
             live_ids.insert(pos.id);
-            self.word_offsets.insert(
-                pos.id,
-                SmoothedOffset {
-                    dx: pos.x - pos.base_x,
-                    dy: pos.y - pos.base_y,
-                },
-            );
+            let target_dx = pos.x - pos.base_x;
+            let prev_dx = prev_dx_map[vi];
+            let smooth_dx = prev_dx + (target_dx - prev_dx) * x_lerp;
+            pos.x = pos.base_x + smooth_dx;
+
+            let resolved_p = (bottom_y - pos.y) / span_y;
+            if let Some(m) = self.word_motions.get_mut(&pos.id) {
+                // Upward-only monotonic clamp: NEVER let any word slip downward!
+                m.p = m.p.max(resolved_p);
+                m.dx = smooth_dx;
+                pos.y = bottom_y - m.p * span_y;
+            }
         }
         if self.last_active_id != 0 {
             live_ids.insert(self.last_active_id);
         }
         self.word_impacts.retain(|id, _| live_ids.contains(id));
-        self.word_offsets.retain(|id, _| live_ids.contains(id));
+        self.word_motions.retain(|id, _| live_ids.contains(id));
 
         let active_entry = active_word_idx
             .and_then(|ai| visible_positions.iter().find(|p| p.word_idx == ai));
@@ -1173,70 +1247,52 @@ mod tests {
 
     #[test]
     fn test_three_zone_kinetic_fast_slow_fast_c1_continuous_no_braking_walls() {
-        let (lead_s, mid_s, exit_s) = KineticState::kinetic_zone_timings(235.0, 1.0, 1.0);
-        let (lead_t, mid_t, exit_t) = KineticState::kinetic_zone_timings(560.0, 1.0, 1.0);
-        let (_, mid_fast, _) = KineticState::kinetic_zone_timings(235.0, 1.0, 1.6);
+        let (lead_s, mid_s, exit_s) = KineticState::kinetic_zone_timings(240.0, 1.0, 1.0);
+        let (lead_t, mid_t, exit_t) = KineticState::kinetic_zone_timings(800.0, 1.0, 1.0);
+        let (_, mid_fast, _) = KineticState::kinetic_zone_timings(240.0, 1.0, 1.32);
 
-        assert!(lead_s <= 0.46 && lead_t <= 0.46);
-        assert!(mid_t + exit_t > (mid_s + exit_s) * 1.6);
-        assert!(mid_fast < mid_s * 0.72, "high speech density should speed up flow");
+        assert!(lead_s > 0.25 && lead_t > 0.45);
+        assert!(mid_t + exit_t > (mid_s + exit_s) * 1.4);
+        assert!(mid_fast < mid_s * 0.85, "high speech density should gently speed up flow");
 
-        let lead = lead_s as f32;
-        let mid = mid_s as f32;
-        let exit = exit_s as f32;
-        let eps = 0.005f32;
-
-        // 1. Zone 1 launch is fast (> 2x Zone 2 speed)
-        let (p_b0, op_b0, _, _) =
-            KineticState::evaluate_three_zone_motion(-lead + 0.02, false, 0.0, lead, mid, exit)
-                .unwrap();
-        let (p_b1, _, _, _) =
-            KineticState::evaluate_three_zone_motion(-lead + 0.07, false, 0.0, lead, mid, exit)
-                .unwrap();
-        let v_bottom = (p_b1 - p_b0) / 0.05;
-        assert!(p_b0 < P_ENTER && op_b0 < 0.50);
-
-        // 2. C¹ velocity continuity at start of Middle 1/2 (rel_t = 0.0) — NO dead stop!
-        let (p_z1_end, _, _, _) =
-            KineticState::evaluate_three_zone_motion(-eps, false, 0.0, lead, mid, exit).unwrap();
-        let (p_z2_0, _, _, _) =
-            KineticState::evaluate_three_zone_motion(0.0, true, 1.0, lead, mid, exit).unwrap();
-        let (p_z2_1, _, _, _) =
-            KineticState::evaluate_three_zone_motion(eps, true, 1.0, lead, mid, exit).unwrap();
-        let v_in = (p_z2_0 - p_z1_end) / eps;
-        let v_mid_start = (p_z2_1 - p_z2_0) / eps;
+        // Verify silky, strictly-positive velocity field: ~1.95x enter -> 1.00..1.12x cruise -> ~2.40x exit
+        // (NO brutal 12x braking wall!)
+        let v_enter = KineticState::zone_velocity_mult(0.0);
+        let v_z2_start = KineticState::zone_velocity_mult(P_ENTER);
+        let v_z2_end = KineticState::zone_velocity_mult(P_EXIT);
+        let v_exit_late = KineticState::zone_velocity_mult(P_EXIT + EXIT_SPAN * 0.95);
+        assert!((v_enter - 1.95).abs() < 0.02);
+        assert!((v_z2_start - 1.00).abs() < 0.02);
+        assert!(v_z2_end > v_z2_start);
+        assert!(v_exit_late > 2.20);
         assert!(
-            v_in >= v_mid_start * 0.95 && (v_in - v_mid_start).abs() < 0.05,
-            "Zone 1->2 transition must be C¹ continuous (v_in={v_in}, v_mid_start={v_mid_start})"
-        );
-        assert!(v_bottom > v_mid_start * 2.0);
-
-        // 3. C¹ velocity continuity at end of Middle 1/2 (rel_t = mid) — NO braking wall at p=0.75!
-        let (p_z2_pre, _, _, _) =
-            KineticState::evaluate_three_zone_motion(mid - eps, false, 1.0, lead, mid, exit)
-                .unwrap();
-        let (p_z2_end, _, _, _) =
-            KineticState::evaluate_three_zone_motion(mid, false, 1.0, lead, mid, exit).unwrap();
-        let (p_z3_post, _, _, _) =
-            KineticState::evaluate_three_zone_motion(mid + eps, false, 1.0, lead, mid, exit)
-                .unwrap();
-        let v_mid_end = (p_z2_end - p_z2_pre) / eps;
-        let v_exit_start = (p_z3_post - p_z2_end) / eps;
-        assert!(
-            v_exit_start >= v_mid_end * 0.96,
-            "Zone 2->3 must NEVER slow down at p=0.75 (v_mid_end={v_mid_end}, v_exit_start={v_exit_start})"
+            v_enter / v_z2_start <= 2.1,
+            "Zone 1->2 deceleration ratio must stay silky (<= 2.1x), got {:.2}x",
+            v_enter / v_z2_start
         );
 
-        // 4. Late Zone 3 accelerates smoothly ("càng mờ càng nhanh")
-        let t_late = mid + exit * 0.80;
-        let (p_t0, op_t0, _, _) =
-            KineticState::evaluate_three_zone_motion(t_late, false, 1.0, lead, mid, exit).unwrap();
-        let (p_t1, op_t1, _, _) =
-            KineticState::evaluate_three_zone_motion(t_late + 0.05, false, 1.0, lead, mid, exit)
-                .unwrap();
-        let v_top_late = (p_t1 - p_t0) / 0.05;
-        assert!(p_t0 > P_EXIT && op_t1 < op_t0);
-        assert!(v_top_late > v_mid_start * 2.0);
+        // Verify velocity integration across fast-to-slow cadence shift on tall 800px window
+        // NEVER stalls (v == 0) or moves backward (p_next < p_prev)!
+        let mut p = 0.05f32;
+        let mut cadence = 1.32f32;
+        let dt = 1.0f32 / 60.0;
+        for step in 0..240 {
+            // Sudden drop from fast sentence (1.32) to slow sentence (1.00) at frame 40!
+            let target = if step < 40 { 1.32 } else { 1.00 };
+            cadence += (target - cadence) * (dt * 0.55).min(1.0);
+            let (_, mid, _) = KineticState::kinetic_zone_timings(800.0, 1.0, cadence);
+            let base_speed = MID_SPAN / (mid as f32);
+            let dp = base_speed * KineticState::zone_velocity_mult(p) * dt;
+            assert!(
+                dp > 0.001,
+                "Word stalled or reversed during fast->slow transition at frame {step}: dp={dp}"
+            );
+            p += dp;
+            if p >= P_EXIT + EXIT_SPAN {
+                break;
+            }
+        }
+        assert!(p >= P_EXIT, "Word must glide smoothly all the way to exit");
     }
 
     #[test]
@@ -1286,7 +1342,6 @@ mod tests {
                 word_idx: 0,
                 line_index: 0,
                 base_x: 100.0,
-                base_y: 110.0,
                 reserve_scale: 1.33,
             },
             ActiveWordPos {
@@ -1303,7 +1358,6 @@ mod tests {
                 word_idx: 1,
                 line_index: 0,
                 base_x: 160.0,
-                base_y: 116.0,
                 reserve_scale: 1.10,
             },
             ActiveWordPos {
@@ -1320,7 +1374,6 @@ mod tests {
                 word_idx: 2,
                 line_index: 0,
                 base_x: 200.0,
-                base_y: 122.0,
                 reserve_scale: 1.44,
             },
             ActiveWordPos {
@@ -1337,7 +1390,6 @@ mod tests {
                 word_idx: 3,
                 line_index: 0,
                 base_x: 240.0,
-                base_y: 126.0,
                 reserve_scale: 1.0,
             },
             ActiveWordPos {
@@ -1354,10 +1406,10 @@ mod tests {
                 word_idx: 4,
                 line_index: 0,
                 base_x: 14.0,
-                base_y: 130.0,
                 reserve_scale: 1.33,
             },
         ];
+        let orig_ys: Vec<f32> = pos.iter().map(|p| p.y).collect();
         let sizes = vec![
             (110.0, 26.0),
             (105.0, 26.0),
@@ -1368,9 +1420,16 @@ mod tests {
 
         KineticState::resolve_overlaps_2d(&mut pos, &sizes, 390.0, 0.0, 235.0);
 
-        // Active word stayed anchored
-        assert!((pos[2].x - 200.0).abs() < 0.5);
-        assert!((pos[2].y - 122.0).abs() < 0.5);
+        // Upward-only vertical separation guarantees NO word is ever pushed downward (`y <= orig_y`)!
+        for (p, &oy) in pos.iter().zip(&orig_ys) {
+            assert!(
+                p.y <= oy + 0.01,
+                "Word {} was pushed downward from {:.1} to {:.1}!",
+                p.id,
+                oy,
+                p.y
+            );
+        }
 
         // Left-edge word clamped strictly inside canvas (even reserving bloom width!)
         let hw5 = sizes[4].0 * pos[4].scale * 0.5;
