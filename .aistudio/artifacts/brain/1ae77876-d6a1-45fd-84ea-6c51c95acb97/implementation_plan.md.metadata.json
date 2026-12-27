@@ -1,6 +1,0 @@
-{
-  "summary":  "Kế hoạch nâng cấp kiến trúc nhận diện nhạc và đồng bộ lời chuẩn Wallpaper Engine cho LumiLyric: tích hợp tầng đọc SMTC + Local WebSocket Bridge, bộ đối khớp LRCLIB đa tầng ưu tiên sai số thời lượng ≤ 2 giây, đồng hồ nội suy cục bộ 60fps, Enhanced LRC sáng từng từ trên dòng thẳng không khung, và bộ xuất sẵn gói Wallpaper Engine + script cầu nối cục bộ.",
-  "updatedAt":  "2026-12-26T13:09:17.270969570Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}

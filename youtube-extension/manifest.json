@@ -1,8 +1,13 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "111",
   "name": "Float Lyric — Universal Web & YouTube CC Bridge",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "Gửi phụ đề YouTube CC & vị trí phát mili-giây từ YouTube, Spotify Web, Zing MP3, NhacCuaTui, SoundCloud, Apple Music, Bilibili sang Float Lyric Windows.",
+  "icons": {
+    "32": "icons/icon32.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [],
   "host_permissions": [
     "http://127.0.0.1:18973/*"

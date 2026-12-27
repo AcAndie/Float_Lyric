@@ -1,5 +1,5 @@
-// Isolated-world bridge: tracks YouTube playback, skips ads, receives intercepted CC captions,
-// observes live CC DOM as universal fallback, and relays to Float Lyric desktop app via background.js.
+// Isolated-world bridge: tracks YouTube playback on /watch & /shorts, pauses on ads,
+// receives verified CC captions, observes only the player caption container, and relays via background.js.
 (function () {
   'use strict';
 
@@ -9,27 +9,73 @@
   let sentCaptionsForVideo = '';
   let lastLiveCaption = '';
   let lastSentKey = '';
+  let observedContainer = null;
+  let boundVideoEl = null;
+  let wasReportingActive = false;
 
-  window.addEventListener('message', (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_MAIN') return;
-    if (ev.data.type === 'CAPTIONS' && Array.isArray(ev.data.cues) && ev.data.cues.length > 0) {
-      cachedVideoId = ev.data.videoId || getVideoId();
-      cachedCaptions = ev.data.cues;
-      cachedLang = ev.data.lang || '';
-      sentCaptionsForVideo = ''; // Force sending captions on next tick
-      pushUpdate(true);
+  function sendStopSignal() {
+    if (!wasReportingActive) return;
+    wasReportingActive = false;
+    cachedVideoId = '';
+    cachedCaptions = null;
+    lastSentKey = '';
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: 'FLOAT_LYRIC_UPDATE',
+          payload: {
+            videoId: '',
+            title: '',
+            artist: '',
+            position: 0,
+            duration: 0,
+            isPlaying: false,
+            isStopped: true,
+            isAd: false,
+          },
+        },
+        () => {
+          void chrome.runtime.lastError;
+        },
+      );
+    } catch {
+      // Extension context invalidated
     }
-  });
+  }
 
   function getVideoId() {
     const v = new URLSearchParams(location.search).get('v');
     if (v) return v;
     const m = location.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
-    return m ? m[1] : '';
+    if (m) return m[1];
+    // YouTube Music plays without ?v= on browse pages; accept only when #movie_player exists
+    if (location.hostname === 'music.youtube.com') {
+      const title = navigator.mediaSession?.metadata?.title || '';
+      const artist = navigator.mediaSession?.metadata?.artist || '';
+      return title ? `ytm:${artist}:${title}` : '';
+    }
+    return '';
   }
 
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window || !ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_MAIN') return;
+    if (ev.data.type === 'CAPTIONS' && Array.isArray(ev.data.cues) && ev.data.cues.length > 0) {
+      const currentId = getVideoId();
+      const incomingId = ev.data.videoId || '';
+      // Reject late captions from a previously navigated video
+      if (currentId && incomingId && currentId !== incomingId) {
+        return;
+      }
+      cachedVideoId = incomingId || currentId;
+      cachedCaptions = ev.data.cues;
+      cachedLang = ev.data.lang || '';
+      sentCaptionsForVideo = ''; // Force sending captions on next push
+      pushUpdate(true);
+    }
+  });
+
   function readLiveCaptionDom() {
-    const segs = document.querySelectorAll('.ytp-caption-segment');
+    const segs = document.querySelectorAll('.ytp-caption-window-container .ytp-caption-segment');
     if (!segs || segs.length === 0) return '';
     return Array.from(segs)
       .map((el) => (el.textContent || '').trim())
@@ -39,13 +85,35 @@
       .trim();
   }
 
+  function findMainVideo() {
+    const player = document.getElementById('movie_player');
+    if (player) {
+      return player.querySelector('video.html5-main-video') || player.querySelector('video');
+    }
+    if (location.hostname === 'music.youtube.com') {
+      return document.querySelector('video.html5-main-video') || document.querySelector('video');
+    }
+    return null;
+  }
+
+  function bindVideoEvents(video) {
+    if (!video || video === boundVideoEl) return;
+    boundVideoEl = video;
+    for (const evName of ['play', 'pause', 'seeked']) {
+      video.addEventListener(evName, () => pushUpdate(true), { passive: true });
+    }
+  }
+
   function readMediaState() {
-    const video = document.querySelector('video.html5-main-video') || document.querySelector('video');
+    const videoId = getVideoId();
+    if (!videoId) return null;
+
+    const video = findMainVideo();
     if (!video || !Number.isFinite(video.duration) || video.duration < 5) return null;
+    bindVideoEvents(video);
 
     const player = document.getElementById('movie_player');
     const isAd = Boolean(player && player.classList.contains('ad-showing'));
-    const videoId = getVideoId();
 
     const meta = navigator.mediaSession?.metadata;
     const rawTitle =
@@ -59,20 +127,26 @@
 
     if (!rawTitle) return null;
 
+    // During an ad, never send the ad's position/duration as the main video's timeline
     return {
-      videoId: videoId || rawTitle,
+      videoId,
       title: rawTitle,
       artist: rawArtist,
-      position: video.currentTime || 0,
-      duration: video.duration || 0,
-      isPlaying: !video.paused && !video.ended,
+      position: isAd ? 0 : video.currentTime || 0,
+      duration: isAd ? 0 : video.duration || 0,
+      isPlaying: !isAd && !video.paused && !video.ended,
       isAd,
+      sourceSite: location.hostname,
     };
   }
 
   function pushUpdate(force = false) {
     const state = readMediaState();
-    if (!state) return;
+    if (!state) {
+      sendStopSignal();
+      return;
+    }
+    wasReportingActive = true;
 
     if (state.videoId !== cachedVideoId) {
       cachedVideoId = state.videoId;
@@ -80,20 +154,25 @@
       cachedLang = '';
       sentCaptionsForVideo = '';
       lastLiveCaption = '';
-      window.postMessage(
-        { source: 'FLOAT_LYRIC_YT_CONTENT', type: 'REQUEST_CAPTIONS', videoId: state.videoId },
-        '*',
-      );
+      if (!state.videoId.startsWith('ytm:')) {
+        window.postMessage(
+          { source: 'FLOAT_LYRIC_YT_CONTENT', type: 'REQUEST_CAPTIONS', videoId: state.videoId },
+          '*',
+        );
+      }
     }
 
-    const liveText = !cachedCaptions ? readLiveCaptionDom() : '';
-    const liveChanged = liveText && liveText !== lastLiveCaption;
+    const liveText = !cachedCaptions && !state.isAd ? readLiveCaptionDom() : '';
+    const liveChanged = Boolean(liveText && liveText !== lastLiveCaption);
     if (liveChanged) lastLiveCaption = liveText;
 
     const shouldAttachCaptions =
-      Array.isArray(cachedCaptions) && cachedCaptions.length > 0 && sentCaptionsForVideo !== state.videoId;
+      !state.isAd &&
+      Array.isArray(cachedCaptions) &&
+      cachedCaptions.length > 0 &&
+      sentCaptionsForVideo !== state.videoId;
 
-    // Avoid spamming when paused unless state changed
+    // Suppress redundant updates while paused or during an unchanged ad
     const stateKey = `${state.videoId}|${state.isPlaying}|${state.isAd}|${Math.floor(state.position * 2)}`;
     if (!force && !shouldAttachCaptions && !liveChanged && !state.isPlaying && stateKey === lastSentKey) {
       return;
@@ -108,6 +187,7 @@
       duration: state.duration,
       isPlaying: state.isPlaying,
       isAd: state.isAd,
+      sourceSite: state.sourceSite,
       captions: shouldAttachCaptions ? cachedCaptions : undefined,
       captionsLang: shouldAttachCaptions ? cachedLang : undefined,
       liveCaptionText: liveChanged ? liveText : undefined,
@@ -126,7 +206,7 @@
     }
   }
 
-  // Observe live CC subtitle DOM changes immediately for zero-latency fallback
+  // Observe ONLY the YouTube player's caption container (never document.body!)
   const captionObserver = new MutationObserver(() => {
     if (!cachedCaptions) {
       const txt = readLiveCaptionDom();
@@ -136,18 +216,36 @@
     }
   });
 
-  function attachCaptionObserver() {
-    const container = document.querySelector('.ytp-caption-window-container') || document.body;
+  function attachCaptionObserver(retries = 6) {
+    const container = document.querySelector('#movie_player .ytp-caption-window-container');
     if (container) {
-      captionObserver.observe(container, { childList: true, subtree: true, characterData: true });
+      if (container !== observedContainer) {
+        captionObserver.disconnect();
+        captionObserver.observe(container, { childList: true, subtree: true, characterData: true });
+        observedContainer = container;
+      }
+      return;
+    }
+    if (retries > 0 && getVideoId()) {
+      setTimeout(() => attachCaptionObserver(retries - 1), 800);
     }
   }
 
   attachCaptionObserver();
+
   document.addEventListener('yt-navigate-finish', () => {
-    setTimeout(() => pushUpdate(true), 600);
+    captionObserver.disconnect();
+    observedContainer = null;
+    boundVideoEl = null;
+    setTimeout(() => {
+      attachCaptionObserver();
+      pushUpdate(true);
+    }, 500);
   });
 
-  // 350ms cadence keeps CPU near zero while keeping millisecond accuracy on seeks/play/pause
-  setInterval(() => pushUpdate(false), 350);
+  window.addEventListener('pagehide', sendStopSignal);
+  window.addEventListener('beforeunload', sendStopSignal);
+
+  // 400ms cadence while playing keeps CPU negligible and sync tight
+  setInterval(() => pushUpdate(false), 400);
 })();

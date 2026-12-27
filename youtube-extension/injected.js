@@ -1,10 +1,18 @@
 // Runs in YouTube MAIN world to capture authenticated YouTube CC timedtext (json3) tracks
-// without triggering bot/POT token rejections.
+// without triggering bot/POT token rejections, with SPA-navigation safety checks.
 (function () {
   'use strict';
 
   const POST_SOURCE = 'FLOAT_LYRIC_YT_MAIN';
-  let lastExtractedVideoId = '';
+  let resolvedVideoId = '';
+  let retryTimer = null;
+
+  function toUrlString(input) {
+    if (typeof input === 'string') return input;
+    if (input instanceof URL) return input.href;
+    if (input && typeof input.url === 'string') return input.url;
+    return '';
+  }
 
   function parseJson3ToCues(data) {
     if (!data || !Array.isArray(data.events)) return [];
@@ -53,20 +61,6 @@
     }
   }
 
-  function emitCaptions(videoId, lang, cues) {
-    if (!cues || cues.length === 0) return;
-    window.postMessage(
-      {
-        source: POST_SOURCE,
-        type: 'CAPTIONS',
-        videoId: videoId || getCurrentVideoId(),
-        lang: lang || '',
-        cues,
-      },
-      '*',
-    );
-  }
-
   function getCurrentVideoId() {
     try {
       const player = document.getElementById('movie_player');
@@ -77,13 +71,33 @@
     } catch {
       // Ignore
     }
-    return new URLSearchParams(location.search).get('v') || '';
+    const v = new URLSearchParams(location.search).get('v');
+    if (v) return v;
+    const m = location.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
+    return m ? m[1] : '';
+  }
+
+  function emitCaptions(videoId, lang, cues) {
+    if (!cues || cues.length === 0) return;
+    const targetId = videoId || getCurrentVideoId();
+    if (!targetId) return;
+    resolvedVideoId = targetId;
+    window.postMessage(
+      {
+        source: POST_SOURCE,
+        type: 'CAPTIONS',
+        videoId: targetId,
+        lang: lang || '',
+        cues,
+      },
+      '*',
+    );
   }
 
   // 1. Hook window.fetch to transparently clone YouTube's OWN authenticated timedtext json3 calls
   const origFetch = window.fetch;
   window.fetch = function (...args) {
-    const reqUrl = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+    const reqUrl = toUrlString(args[0]);
     const promise = origFetch.apply(this, args);
     if (reqUrl.includes('/api/timedtext')) {
       promise
@@ -111,14 +125,18 @@
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this._flUrl = typeof url === 'string' ? url : '';
+    this._flUrl = toUrlString(url);
     return origOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function (...args) {
     if (this._flUrl && this._flUrl.includes('/api/timedtext')) {
       this.addEventListener('load', () => {
         try {
-          if (this.status === 200 && typeof this.responseText === 'string' && this.responseText.trim().startsWith('{')) {
+          if (
+            this.status === 200 &&
+            typeof this.responseText === 'string' &&
+            this.responseText.trim().startsWith('{')
+          ) {
             const cues = parseJson3ToCues(JSON.parse(this.responseText));
             if (cues.length > 0) {
               emitCaptions(extractVideoIdFromUrl(this._flUrl), extractLangFromUrl(this._flUrl), cues);
@@ -132,10 +150,9 @@
     return origSend.apply(this, args);
   };
 
-  // 3. Proactive captionTracks reader when a video starts (works even if user hasn't turned on CC)
+  // 3. Proactive captionTracks reader with strict videoId verification + SPA retry
   function pickBestTrack(tracks) {
     if (!Array.isArray(tracks) || tracks.length === 0) return null;
-    // Prefer manual subtitles (kind !== 'asr') over auto-generated
     const manual = tracks.filter((t) => t.kind !== 'asr');
     const pool = manual.length > 0 ? manual : tracks;
     const vi = pool.find((t) => /^vi\b/i.test(t.languageCode || ''));
@@ -145,18 +162,52 @@
     return pool[0];
   }
 
-  async function tryFetchPlayerCaptionTrack(videoId) {
-    if (!videoId || videoId === lastExtractedVideoId) return;
+  function findVerifiedPlayerResponse(videoId) {
     try {
       const player = document.getElementById('movie_player');
-      const resp =
-        (player && typeof player.getPlayerResponse === 'function' && player.getPlayerResponse()) ||
-        window.ytInitialPlayerResponse;
-      const tracks = resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-      const chosen = pickBestTrack(tracks);
-      if (!chosen || !chosen.baseUrl) return;
+      if (player && typeof player.getPlayerResponse === 'function') {
+        const resp = player.getPlayerResponse();
+        if (resp?.videoDetails?.videoId === videoId) {
+          return resp;
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    const initial = window.ytInitialPlayerResponse;
+    if (initial?.videoDetails?.videoId === videoId) {
+      return initial;
+    }
+    return null;
+  }
 
-      lastExtractedVideoId = videoId;
+  async function tryFetchPlayerCaptionTrack(videoId, attempt = 0) {
+    if (!videoId || videoId === resolvedVideoId) return;
+
+    const resp = findVerifiedPlayerResponse(videoId);
+    if (!resp) {
+      // Player hasn't switched its response to the new SPA video yet — retry cleanly!
+      if (attempt < 4) {
+        const delays = [450, 900, 1500, 2200];
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          if (getCurrentVideoId() === videoId && resolvedVideoId !== videoId) {
+            void tryFetchPlayerCaptionTrack(videoId, attempt + 1);
+          }
+        }, delays[attempt]);
+      }
+      return;
+    }
+
+    const tracks = resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    const chosen = pickBestTrack(tracks);
+    if (!chosen || !chosen.baseUrl) {
+      // Verified response for this exact videoId truly has no captionTracks
+      resolvedVideoId = videoId;
+      return;
+    }
+
+    try {
       const url = chosen.baseUrl.includes('fmt=')
         ? chosen.baseUrl.replace(/fmt=[^&]+/, 'fmt=json3')
         : `${chosen.baseUrl}&fmt=json3`;
@@ -166,7 +217,7 @@
       const txt = await res.text();
       if (!txt || !txt.trim().startsWith('{')) return;
       const cues = parseJson3ToCues(JSON.parse(txt));
-      if (cues.length > 0) {
+      if (cues.length > 0 && getCurrentVideoId() === videoId) {
         emitCaptions(videoId, chosen.languageCode || '', cues);
       }
     } catch {
@@ -177,7 +228,11 @@
   window.addEventListener('message', (ev) => {
     if (ev.source !== window || !ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_CONTENT') return;
     if (ev.data.type === 'REQUEST_CAPTIONS') {
-      void tryFetchPlayerCaptionTrack(ev.data.videoId || getCurrentVideoId());
+      const reqId = ev.data.videoId || getCurrentVideoId();
+      if (reqId && reqId !== resolvedVideoId) {
+        clearTimeout(retryTimer);
+        void tryFetchPlayerCaptionTrack(reqId, 0);
+      }
     }
   });
 })();

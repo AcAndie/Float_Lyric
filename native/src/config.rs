@@ -2,6 +2,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+
+const MAX_TRACK_OFFSETS: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    /// Readable left-to-right kinetic rising words (signature default)
+    KineticBurst,
+    /// Apple-Music-like smooth vertical 3-line scroll
+    SoftScroll,
+    /// Compact 2-line horizontal karaoke with word-level highlight & translation
+    KaraokeLine,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +70,15 @@ pub struct AppConfig {
     pub corner: String, // "bottom-right" | "bottom-left" | "top-right" | "top-left"
     pub locked: bool,
     pub always_on_top: bool,
+    pub display_mode: DisplayMode,
+    pub fx_enabled: bool,
+    pub show_translation: bool,
+    pub fade_on_hover_locked: bool,
+    pub auto_hide_fullscreen: bool,
+    pub enable_lrclib: bool,
+    pub enable_amll: bool,
+    pub enable_netease: bool,
+    pub enable_kugou: bool,
     pub theme: ThemeId,
     pub bubble_scale: f32,
     pub float_speed: f32,
@@ -59,6 +87,10 @@ pub struct AppConfig {
     pub auto_hide_when_paused: bool,
     pub show_track_header: bool,
     pub track_offsets: HashMap<String, i32>,
+    /// Optional SMTC SourceAppUserModelId pinned by user (None = Auto)
+    pub smtc_pinned_app: Option<String>,
+    /// SMTC SourceAppUserModelIds ignored by user
+    pub smtc_blocked_apps: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -72,6 +104,15 @@ impl Default for AppConfig {
             corner: "bottom-right".to_string(),
             locked: false,
             always_on_top: true,
+            display_mode: DisplayMode::KineticBurst,
+            fx_enabled: true,
+            show_translation: true,
+            fade_on_hover_locked: true,
+            auto_hide_fullscreen: true,
+            enable_lrclib: true,
+            enable_amll: true,
+            enable_netease: true,
+            enable_kugou: true,
             theme: ThemeId::AuroraClassic,
             bubble_scale: 1.0,
             float_speed: 1.0,
@@ -80,6 +121,19 @@ impl Default for AppConfig {
             auto_hide_when_paused: true,
             show_track_header: true,
             track_offsets: HashMap::new(),
+            smtc_pinned_app: None,
+            smtc_blocked_apps: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn provider_config(&self) -> crate::providers::ProviderConfig {
+        crate::providers::ProviderConfig {
+            enable_lrclib: self.enable_lrclib,
+            enable_amll: self.enable_amll,
+            enable_netease: self.enable_netease,
+            enable_kugou: self.enable_kugou,
         }
     }
 }
@@ -113,10 +167,60 @@ pub fn load_config() -> AppConfig {
     AppConfig::default()
 }
 
+/// Atomically writes `native_config.json` via temporary sibling file + rename.
 pub fn save_config(cfg: &AppConfig) {
-    let path = app_data_dir().join("native_config.json");
-    if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(path, json);
+    let mut to_save = cfg.clone();
+    if to_save.track_offsets.len() > MAX_TRACK_OFFSETS {
+        let excess = to_save.track_offsets.len() - MAX_TRACK_OFFSETS;
+        let keys: Vec<String> = to_save.track_offsets.keys().take(excess).cloned().collect();
+        for k in keys {
+            to_save.track_offsets.remove(&k);
+        }
+    }
+
+    let dir = app_data_dir();
+    let path = dir.join("native_config.json");
+    let tmp = dir.join("native_config.json.tmp");
+    if let Ok(json) = serde_json::to_string_pretty(&to_save) {
+        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::copy(&tmp, &path);
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Prunes old disk cache entries (> `max_age_days` or exceeding `max_files` newest entries).
+pub fn prune_disk_cache(max_age_days: u64, max_files: usize) {
+    let dir = cache_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let max_age = Duration::from_secs(max_age_days.saturating_mul(86_400));
+    let now = SystemTime::now();
+
+    let mut kept: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(now);
+        if now.duration_since(mtime).unwrap_or_default() > max_age {
+            let _ = fs::remove_file(&path);
+        } else {
+            kept.push((path, mtime));
+        }
+    }
+
+    if kept.len() > max_files {
+        kept.sort_by_key(|(_, t)| *t);
+        let drop_n = kept.len() - max_files;
+        for (path, _) in kept.into_iter().take(drop_n) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -127,4 +231,55 @@ pub fn fnv1a_hex(input: &str) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{:016x}", hash)
+}
+
+const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("FloatLyric");
+
+pub fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut size: u32 = 0;
+        let exists = RegQueryValueExW(hkey, RUN_VALUE, None, None, None, Some(&mut size)).is_ok()
+            && size > 2;
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey)
+            .ok()
+            .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
+
+        let res = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("current_exe failed: {e}"))?;
+            let quoted = format!("\"{}\"", exe.display());
+            let wide: Vec<u16> = HSTRING::from(quoted)
+                .as_wide()
+                .iter()
+                .copied()
+                .chain(std::iter::once(0u16))
+                .collect();
+            let bytes = std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * std::mem::size_of::<u16>(),
+            );
+            RegSetValueExW(hkey, RUN_VALUE, 0, REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| format!("RegSetValueExW failed: {e}"))
+        } else {
+            let _ = RegDeleteValueW(hkey, RUN_VALUE);
+            Ok(())
+        };
+
+        let _ = RegCloseKey(hkey);
+        res
+    }
 }
