@@ -5,7 +5,8 @@ use crate::lrc::{has_lrc_timestamps, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::{
-    choose_secondary_lrc, token_similarity, version_tag_penalty, BROWSER_USER_AGENT,
+    choose_secondary_lrc, is_version_mismatch, token_similarity, version_tag_penalty,
+    BROWSER_USER_AGENT,
 };
 use base64::Engine;
 use serde::Deserialize;
@@ -241,11 +242,19 @@ pub async fn search(
         .and_then(decode_b64_lrc)
         .filter(|s| has_lrc_timestamps(s));
     let secondary_lrc = choose_secondary_lrc(&raw_lrc, trans_opt, None);
-    let song_dur = if best.interval > 5.0 {
-        best.interval
+    let matched_dur = if best.interval > 5.0 {
+        Some(best.interval)
     } else {
-        target_dur.unwrap_or(180.0)
+        None
     };
+    let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
+    let best_name = if !best.name.is_empty() {
+        best.name.as_str()
+    } else {
+        best.title.as_str()
+    };
+    let album_name = best.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
+    let version_mismatch = is_version_mismatch(&format!("{best_name} {album_name}"), &query_tags);
 
     (
         true,
@@ -256,6 +265,8 @@ pub async fn search(
             is_plain: false,
             format: LyricFormat::Lrc,
             secondary_lrc,
+            is_reference_fallback: version_mismatch,
+            matched_duration: matched_dur,
         }),
     )
 }

@@ -1,7 +1,8 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::lyrics::MatchedLyrics;
 use crate::providers::{
-    choose_secondary_lrc, token_similarity, version_tag_penalty, BROWSER_USER_AGENT,
+    choose_secondary_lrc, is_version_mismatch, token_similarity, version_tag_penalty,
+    BROWSER_USER_AGENT,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -176,7 +177,19 @@ pub async fn search(
 
     let tlyric = resp.tlyric.and_then(|t| t.lyric).filter(|s| has_lrc_timestamps(s));
     let romalrc = resp.romalrc.and_then(|r| r.lyric).filter(|s| has_lrc_timestamps(s));
-    let song_dur = (best_song.duration / 1000.0).max(target_dur.unwrap_or(180.0));
+    let raw_song_dur = best_song.duration / 1000.0;
+    let matched_dur = if raw_song_dur > 5.0 {
+        Some(raw_song_dur)
+    } else {
+        None
+    };
+    let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
+    let album_name = best_song
+        .album
+        .as_ref()
+        .map(|al| al.name.as_str())
+        .unwrap_or("");
+    let version_mismatch = is_version_mismatch(&format!("{} {album_name}", best_song.name), &query_tags);
 
     // Prefer YRC word-level karaoke when available!
     if let Some(yrc_raw) = resp.yrc.and_then(|y| y.lyric) {
@@ -191,6 +204,8 @@ pub async fn search(
                     is_plain: false,
                     format: LyricFormat::Yrc,
                     secondary_lrc,
+                    is_reference_fallback: version_mismatch,
+                    matched_duration: matched_dur,
                 }),
             );
         }
@@ -209,6 +224,8 @@ pub async fn search(
                     is_plain: false,
                     format: LyricFormat::Lrc,
                     secondary_lrc,
+                    is_reference_fallback: version_mismatch,
+                    matched_duration: matched_dur,
                 }),
             );
         }

@@ -20,7 +20,9 @@
     "http://*/*"
   ],
   "host_permissions": [
-    "http://127.0.0.1:18973/*"
+    "http://127.0.0.1:18973/*",
+    "https://www.youtube.com/*",
+    "https://music.youtube.com/*"
   ],
   "action": {
     "default_title": "Float Lyric — Đọc trang & YouTube CC",

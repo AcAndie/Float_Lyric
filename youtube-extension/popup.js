@@ -52,6 +52,10 @@
 
   const appOffsetValue = document.getElementById('appOffsetValue');
   const appOffsetRange = document.getElementById('appOffsetRange');
+  const btnOffM5000 = document.getElementById('btnOffM5000');
+  const btnOffM1000 = document.getElementById('btnOffM1000');
+  const btnOffP1000 = document.getElementById('btnOffP1000');
+  const btnOffP5000 = document.getElementById('btnOffP5000');
   const btnOffM500 = document.getElementById('btnOffM500');
   const btnOffM100 = document.getElementById('btnOffM100');
   const btnOffReset = document.getElementById('btnOffReset');
@@ -59,6 +63,27 @@
   const btnOffP500 = document.getElementById('btnOffP500');
   const btnAppRefetch = document.getElementById('btnAppRefetch');
   const btnAppClearOverride = document.getElementById('btnAppClearOverride');
+
+  // Remix / Speed Up / Tap-Sync elements
+  const remixDetails = document.getElementById('remixDetails');
+  const remixStatusBadge = document.getElementById('remixStatusBadge');
+  const appLyricRateLabel = document.getElementById('appLyricRateLabel');
+  const appLyricRateRange = document.getElementById('appLyricRateRange');
+  const ratePresetButtons = Array.from(document.querySelectorAll('.rate-preset'));
+  const remixAnchorsLabel = document.getElementById('remixAnchorsLabel');
+  const btnTapSyncFirst = document.getElementById('btnTapSyncFirst');
+  const btnSaveWarpedLrc = document.getElementById('btnSaveWarpedLrc');
+  const btnResetTimeMap = document.getElementById('btnResetTimeMap');
+  const syncLineFilter = document.getElementById('syncLineFilter');
+  const syncLineList = document.getElementById('syncLineList');
+
+  // YouTube Description Tracklist elements
+  const ytTracklistDetails = document.getElementById('ytTracklistDetails');
+  const ytTracklistTitle = document.getElementById('ytTracklistTitle');
+  const ytTracklistBadge = document.getElementById('ytTracklistBadge');
+  const ytTracklistHint = document.getElementById('ytTracklistHint');
+  const btnYtTracklistAuto = document.getElementById('btnYtTracklistAuto');
+  const ytTracklistList = document.getElementById('ytTracklistList');
 
   const appColorHex = document.getElementById('appColorHex');
   const appColorPicker = document.getElementById('appColorPicker');
@@ -103,6 +128,10 @@
   let controlInFlight = 0;
   let controlQueue = Promise.resolve();
   let appPollTimer = null;
+  let lastRenderedSyncTrackKey = '';
+  let lastAutoOpenedRemixTrack = '';
+  let lastRenderedYtTracklistKey = '';
+  let lastAutoOpenedTracklistVideo = '';
 
   // ================================================================
   // Page Navigation
@@ -183,7 +212,108 @@
     appOffsetValue.classList.remove('neg', 'zero');
     if (ms < 0) appOffsetValue.classList.add('neg');
     else if (ms === 0) appOffsetValue.classList.add('zero');
-    appOffsetRange.value = String(Math.max(-3000, Math.min(3000, ms)));
+    appOffsetRange.value = String(Math.max(-30000, Math.min(30000, ms)));
+  }
+
+  function formatMmSs(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+
+  function renderRemixSyncLines(st, forceRebuild = false) {
+    const lines = Array.isArray(st?.syncPreviewLines) ? st.syncPreviewLines : [];
+    const filterQ = (syncLineFilter.value || '').trim().toLowerCase();
+    const trackKey = `${st?.trackTitle || ''}|${lines.length}|${filterQ}`;
+
+    if (forceRebuild || trackKey !== lastRenderedSyncTrackKey) {
+      lastRenderedSyncTrackKey = trackKey;
+      syncLineList.innerHTML = '';
+      const filtered = filterQ
+        ? lines.filter((l) => (l.text || '').toLowerCase().includes(filterQ))
+        : lines;
+
+      if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'hint';
+        empty.style.margin = '6px 0';
+        empty.textContent =
+          lines.length === 0 ? 'Chưa có câu lời nào để neo' : 'Không thấy câu lời khớp từ khóa';
+        syncLineList.appendChild(empty);
+      } else {
+        const frag = document.createDocumentFragment();
+        for (const l of filtered) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'sync-line-item';
+          btn.dataset.lineIdx = String(l.idx);
+          btn.title = 'Bấm đúng lúc ca sĩ hát câu này để neo nhịp Remix!';
+          const ts = document.createElement('span');
+          ts.className = 'sync-line-ts';
+          ts.textContent = formatMmSs(l.startSec);
+          const txt = document.createElement('span');
+          txt.className = 'sync-line-txt';
+          txt.textContent = l.text || '';
+          btn.appendChild(ts);
+          btn.appendChild(txt);
+          frag.appendChild(btn);
+        }
+        syncLineList.appendChild(frag);
+      }
+    }
+
+    const activeIdx = typeof st?.activeLineIdx === 'number' ? st.activeLineIdx : -1;
+    for (const btn of syncLineList.querySelectorAll('.sync-line-item')) {
+      btn.classList.toggle('active', Number(btn.dataset.lineIdx) === activeIdx);
+    }
+  }
+
+  function renderRemixUi(st) {
+    const vKind = st.versionKind || 'original';
+    const isRef = Boolean(st.isReferenceFallback);
+    const rate = Number(st.lyricRate || 1.0);
+    const anchors = Number(st.anchorsCount || 0);
+    const isRemix = vKind !== 'original' || isRef;
+
+    remixDetails.classList.toggle('highlighted', isRemix);
+    if (isRemix) {
+      remixStatusBadge.classList.remove('hidden');
+      remixStatusBadge.textContent = isRef
+        ? vKind === 'linear_tempo_shift'
+          ? 'Speed Up · Lời gốc'
+          : 'Remix · Lời gốc'
+        : vKind === 'linear_tempo_shift'
+          ? 'Speed Up / Slowed'
+          : 'Remix';
+      const autoKey = `${st.trackTitle || ''}|${vKind}|${isRef}`;
+      if (isRef && autoKey !== lastAutoOpenedRemixTrack) {
+        lastAutoOpenedRemixTrack = autoKey;
+        remixDetails.open = true;
+      }
+    } else if (anchors > 0 || Math.abs(rate - 1.0) >= 0.01) {
+      remixStatusBadge.classList.remove('hidden');
+      remixStatusBadge.textContent = `${rate.toFixed(2)}x · ${anchors} neo`;
+    } else {
+      remixStatusBadge.classList.add('hidden');
+    }
+
+    if (activeDragCount === 0) {
+      appLyricRateLabel.textContent = `${rate.toFixed(2)}x`;
+      appLyricRateRange.value = Math.max(0.7, Math.min(1.5, rate)).toFixed(2);
+    }
+    for (const btn of ratePresetButtons) {
+      const presetVal = Number(btn.dataset.rate || 1.0);
+      btn.classList.toggle('active-pill', Math.abs(rate - presetVal) < 0.015);
+    }
+    remixAnchorsLabel.textContent = `${anchors} neo`;
+
+    const hasLines = Array.isArray(st.syncPreviewLines) && st.syncPreviewLines.length > 0;
+    btnTapSyncFirst.disabled = !hasLines;
+    btnSaveWarpedLrc.disabled = !hasLines || (anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0);
+    btnResetTimeMap.disabled = anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0;
+
+    renderRemixSyncLines(st, false);
   }
 
   function renderColorUi(st) {
@@ -247,10 +377,11 @@
     btnAppShowcase.textContent = st.showcaseActive ? '✨ Đang chạy thử' : '✨ Chạy thử';
     btnAppShowcase.classList.toggle('active-pill', Boolean(st.showcaseActive));
 
-    // Offset & override
+    // Offset, Remix Tempo / Tap-Sync & override
     if (activeDragCount === 0) {
       renderOffsetUi(st.currentOffsetMs || 0);
     }
+    renderRemixUi(st);
     const isTtsSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
     btnAppRefetch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTtsSource;
     btnAppClearOverride.classList.toggle('hidden', !st.hasManualOverride);
@@ -353,11 +484,84 @@
     return controlQueue;
   }
 
+  function renderYtTracklist(info) {
+    if (!info || !info.ok || !Array.isArray(info.tracks) || info.tracks.length < 2) {
+      ytTracklistDetails.classList.add('hidden');
+      return;
+    }
+
+    ytTracklistDetails.classList.remove('hidden');
+    const count = info.tracks.length;
+    const isManual = info.manualIdx !== null && info.manualIdx !== undefined;
+    ytTracklistTitle.textContent = `🎵 List nhạc mô tả (${count} bài)`;
+    ytTracklistBadge.textContent = isManual
+      ? 'Đang chọn tay'
+      : info.autoEnabled
+        ? 'Tự đổi theo mốc'
+        : info.hasTimestamps
+          ? 'Bấm để chọn'
+          : 'Không có mốc giờ';
+    ytTracklistHint.textContent = info.hasTimestamps
+      ? info.autoEnabled
+        ? 'Tự tìm lời từng bài theo mốc giờ · Bấm bài khác để đổi nhanh'
+        : 'Video có mốc chương · Bấm tên bài nếu muốn tìm lời theo bài đó'
+      : 'Mô tả không có mốc giờ · Bấm tên bài đúng lúc bắt đầu hát!';
+    btnYtTracklistAuto.classList.toggle('hidden', !isManual);
+
+    if (info.autoEnabled && info.videoId && info.videoId !== lastAutoOpenedTracklistVideo) {
+      lastAutoOpenedTracklistVideo = info.videoId;
+      ytTracklistDetails.open = true;
+    }
+
+    const listKey = `${info.videoId || ''}|${count}|${info.hasTimestamps}`;
+    if (listKey !== lastRenderedYtTracklistKey) {
+      lastRenderedYtTracklistKey = listKey;
+      ytTracklistList.innerHTML = '';
+      const frag = document.createDocumentFragment();
+      for (const tr of info.tracks) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sync-line-item';
+        btn.dataset.trackIdx = String(tr.idx);
+        const ts = document.createElement('span');
+        ts.className = 'sync-line-ts';
+        ts.textContent = tr.startSec !== null ? formatMmSs(tr.startSec) : `#${tr.idx + 1}`;
+        const txt = document.createElement('span');
+        txt.className = 'sync-line-txt';
+        txt.textContent = tr.label || '';
+        btn.appendChild(ts);
+        btn.appendChild(txt);
+        frag.appendChild(btn);
+      }
+      ytTracklistList.appendChild(frag);
+    }
+
+    const activeIdx = typeof info.activeIdx === 'number' ? info.activeIdx : -1;
+    for (const btn of ytTracklistList.querySelectorAll('.sync-line-item')) {
+      btn.classList.toggle('active', Number(btn.dataset.trackIdx) === activeIdx);
+    }
+  }
+
+  async function refreshYtTracklist() {
+    if (!activeTab?.id || !activeTab?.url) return;
+    if (!/^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url)) {
+      ytTracklistDetails.classList.add('hidden');
+      return;
+    }
+    try {
+      const info = await chrome.tabs.sendMessage(activeTab.id, { type: 'FL_YT_GET_TRACKLIST' });
+      renderYtTracklist(info);
+    } catch {
+      // Tab content script may still be attaching
+    }
+  }
+
   function startAppPolling() {
     stopAppPolling();
     appPollTimer = setInterval(() => {
       if (currentPage === 'app' && activeDragCount === 0 && controlInFlight === 0) {
         void fetchAppState();
+        void refreshYtTracklist();
       }
     }, 1500);
   }
@@ -449,7 +653,11 @@
     void sendAppControl({ action: 'toggle_showcase' });
   });
 
-  // Sync offset nudges
+  // Sync offset nudges (±60s)
+  btnOffM5000.addEventListener('click', () => void sendAppControl({ adjustOffsetMs: -5000 }));
+  btnOffM1000.addEventListener('click', () => void sendAppControl({ adjustOffsetMs: -1000 }));
+  btnOffP1000.addEventListener('click', () => void sendAppControl({ adjustOffsetMs: 1000 }));
+  btnOffP5000.addEventListener('click', () => void sendAppControl({ adjustOffsetMs: 5000 }));
   btnOffM500.addEventListener('click', () => void sendAppControl({ adjustOffsetMs: -500 }));
   btnOffM100.addEventListener('click', () => void sendAppControl({ adjustOffsetMs: -100 }));
   btnOffReset.addEventListener('click', () => void sendAppControl({ offsetMs: 0 }));
@@ -461,6 +669,66 @@
     () => renderOffsetUi(Number(appOffsetRange.value)),
     (silent) => ({ offsetMs: Number(appOffsetRange.value), silent }),
   );
+
+  // Remix / Speed Up / Tap-Sync controls
+  for (const btn of ratePresetButtons) {
+    btn.addEventListener('click', () => {
+      const rate = Number(btn.dataset.rate || 1.0);
+      void sendAppControl({ lyricRate: rate });
+    });
+  }
+
+  bindLiveInput(
+    appLyricRateRange,
+    () => {
+      appLyricRateLabel.textContent = `${Number(appLyricRateRange.value).toFixed(2)}x`;
+    },
+    (silent) => ({ lyricRate: Number(appLyricRateRange.value), silent }),
+  );
+
+  btnTapSyncFirst.addEventListener('click', () => void sendAppControl({ action: 'tap_sync_first' }));
+  btnSaveWarpedLrc.addEventListener('click', () =>
+    void sendAppControl({ action: 'save_warped_override' }),
+  );
+  btnResetTimeMap.addEventListener('click', () => void sendAppControl({ action: 'reset_time_map' }));
+
+  syncLineFilter.addEventListener('input', () => {
+    if (appState) renderRemixSyncLines(appState, true);
+  });
+
+  syncLineList.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.sync-line-item');
+    if (!btn) return;
+    const idx = Number(btn.dataset.lineIdx);
+    if (Number.isInteger(idx) && idx >= 0) {
+      void sendAppControl({ anchorLineIdx: idx });
+    }
+  });
+
+  ytTracklistList.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('.sync-line-item');
+    if (!btn || !activeTab?.id) return;
+    const idx = Number(btn.dataset.trackIdx);
+    if (!Number.isInteger(idx) || idx < 0) return;
+    try {
+      await chrome.tabs.sendMessage(activeTab.id, { type: 'FL_YT_SELECT_TRACK', index: idx });
+      void refreshYtTracklist();
+      setTimeout(() => void fetchAppState(), 300);
+    } catch {
+      // Ignore
+    }
+  });
+
+  btnYtTracklistAuto.addEventListener('click', async () => {
+    if (!activeTab?.id) return;
+    try {
+      await chrome.tabs.sendMessage(activeTab.id, { type: 'FL_YT_SELECT_TRACK', index: null });
+      void refreshYtTracklist();
+      setTimeout(() => void fetchAppState(), 300);
+    } catch {
+      // Ignore
+    }
+  });
 
   btnAppRefetch.addEventListener('click', () => void sendAppControl({ action: 'refetch_lyrics' }));
   btnAppClearOverride.addEventListener('click', () => void sendAppControl({ action: 'clear_override' }));
@@ -817,6 +1085,17 @@
       activeTab?.url && /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url),
     );
     const savedPage = savedPref?.[PAGE_PREF_KEY];
+
+    // If the user opened a YouTube tab BEFORE enabling/reloading the extension,
+    // opening the popup automatically re-attaches content.js + injected.js (no F5 required!)
+    if (isMediaSite && activeTab?.id) {
+      void sendMsg({ type: 'FL_ENSURE_YT_ATTACH', tabId: activeTab.id }).then(() => {
+        setTimeout(() => {
+          void refreshYtTracklist();
+          void fetchAppState();
+        }, 280);
+      });
+    }
 
     if (ttsBusy) {
       setPage('reader', false);

@@ -1,6 +1,6 @@
 use crate::lrc::LyricFormat;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{token_similarity, version_tag_penalty};
+use crate::providers::{is_version_mismatch, token_similarity, version_tag_penalty};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -99,6 +99,7 @@ pub async fn fetch_exact(
     album: String,
     duration: f64,
     target_dur: Option<f64>,
+    query_tags: HashSet<&'static str>,
 ) -> (bool, Option<MatchedLyrics>) {
     let mut params = vec![("track_name", title), ("artist_name", artist)];
     if !album.trim().is_empty() {
@@ -127,19 +128,24 @@ pub async fn fetch_exact(
     let Some(lrc) = item.synced_lyrics.filter(|s| !s.trim().is_empty()) else {
         return (true, None);
     };
+    let cand_label = format!("{} {}", item.track_name, item.album_name);
+    let mismatched = is_version_mismatch(&cand_label, &query_tags);
+    let actual_dur = if item.duration > 5.0 {
+        Some(item.duration)
+    } else {
+        None
+    };
     (
         true,
         Some(MatchedLyrics {
             raw_lrc: lrc,
-            duration: if item.duration > 5.0 {
-                item.duration
-            } else {
-                duration
-            },
+            duration: actual_dur.unwrap_or(duration),
             provider: "lrclib_exact".to_string(),
             is_plain: false,
             format: LyricFormat::Lrc,
             secondary_lrc: None,
+            is_reference_fallback: mismatched,
+            matched_duration: actual_dur,
         }),
     )
 }

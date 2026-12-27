@@ -3,19 +3,23 @@ use crate::lrc::{detect_lyric_format, LyricFormat};
 use crate::providers::amll::AmllProvider;
 use crate::providers::lrclib::{self, LrclibItem};
 use crate::providers::{
-    detect_version_tags, generate_query_hypotheses, kugou, netease, qqmusic, track_cache_key,
-    track_offset_key, ProviderConfig,
+    generate_search_plan, is_version_mismatch, kugou, netease, qqmusic, track_cache_key,
+    track_offset_key, ProviderConfig, VersionKind,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinSet;
 
 pub use crate::providers::track_signature;
 
 const NEGATIVE_CACHE_TTL_SECS: i64 = 24 * 3600; // 24 hours
+const REFERENCE_FALLBACK_CACHE_TTL_SECS: i64 = 3 * 24 * 3600; // 3 days (check sooner if a real Remix LRC appears!)
 const PLAIN_CACHE_TTL_SECS: i64 = 7 * 24 * 3600; // 7 days
 const SYNCED_CACHE_TTL_SECS: i64 = 90 * 24 * 3600; // 90 days
+const PROGRESSIVE_GRACE_MS: u64 = 850;
+const TIER2_OVERALL_DEADLINE_MS: u64 = 4500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +36,13 @@ pub struct MatchedLyrics {
     /// Optional separate secondary LRC track (e.g. NetEase `tlyric` / `romalrc` or QQ `trans`)
     #[serde(default)]
     pub secondary_lrc: Option<String>,
+    /// True when the playing track is a Remix / Speed Up / Slowed / Live version and we fell back
+    /// to the original studio track's lyrics as reference (eligible for Auto Tempo-Warp / Tap-Sync).
+    #[serde(default)]
+    pub is_reference_fallback: bool,
+    /// Actual duration reported by the lyrics source itself (distinct from the playing media duration).
+    #[serde(default)]
+    pub matched_duration: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +87,8 @@ fn load_override_by_key(key: &str) -> Option<MatchedLyrics> {
         is_plain: fmt == LyricFormat::Plain,
         format: fmt,
         secondary_lrc: None,
+        is_reference_fallback: false,
+        matched_duration: None,
     })
 }
 
@@ -136,6 +149,8 @@ fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64) -> CacheLookup {
 
     let ttl = if item.is_plain {
         PLAIN_CACHE_TTL_SECS
+    } else if item.is_reference_fallback {
+        REFERENCE_FALLBACK_CACHE_TTL_SECS
     } else {
         SYNCED_CACHE_TTL_SECS
     };
@@ -194,6 +209,173 @@ pub struct LyricsFetcher {
     amll: AmllProvider,
 }
 
+enum ProviderOutcome {
+    Amll(bool, Option<MatchedLyrics>),
+    LrclibExact(bool, Option<MatchedLyrics>),
+    LrclibSearch(bool, Vec<LrclibItem>),
+    Netease(bool, Option<MatchedLyrics>),
+    QqMusic(bool, Option<MatchedLyrics>),
+    Kugou(bool, Option<MatchedLyrics>),
+}
+
+fn duration_within(matched_dur: Option<f64>, target_dur: Option<f64>, max_delta: f64) -> bool {
+    match (matched_dur, target_dur) {
+        (Some(m), Some(t)) if m > 5.0 && t > 5.0 => (m - t).abs() <= max_delta,
+        _ => true,
+    }
+}
+
+fn is_word_level_format(fmt: LyricFormat) -> bool {
+    matches!(fmt, LyricFormat::Ttml | LyricFormat::Yrc | LyricFormat::Krc)
+}
+
+/// Checks if a secondary translation track has a compatible duration with the primary synced track
+/// so we never attach a 3:40 studio translation onto a 4:40 official MV with a 60s cinematic intro!
+fn compatible_secondary(
+    candidate: Option<&MatchedLyrics>,
+    primary_dur: Option<f64>,
+) -> Option<String> {
+    let c = candidate?;
+    let sec = c.secondary_lrc.as_ref()?;
+    if duration_within(c.matched_duration, primary_dur, 4.5) {
+        Some(sec.clone())
+    } else {
+        None
+    }
+}
+
+struct ProviderPool<'a> {
+    amll_res: Option<MatchedLyrics>,
+    ex_res: Option<MatchedLyrics>,
+    all_lrclib_candidates: &'a [LrclibItem],
+    ne_res: Option<MatchedLyrics>,
+    qq_res: Option<MatchedLyrics>,
+    kg_res: Option<MatchedLyrics>,
+    all_hyps: &'a [(String, String)],
+    query_tags: &'a std::collections::HashSet<&'static str>,
+    target_dur: Option<f64>,
+    duration: f64,
+    allow_reference_fallback: bool,
+}
+
+fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
+    let ProviderPool {
+        amll_res,
+        ex_res,
+        all_lrclib_candidates,
+        ne_res,
+        qq_res,
+        kg_res,
+        all_hyps,
+        query_tags,
+        target_dur,
+        duration,
+        allow_reference_fallback,
+    } = pool;
+    let eligible = |m: &MatchedLyrics| -> bool { allow_reference_fallback || !m.is_reference_fallback };
+
+    // Determine best duration-matched LRCLIB search candidate first (needed for AMLL duration arbitration)
+    let best_lrclib_search = all_lrclib_candidates
+        .iter()
+        .filter_map(|it| {
+            lrclib::score_lrclib_item(it, all_hyps, query_tags, target_dur, true).map(|sc| {
+                let cand_label = format!("{} {}", it.track_name, it.album_name);
+                let is_ref = is_version_mismatch(&cand_label, query_tags);
+                (it, sc, is_ref)
+            })
+        })
+        .filter(|(_, _, is_ref)| allow_reference_fallback || !is_ref)
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .and_then(|(best, _, is_ref)| {
+            best.synced_lyrics.as_ref().map(|lrc| {
+                let md = if best.duration > 5.0 {
+                    Some(best.duration)
+                } else {
+                    None
+                };
+                MatchedLyrics {
+                    raw_lrc: lrc.clone(),
+                    duration: md.unwrap_or(duration),
+                    provider: "lrclib_cleaned".to_string(),
+                    is_plain: false,
+                    format: LyricFormat::Lrc,
+                    secondary_lrc: None,
+                    is_reference_fallback: is_ref,
+                    matched_duration: md,
+                }
+            })
+        });
+
+    let has_tight_duration_lrc = ex_res
+        .as_ref()
+        .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0))
+        || best_lrclib_search
+            .as_ref()
+            .is_some_and(|m| duration_within(m.matched_duration, target_dur, 6.0))
+        || qq_res
+            .as_ref()
+            .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0))
+        || ne_res
+            .as_ref()
+            .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0));
+
+    // Priority 1: True Word-Level Karaoke (AMLL TTML > NetEase YRC > Kugou KRC)
+    // Guard AMLL against severe duration mismatch (>18s, e.g. 5:00 MV vs 3:25 album TTML)
+    // when another provider has a tight duration match!
+    if let Some(ref amll_hit) = amll_res {
+        if eligible(amll_hit) {
+            let amll_dur_ok =
+                !has_tight_duration_lrc || duration_within(amll_hit.matched_duration, target_dur, 18.0);
+            if amll_dur_ok {
+                return Some(amll_hit.clone());
+            }
+        }
+    }
+    if let Some(ref ne) = ne_res {
+        if eligible(ne) && ne.format == LyricFormat::Yrc {
+            return Some(ne.clone());
+        }
+    }
+    if let Some(ref kg) = kg_res {
+        if eligible(kg) && kg.format == LyricFormat::Krc {
+            return Some(kg.clone());
+        }
+    }
+
+    // Priority 2: LRCLIB Exact & Scored Search (with duration-checked bilingual bonus)
+    if let Some(mut exact_hit) = ex_res.filter(eligible) {
+        if exact_hit.secondary_lrc.is_none() {
+            exact_hit.secondary_lrc = compatible_secondary(ne_res.as_ref(), exact_hit.matched_duration)
+                .or_else(|| compatible_secondary(qq_res.as_ref(), exact_hit.matched_duration));
+        }
+        return Some(exact_hit);
+    }
+
+    if let Some(mut cleaned_hit) = best_lrclib_search {
+        if cleaned_hit.secondary_lrc.is_none() {
+            cleaned_hit.secondary_lrc =
+                compatible_secondary(ne_res.as_ref(), cleaned_hit.matched_duration)
+                    .or_else(|| compatible_secondary(qq_res.as_ref(), cleaned_hit.matched_duration));
+        }
+        return Some(cleaned_hit);
+    }
+
+    // Priority 3: Line-level QQ Music / NetEase / Kugou, then deferred AMLL if nothing else matched
+    if let Some(qq) = qq_res.filter(eligible) {
+        return Some(qq);
+    }
+    if let Some(ne) = ne_res.filter(eligible) {
+        return Some(ne);
+    }
+    if let Some(kg) = kg_res.filter(eligible) {
+        return Some(kg);
+    }
+    if let Some(amll_hit) = amll_res.filter(eligible) {
+        return Some(amll_hit);
+    }
+    None
+}
+
 impl LyricsFetcher {
     pub fn new() -> Self {
         Self {
@@ -225,14 +407,17 @@ impl LyricsFetcher {
         }
     }
 
-    /// Truly Parallel Multi-Provider Matcher prioritizing Word-Level Karaoke (TTML / YRC / KRC / eLRC)
-    /// over Line-Level LRC (LRCLIB / QQ Music / NetEase / Kugou) over Plain fallback:
+    /// Progressive-Race Multi-Provider Matcher (eliminates 7–14s tail-latency blocking!):
     /// 0. User dropped/saved manual override (.lrc / .ttml / .yrc / .krc)
     /// 1. Local disk cache keyed by `(sig, duration_bucket, provider_bitmask)`
-    /// 2. Full-parallel fan-out: AMLL TTML (streaming disk index) + LRCLIB Exact + LRCLIB Search
-    ///    + NetEase (YRC + filtered tlyric/romalrc) + QQ Music (LRC + filtered trans) + Kugou (KRC)
-    /// 3. Reversed-hypothesis fallback for NetEase / QQ Music / Kugou if nothing synced found yet
-    /// 4. LRCLIB Plain Lyrics fallback
+    /// 2. Progressive parallel fan-out via `JoinSet`:
+    ///    - Remix-aware: searches version-preserving hypotheses alongside base hypotheses
+    ///    - Immediate win on duration-verified Word-Level match (AMLL TTML / NetEase YRC / Kugou KRC)
+    ///    - 850ms grace window after first strong Line-Level match so a hung server never blocks lyrics!
+    ///    - 4.5s overall deadline on Tier 2
+    /// 3. Reversed-hypothesis fallback for Asian tracks if nothing synced found yet
+    /// 4. Reference-original fallback (for Remixes / Speed Up / Slowed with no dedicated Remix LRC)
+    /// 5. LRCLIB Plain Lyrics fallback
     pub async fn match_track(
         &self,
         title: &str,
@@ -260,260 +445,341 @@ impl LyricsFetcher {
         }
 
         let target_dur = if duration > 5.0 { Some(duration) } else { None };
-        let hyps = generate_query_hypotheses(title, artist);
-        let query_tags = detect_version_tags(&format!("{title} {artist}"));
+        let plan = generate_search_plan(title, artist);
+        let query_tags = plan.query_tags.clone();
+        let is_remix_query = plan.version_kind != VersionKind::Original;
+
+        // Combine version-preserving hypotheses first (if remix) followed by base hypotheses
+        let mut all_hyps: Vec<(String, String)> = Vec::new();
+        for h in &plan.remix_hyps {
+            all_hyps.push(h.clone());
+        }
+        for h in &plan.base_hyps {
+            if !all_hyps.contains(h) {
+                all_hyps.push(h.clone());
+            }
+        }
+
         let mut any_network_ok = false;
-
         let client = self.http_client();
+        let mut set: JoinSet<ProviderOutcome> = JoinSet::new();
 
-        // Tier 2: Launch ALL enabled providers in parallel so no single slow source blocks others!
-        let amll_task = if pcfg.enable_amll {
+        // Tier 2: Spawn ALL enabled providers into a single Progressive JoinSet
+        if pcfg.enable_amll {
             let amll = self.amll.clone();
             let c = client.clone();
-            let h = hyps.clone();
+            let h = all_hyps.clone();
             let tags = query_tags.clone();
-            Some(tokio::spawn(async move {
-                amll.search(c, h, tags, duration).await
-            }))
-        } else {
-            None
-        };
+            set.spawn(async move {
+                let (ok, res) = amll.search(c, h, tags, duration).await;
+                ProviderOutcome::Amll(ok, res)
+            });
+        }
 
-        let lrclib_exact_task = if pcfg.enable_lrclib {
-            hyps.iter().find(|(_, a)| !a.is_empty()).map(|(t, a)| {
-                tokio::spawn(lrclib::fetch_exact(
-                    client.clone(),
-                    t.clone(),
-                    a.clone(),
-                    album.to_string(),
-                    duration,
-                    target_dur,
-                ))
-            })
-        } else {
-            None
-        };
-
-        let mut lrclib_tasks = Vec::new();
         if pcfg.enable_lrclib {
-            for hyp in hyps.iter().take(3) {
-                lrclib_tasks.push(tokio::spawn(lrclib::fetch_search(
-                    client.clone(),
-                    Some(hyp.clone()),
-                )));
+            if let Some((t, a)) = all_hyps.iter().find(|(_, a)| !a.is_empty()) {
+                let c = client.clone();
+                let tt = t.clone();
+                let aa = a.clone();
+                let alb = album.to_string();
+                let tags = query_tags.clone();
+                set.spawn(async move {
+                    let (ok, res) =
+                        lrclib::fetch_exact(c, tt, aa, alb, duration, target_dur, tags).await;
+                    ProviderOutcome::LrclibExact(ok, res)
+                });
+            }
+            // For remixes, search both remix_hyps[0] and base_hyps[0..2] in parallel
+            let mut search_targets: Vec<(String, String)> = Vec::new();
+            if let Some(rh) = plan.remix_hyps.first() {
+                search_targets.push(rh.clone());
+            }
+            for bh in plan.base_hyps.iter().take(if is_remix_query { 2 } else { 3 }) {
+                if !search_targets.contains(bh) {
+                    search_targets.push(bh.clone());
+                }
+            }
+            for hyp in search_targets {
+                let c = client.clone();
+                set.spawn(async move {
+                    let (ok, items) = lrclib::fetch_search(c, Some(hyp)).await;
+                    ProviderOutcome::LrclibSearch(ok, items)
+                });
             }
         }
 
-        let ne_task = if pcfg.enable_netease {
-            hyps.first().map(|(ht, ha)| {
-                tokio::spawn(netease::search(
-                    client.clone(),
-                    ht.clone(),
-                    ha.clone(),
-                    target_dur,
-                    query_tags.clone(),
-                ))
-            })
-        } else {
-            None
-        };
+        // Primary search targets for NetEase / QQ / Kugou:
+        // - Original track: `base_hyps[0]`
+        // - Remix track: BOTH `remix_hyps[0]` (try to find true Remix LRC) AND `base_hyps[0]` (reference fallback)
+        let mut asian_targets: Vec<(String, String)> = Vec::new();
+        if let Some(rh) = plan.remix_hyps.first() {
+            asian_targets.push(rh.clone());
+        }
+        if let Some(bh) = plan.base_hyps.first() {
+            if !asian_targets.contains(bh) {
+                asian_targets.push(bh.clone());
+            }
+        }
 
-        let qq_task = if pcfg.enable_qqmusic {
-            hyps.first().map(|(ht, ha)| {
-                tokio::spawn(qqmusic::search(
-                    client.clone(),
-                    ht.clone(),
-                    ha.clone(),
-                    target_dur,
-                    query_tags.clone(),
-                ))
-            })
-        } else {
-            None
-        };
+        for (ht, ha) in asian_targets {
+            if pcfg.enable_netease {
+                let c = client.clone();
+                let t = ht.clone();
+                let a = ha.clone();
+                let tags = query_tags.clone();
+                set.spawn(async move {
+                    let (ok, res) = netease::search(c, t, a, target_dur, tags).await;
+                    ProviderOutcome::Netease(ok, res)
+                });
+            }
+            if pcfg.enable_qqmusic {
+                let c = client.clone();
+                let t = ht.clone();
+                let a = ha.clone();
+                let tags = query_tags.clone();
+                set.spawn(async move {
+                    let (ok, res) = qqmusic::search(c, t, a, target_dur, tags).await;
+                    ProviderOutcome::QqMusic(ok, res)
+                });
+            }
+            if pcfg.enable_kugou {
+                let c = client.clone();
+                let t = ht.clone();
+                let a = ha.clone();
+                let tags = query_tags.clone();
+                set.spawn(async move {
+                    let (ok, res) = kugou::search(c, t, a, target_dur, tags).await;
+                    ProviderOutcome::Kugou(ok, res)
+                });
+            }
+        }
 
-        let kg_task = if pcfg.enable_kugou {
-            hyps.first().map(|(ht, ha)| {
-                tokio::spawn(kugou::search(
-                    client.clone(),
-                    ht.clone(),
-                    ha.clone(),
-                    target_dur,
-                    query_tags.clone(),
-                ))
-            })
-        } else {
-            None
-        };
-
-        // Collect all parallel results
-        let (amll_ok, amll_res) = match amll_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
-        };
-        let (ex_ok, ex_res) = match lrclib_exact_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
-        };
+        let mut amll_res: Option<MatchedLyrics> = None;
+        let mut ex_res: Option<MatchedLyrics> = None;
         let mut all_lrclib_candidates: Vec<LrclibItem> = Vec::new();
-        for task in lrclib_tasks {
-            let (ok, items) = task.await.unwrap_or((false, Vec::new()));
-            if ok {
-                any_network_ok = true;
+        let mut ne_res: Option<MatchedLyrics> = None;
+        let mut qq_res: Option<MatchedLyrics> = None;
+        let mut kg_res: Option<MatchedLyrics> = None;
+
+        let keep_better = |slot: &mut Option<MatchedLyrics>, incoming: Option<MatchedLyrics>| {
+            let Some(cand) = incoming else {
+                return;
+            };
+            let replace = match slot {
+                None => true,
+                Some(cur) => {
+                    // Always prefer exact version match over reference fallback, and word-level over line-level
+                    (cur.is_reference_fallback && !cand.is_reference_fallback)
+                        || (cur.is_reference_fallback == cand.is_reference_fallback
+                            && !is_word_level_format(cur.format)
+                            && is_word_level_format(cand.format))
+                }
+            };
+            if replace {
+                *slot = Some(cand);
             }
-            all_lrclib_candidates.extend(items);
-        }
-        let (ne_ok, ne_res) = match ne_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
         };
-        let (qq_ok, qq_res) = match qq_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
-        };
-        let (kg_ok, kg_res) = match kg_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
-        };
 
-        if amll_ok || ex_ok || ne_ok || qq_ok || kg_ok {
-            any_network_ok = true;
-        }
+        let overall_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(TIER2_OVERALL_DEADLINE_MS);
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
 
-        // Priority 1: True word-level karaoke (AMLL TTML > NetEase YRC > Kugou KRC)
-        if let Some(amll_hit) = amll_res {
-            save_cached(&cache_key, &amll_hit);
-            return Some(amll_hit);
-        }
-        if let Some(ref ne) = ne_res {
-            if ne.format == LyricFormat::Yrc {
-                save_cached(&cache_key, ne);
-                return Some(ne.clone());
+        while !set.is_empty() {
+            let effective_deadline = match grace_deadline {
+                Some(g) => g.min(overall_deadline),
+                None => overall_deadline,
+            };
+            let next_res = tokio::time::timeout_at(effective_deadline, set.join_next()).await;
+            let outcome = match next_res {
+                Ok(Some(Ok(out))) => out,
+                Ok(Some(Err(_))) => continue,
+                Ok(None) | Err(_) => break,
+            };
+
+            match outcome {
+                ProviderOutcome::Amll(ok, res) => {
+                    any_network_ok |= ok;
+                    keep_better(&mut amll_res, res);
+                }
+                ProviderOutcome::LrclibExact(ok, res) => {
+                    any_network_ok |= ok;
+                    keep_better(&mut ex_res, res);
+                }
+                ProviderOutcome::LrclibSearch(ok, items) => {
+                    any_network_ok |= ok;
+                    all_lrclib_candidates.extend(items);
+                }
+                ProviderOutcome::Netease(ok, res) => {
+                    any_network_ok |= ok;
+                    keep_better(&mut ne_res, res);
+                }
+                ProviderOutcome::QqMusic(ok, res) => {
+                    any_network_ok |= ok;
+                    keep_better(&mut qq_res, res);
+                }
+                ProviderOutcome::Kugou(ok, res) => {
+                    any_network_ok |= ok;
+                    keep_better(&mut kg_res, res);
+                }
+            }
+
+            // Immediate Win check: duration-verified Word-Level exact match -> return immediately!
+            let amll_instant_win = amll_res.as_ref().is_some_and(|m| {
+                !m.is_reference_fallback && duration_within(m.matched_duration, target_dur, 15.0)
+            });
+            let yrc_instant_win = ne_res.as_ref().is_some_and(|m| {
+                !m.is_reference_fallback
+                    && m.format == LyricFormat::Yrc
+                    && duration_within(m.matched_duration, target_dur, 6.0)
+            });
+            let krc_instant_win = kg_res.as_ref().is_some_and(|m| {
+                !m.is_reference_fallback
+                    && m.format == LyricFormat::Krc
+                    && duration_within(m.matched_duration, target_dur, 6.0)
+            });
+            if amll_instant_win || yrc_instant_win || krc_instant_win {
+                break;
+            }
+
+            // Grace Window trigger: once we have a strong synced non-fallback candidate,
+            // wait at most 850ms for fast word-level sources so a hung server never blocks for 7s!
+            if grace_deadline.is_none() {
+                let has_strong_synced = ex_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                    || qq_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                    || ne_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                    || kg_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                    || all_lrclib_candidates.iter().any(|it| {
+                        lrclib::score_lrclib_item(it, &all_hyps, &query_tags, target_dur, true)
+                            .is_some()
+                            && !is_version_mismatch(
+                                &format!("{} {}", it.track_name, it.album_name),
+                                &query_tags,
+                            )
+                    });
+                if has_strong_synced {
+                    grace_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(PROGRESSIVE_GRACE_MS));
+                }
             }
         }
-        if let Some(ref kg) = kg_res {
-            if kg.format == LyricFormat::Krc {
-                save_cached(&cache_key, kg);
-                return Some(kg.clone());
-            }
-        }
+        set.abort_all();
 
-        // Optional bonus bilingual translation from NetEase or QQ Music
-        let bonus_secondary = ne_res
-            .as_ref()
-            .and_then(|n| n.secondary_lrc.clone())
-            .or_else(|| qq_res.as_ref().and_then(|q| q.secondary_lrc.clone()));
-
-        // Priority 2: LRCLIB Exact & Scored Search
-        if let Some(mut exact_hit) = ex_res {
-            if exact_hit.secondary_lrc.is_none() {
-                exact_hit.secondary_lrc = bonus_secondary;
-            }
-            save_cached(&cache_key, &exact_hit);
-            return Some(exact_hit);
-        }
-
-        if let Some((best, _)) = all_lrclib_candidates
-            .iter()
-            .filter_map(|it| {
-                lrclib::score_lrclib_item(it, &hyps, &query_tags, target_dur, true)
-                    .map(|sc| (it, sc))
-            })
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        {
-            if let Some(ref lrc) = best.synced_lyrics {
-                let matched = MatchedLyrics {
-                    raw_lrc: lrc.clone(),
-                    duration: if best.duration > 5.0 {
-                        best.duration
-                    } else {
-                        duration
-                    },
-                    provider: "lrclib_cleaned".to_string(),
-                    is_plain: false,
-                    format: LyricFormat::Lrc,
-                    secondary_lrc: bonus_secondary,
-                };
-                save_cached(&cache_key, &matched);
-                return Some(matched);
-            }
-        }
-
-        // Priority 3: Line-level QQ Music / NetEase / Kugou
-        if let Some(qq) = qq_res {
-            save_cached(&cache_key, &qq);
-            return Some(qq);
-        }
-        if let Some(ne) = ne_res {
-            save_cached(&cache_key, &ne);
-            return Some(ne);
-        }
-        if let Some(kg) = kg_res {
-            save_cached(&cache_key, &kg);
-            return Some(kg);
+        // Pass 1: Prefer an EXACT version match (not a reference fallback!)
+        if let Some(best_exact) = pick_best_from_pool(ProviderPool {
+            amll_res: amll_res.clone(),
+            ex_res: ex_res.clone(),
+            all_lrclib_candidates: &all_lrclib_candidates,
+            ne_res: ne_res.clone(),
+            qq_res: qq_res.clone(),
+            kg_res: kg_res.clone(),
+            all_hyps: &all_hyps,
+            query_tags: &query_tags,
+            target_dur,
+            duration,
+            allow_reference_fallback: false,
+        }) {
+            save_cached(&cache_key, &best_exact);
+            return Some(best_exact);
         }
 
         // Tier 3: Second-hypothesis fallback (handles reversed "Title - Artist" on Asian tracks)
-        if let Some((ht, ha)) = hyps.get(1) {
-            let ne2 = if pcfg.enable_netease {
-                Some(tokio::spawn(netease::search(
-                    client.clone(),
-                    ht.clone(),
-                    ha.clone(),
-                    target_dur,
-                    query_tags.clone(),
-                )))
-            } else {
-                None
-            };
-            let qq2 = if pcfg.enable_qqmusic {
-                Some(tokio::spawn(qqmusic::search(
-                    client.clone(),
-                    ht.clone(),
-                    ha.clone(),
-                    target_dur,
-                    query_tags.clone(),
-                )))
-            } else {
-                None
-            };
-            let kg2 = if pcfg.enable_kugou {
-                Some(tokio::spawn(kugou::search(
-                    client.clone(),
-                    ht.clone(),
-                    ha.clone(),
-                    target_dur,
-                    query_tags.clone(),
-                )))
-            } else {
-                None
-            };
-            let (ne2_ok, ne2_res) = match ne2 {
-                Some(t) => t.await.unwrap_or((false, None)),
-                None => (false, None),
-            };
-            let (qq2_ok, qq2_res) = match qq2 {
-                Some(t) => t.await.unwrap_or((false, None)),
-                None => (false, None),
-            };
-            let (kg2_ok, kg2_res) = match kg2 {
-                Some(t) => t.await.unwrap_or((false, None)),
-                None => (false, None),
-            };
-            if ne2_ok || qq2_ok || kg2_ok {
-                any_network_ok = true;
+        if let Some((ht, ha)) = plan.base_hyps.get(1) {
+            let mut t3_set: JoinSet<ProviderOutcome> = JoinSet::new();
+            if pcfg.enable_netease {
+                let c = client.clone();
+                let t = ht.clone();
+                let a = ha.clone();
+                let tags = query_tags.clone();
+                t3_set.spawn(async move {
+                    let (ok, res) = netease::search(c, t, a, target_dur, tags).await;
+                    ProviderOutcome::Netease(ok, res)
+                });
             }
-            if let Some(ne) = ne2_res {
-                save_cached(&cache_key, &ne);
-                return Some(ne);
+            if pcfg.enable_qqmusic {
+                let c = client.clone();
+                let t = ht.clone();
+                let a = ha.clone();
+                let tags = query_tags.clone();
+                t3_set.spawn(async move {
+                    let (ok, res) = qqmusic::search(c, t, a, target_dur, tags).await;
+                    ProviderOutcome::QqMusic(ok, res)
+                });
             }
-            if let Some(qq) = qq2_res {
-                save_cached(&cache_key, &qq);
-                return Some(qq);
+            if pcfg.enable_kugou {
+                let c = client.clone();
+                let t = ht.clone();
+                let a = ha.clone();
+                let tags = query_tags.clone();
+                t3_set.spawn(async move {
+                    let (ok, res) = kugou::search(c, t, a, target_dur, tags).await;
+                    ProviderOutcome::Kugou(ok, res)
+                });
             }
-            if let Some(kg) = kg2_res {
-                save_cached(&cache_key, &kg);
-                return Some(kg);
+            let t3_deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
+            while !t3_set.is_empty() {
+                match tokio::time::timeout_at(t3_deadline, t3_set.join_next()).await {
+                    Ok(Some(Ok(ProviderOutcome::Netease(ok, res)))) => {
+                        any_network_ok |= ok;
+                        keep_better(&mut ne_res, res);
+                    }
+                    Ok(Some(Ok(ProviderOutcome::QqMusic(ok, res)))) => {
+                        any_network_ok |= ok;
+                        keep_better(&mut qq_res, res);
+                    }
+                    Ok(Some(Ok(ProviderOutcome::Kugou(ok, res)))) => {
+                        any_network_ok |= ok;
+                        keep_better(&mut kg_res, res);
+                    }
+                    Ok(Some(Ok(_))) | Ok(Some(Err(_))) => continue,
+                    Ok(None) | Err(_) => break,
+                }
+                if ne_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                    || qq_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                    || kg_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                {
+                    break;
+                }
+            }
+            t3_set.abort_all();
+
+            if let Some(best_t3) = pick_best_from_pool(ProviderPool {
+                amll_res: None,
+                ex_res: None,
+                all_lrclib_candidates: &[],
+                ne_res: ne_res.clone(),
+                qq_res: qq_res.clone(),
+                kg_res: kg_res.clone(),
+                all_hyps: &all_hyps,
+                query_tags: &query_tags,
+                target_dur,
+                duration,
+                allow_reference_fallback: false,
+            }) {
+                save_cached(&cache_key, &best_t3);
+                return Some(best_t3);
+            }
+        }
+
+        // Pass 2 (Remix Reference Fallback): No dedicated Remix LRC found — return the best Original
+        // lyrics explicitly flagged `is_reference_fallback = true` so Phase 2 Tempo-Warp & Tap-Sync
+        // can align it cleanly to the Remix/SpeedUp/Slowed track!
+        if is_remix_query {
+            if let Some(mut ref_hit) = pick_best_from_pool(ProviderPool {
+                amll_res,
+                ex_res,
+                all_lrclib_candidates: &all_lrclib_candidates,
+                ne_res,
+                qq_res,
+                kg_res,
+                all_hyps: &all_hyps,
+                query_tags: &query_tags,
+                target_dur,
+                duration,
+                allow_reference_fallback: true,
+            }) {
+                ref_hit.is_reference_fallback = true;
+                save_cached(&cache_key, &ref_hit);
+                return Some(ref_hit);
             }
         }
 
@@ -521,24 +787,27 @@ impl LyricsFetcher {
         if let Some((best_plain, _)) = all_lrclib_candidates
             .iter()
             .filter_map(|it| {
-                lrclib::score_lrclib_item(it, &hyps, &query_tags, target_dur, false)
+                lrclib::score_lrclib_item(it, &all_hyps, &query_tags, target_dur, false)
                     .map(|sc| (it, sc))
             })
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         {
             if let Some(ref plain) = best_plain.plain_lyrics {
                 if !plain.trim().is_empty() {
+                    let md = if best_plain.duration > 5.0 {
+                        Some(best_plain.duration)
+                    } else {
+                        None
+                    };
                     let matched = MatchedLyrics {
                         raw_lrc: plain.clone(),
-                        duration: if best_plain.duration > 5.0 {
-                            best_plain.duration
-                        } else {
-                            duration
-                        },
+                        duration: md.unwrap_or(duration),
                         provider: "lrclib_plain".to_string(),
                         is_plain: true,
                         format: LyricFormat::Plain,
                         secondary_lrc: None,
+                        is_reference_fallback: is_remix_query,
+                        matched_duration: md,
                     };
                     save_cached(&cache_key, &matched);
                     return Some(matched);
@@ -558,7 +827,8 @@ impl LyricsFetcher {
 mod tests {
     use super::*;
     use crate::providers::{
-        choose_secondary_lrc, clean_artist_text, clean_single_text, token_similarity,
+        choose_secondary_lrc, clean_artist_text, clean_single_text, detect_version_tags,
+        generate_query_hypotheses, token_similarity, version_tag_penalty,
     };
 
     #[test]
@@ -667,6 +937,8 @@ mod tests {
                 is_plain: true,
                 format: LyricFormat::Plain,
                 secondary_lrc: None,
+                is_reference_fallback: false,
+                matched_duration: None,
             }),
         };
         assert!(matches!(
@@ -684,6 +956,8 @@ mod tests {
                 is_plain: false,
                 format: LyricFormat::Yrc,
                 secondary_lrc: Some("[00:01.00] xin chào".into()),
+                is_reference_fallback: false,
+                matched_duration: Some(180.0),
             }),
         };
         match evaluate_cache_entry(synced_fresh, now) {
@@ -694,5 +968,110 @@ mod tests {
             }
             _ => panic!("Expected cache hit"),
         }
+
+        // Reference fallback (original lyrics used for a Remix) expires after 3 days, not 90 days!
+        let ref_old = DiskCacheEntry {
+            cached_at_unix: now - REFERENCE_FALLBACK_CACHE_TTL_SECS - 10,
+            not_found: false,
+            matched: Some(MatchedLyrics {
+                raw_lrc: "[00:01.00] hi".into(),
+                duration: 180.0,
+                provider: "lrclib_exact".into(),
+                is_plain: false,
+                format: LyricFormat::Lrc,
+                secondary_lrc: None,
+                is_reference_fallback: true,
+                matched_duration: Some(180.0),
+            }),
+        };
+        assert!(matches!(evaluate_cache_entry(ref_old, now), CacheLookup::Miss));
+    }
+
+    #[test]
+    fn test_remix_signature_separation_and_two_way_penalty() {
+        let sig_orig = track_signature("Nơi Này Có Anh", "Sơn Tùng M-TP");
+        let sig_remix = track_signature("Nơi Này Có Anh (Vinahouse Remix)", "Sơn Tùng M-TP");
+        let sig_speed = track_signature("Nơi Này Có Anh (Speed Up)", "Sơn Tùng M-TP");
+        assert_ne!(sig_orig, sig_remix);
+        assert_ne!(sig_orig, sig_speed);
+        assert_ne!(sig_remix, sig_speed);
+
+        // False-positive guard on ordinary song titles!
+        assert!(detect_version_tags("Live Forever - Oasis").is_empty());
+        assert!(detect_version_tags("Discover Me").is_empty());
+        assert!(detect_version_tags("Our House").is_empty());
+
+        // Plan classification
+        let plan_vh = generate_search_plan("Cắt Đôi Nỗi Sầu (Vinahouse Remix)", "Tăng Duy Tân");
+        assert_eq!(plan_vh.version_kind, VersionKind::StructuralRemix);
+        assert!(!plan_vh.remix_hyps.is_empty());
+        assert!(plan_vh.remix_hyps[0].0.to_lowercase().contains("vinahouse"));
+
+        let plan_su = generate_search_plan("Em Của Ngày Hôm Qua (Speed Up)", "Sơn Tùng M-TP");
+        assert_eq!(plan_su.version_kind, VersionKind::LinearTempoShift);
+
+        // Two-way penalty: when searching a Remix, actual Remix candidate beats Original!
+        let pen_remix_cand =
+            version_tag_penalty("Cắt Đôi Nỗi Sầu (Vinahouse Remix)", &plan_vh.query_tags);
+        let pen_orig_cand = version_tag_penalty("Cắt Đôi Nỗi Sầu", &plan_vh.query_tags);
+        assert!(
+            pen_remix_cand < pen_orig_cand,
+            "Remix candidate ({pen_remix_cand}) must beat Original ({pen_orig_cand})"
+        );
+    }
+
+    #[test]
+    fn test_amll_duration_mismatch_yields_to_exact_lrclib_and_secondary_check() {
+        let amll_short = MatchedLyrics {
+            raw_lrc: "<tt></tt>".into(),
+            duration: 200.0,
+            provider: "amll_ttml".into(),
+            is_plain: false,
+            format: LyricFormat::Ttml,
+            secondary_lrc: None,
+            is_reference_fallback: false,
+            matched_duration: Some(200.0), // 3:20 album edit
+        };
+        let lrclib_mv = MatchedLyrics {
+            raw_lrc: "[00:45.00] MV start".into(),
+            duration: 280.0,
+            provider: "lrclib_exact".into(),
+            is_plain: false,
+            format: LyricFormat::Lrc,
+            secondary_lrc: None,
+            is_reference_fallback: false,
+            matched_duration: Some(280.0), // 4:40 MV edit matching playing duration!
+        };
+        let ne_short_trans = MatchedLyrics {
+            raw_lrc: "[00:05.00] orig".into(),
+            duration: 200.0,
+            provider: "netease".into(),
+            is_plain: false,
+            format: LyricFormat::Lrc,
+            secondary_lrc: Some("[00:05.00] misaligned translation".into()),
+            is_reference_fallback: false,
+            matched_duration: Some(200.0), // 80s shorter than MV -> MUST NOT attach!
+        };
+
+        let picked = pick_best_from_pool(ProviderPool {
+            amll_res: Some(amll_short),
+            ex_res: Some(lrclib_mv),
+            all_lrclib_candidates: &[],
+            ne_res: Some(ne_short_trans),
+            qq_res: None,
+            kg_res: None,
+            all_hyps: &[("Song".into(), "Artist".into())],
+            query_tags: &std::collections::HashSet::new(),
+            target_dur: Some(281.0),
+            duration: 281.0,
+            allow_reference_fallback: false,
+        })
+        .expect("should pick duration-matched MV LRC over mismatched AMLL");
+
+        assert_eq!(picked.provider, "lrclib_exact");
+        assert_eq!(
+            picked.secondary_lrc, None,
+            "Must NOT attach 200s translation onto 280s MV track"
+        );
     }
 }

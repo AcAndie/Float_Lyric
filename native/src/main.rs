@@ -14,9 +14,10 @@ mod state;
 mod window;
 
 use bridge_http::{BridgeControlRequest, ExtensionMediaPacket};
-use clock::MediaClock;
+use clock::{LyricTimeMap, MediaClock};
 use config::{load_config, prune_disk_cache};
 use lyrics::LyricsFetcher;
+use providers::VersionKind;
 use renderer::Direct2DRenderer;
 use smtc::SmtcSnapshot;
 use state::{AppState, LyricsReadyMsg};
@@ -26,9 +27,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 use window::{
     add_tray_icon, apply_display_affinity, clamp_to_visible_monitor, compute_corner_pos, wnd_proc,
-    VsyncPacer, WakeSender, APP_STATE, HK_OFFSET_MINUS, HK_OFFSET_PLUS, HK_TOGGLE_LOCK,
-    HK_TOGGLE_VISIBLE, MAX_WIN_H, MAX_WIN_W, MIN_WIN_H, MIN_WIN_W, TASKBAR_CREATED_MSG,
-    WM_SHOW_EXISTING,
+    VsyncPacer, WakeSender, APP_STATE, HK_OFFSET_MINUS, HK_OFFSET_PLUS, HK_TAP_SYNC,
+    HK_TOGGLE_LOCK, HK_TOGGLE_VISIBLE, MAX_WIN_H, MAX_WIN_W, MIN_WIN_H, MIN_WIN_W,
+    TASKBAR_CREATED_MSG, WM_SHOW_EXISTING,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -140,6 +141,7 @@ fn main() -> windows::core::Result<()> {
             (HK_TOGGLE_VISIBLE, 'H' as u32, "Ctrl+Alt+H"),
             (HK_OFFSET_MINUS, 0xDB, "Ctrl+Alt+["),
             (HK_OFFSET_PLUS, 0xDD, "Ctrl+Alt+]"),
+            (HK_TAP_SYNC, 'T' as u32, "Ctrl+Alt+T"),
         ] {
             if RegisterHotKey(hwnd, id, mods, vk).is_err() {
                 logger::log_warn(&format!("Failed to register global hotkey {label}"));
@@ -236,6 +238,10 @@ fn main() -> windows::core::Result<()> {
             live_seq: 0,
             last_live_caption: String::new(),
             current_offset_ms: 0,
+            current_time_map: LyricTimeMap::default(),
+            current_version_kind: VersionKind::Original,
+            is_reference_fallback: false,
+            reference_orig_duration: None,
             lookup_token: 0,
             showcase_active: false,
             has_manual_override: false,

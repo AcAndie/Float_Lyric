@@ -5,6 +5,7 @@ pub mod netease;
 pub mod qqmusic;
 
 use crate::lrc::is_cjk_char;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const BROWSER_USER_AGENT: &str =
@@ -41,21 +42,92 @@ impl ProviderConfig {
     }
 }
 
-const VERSION_TAGS: &[&str] = &[
-    "remix",
-    "live",
-    "acoustic",
-    "slowed",
-    "sped up",
-    "speed up",
-    "nightcore",
-    "karaoke",
-    "instrumental",
-    "cover",
-    "lofi",
-    "lo-fi",
-    "8d",
-    "piano version",
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionKind {
+    #[default]
+    Original,
+    /// Uniform speed/pitch shift (Speed Up, Nightcore, Slowed, Reverb, Pitched)
+    LinearTempoShift,
+    /// Structural remix or alternate arrangement (Remix, Vinahouse, Mashup, Live, Acoustic, Cover, Lofi...)
+    StructuralRemix,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchPlan {
+    /// Clean original-title hypotheses (used for original tracks & reference fallback)
+    pub base_hyps: Vec<(String, String)>,
+    /// Version-preserving hypotheses (e.g. `"Cắt Đôi Nỗi Sầu Vinahouse Remix"`) tried FIRST for remixes
+    pub remix_hyps: Vec<(String, String)>,
+    pub query_tags: HashSet<&'static str>,
+    pub version_kind: VersionKind,
+}
+
+const LINEAR_TEMPO_TAGS: &[&str] = &["speed up", "sped up", "nightcore", "slowed", "reverb", "pitched"];
+
+const UNAMBIGUOUS_PHRASE_TAGS: &[(&str, &str)] = &[
+    (" speed up ", "speed up"),
+    (" sped up ", "sped up"),
+    (" lo fi ", "lofi"),
+    (" lofi ver ", "lofi"),
+    (" piano version ", "piano version"),
+    (" acoustic version ", "acoustic"),
+    (" radio edit ", "radio edit"),
+    (" extended mix ", "extended"),
+    (" club mix ", "remix"),
+    (" dj mix ", "remix"),
+    (" house mix ", "remix"),
+    (" deep house ", "house"),
+    (" vina house ", "vinahouse"),
+    (" nhac san ", "vinahouse"),
+    (" bass boosted ", "bass boosted"),
+    (" slowed reverb ", "slowed"),
+    (" slowed and reverb ", "slowed"),
+    (" live session ", "live"),
+    (" live version ", "live"),
+    (" live performance ", "live"),
+    (" live acoustic ", "live"),
+    (" live at ", "live"),
+    (" live from ", "live"),
+];
+
+const UNAMBIGUOUS_WORD_TAGS: &[(&str, &str)] = &[
+    ("remix", "remix"),
+    ("vinahouse", "vinahouse"),
+    ("mashup", "mashup"),
+    ("nonstop", "nonstop"),
+    ("nightcore", "nightcore"),
+    ("slowed", "slowed"),
+    ("reverb", "reverb"),
+    ("pitched", "pitched"),
+    ("speedup", "speed up"),
+    ("spedup", "sped up"),
+    ("lofi", "lofi"),
+    ("karaoke", "karaoke"),
+    ("instrumental", "instrumental"),
+    ("acoustic", "acoustic"),
+    ("bootleg", "bootleg"),
+    ("8d", "8d"),
+    ("edm", "edm"),
+    ("dj", "dj"),
+    ("cukak", "remix"),
+    ("orinn", "remix"),
+];
+
+/// Tokens that indicate an alternate version ONLY inside brackets `(...)`/`[...]` or after `-`/`|`,
+/// preventing false positives on ordinary song titles like "Live Forever", "Discover", "Our House".
+const CONTEXTUAL_WORD_TAGS: &[(&str, &str)] = &[
+    ("live", "live"),
+    ("cover", "cover"),
+    ("mix", "remix"),
+    ("house", "house"),
+    ("club", "club"),
+    ("extended", "extended"),
+    ("flip", "remix"),
+    ("vip", "vip"),
+    ("edit", "edit"),
+    ("ver", "version"),
+    ("version", "version"),
 ];
 
 pub fn strip_vietnamese_diacritics(s: &str) -> String {
@@ -145,24 +217,141 @@ pub fn token_similarity(a: &str, b: &str) -> f64 {
     }
 }
 
-pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
-    let lower = s.to_lowercase();
-    VERSION_TAGS
-        .iter()
-        .copied()
-        .filter(|tag| lower.contains(tag))
-        .collect()
+fn extract_bracket_segments(s: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let pairs = [('(', ')'), ('[', ']'), ('【', '】'), ('「', '」')];
+    for (open, close) in pairs {
+        let mut depth = 0usize;
+        let mut buf = String::new();
+        for ch in s.chars() {
+            if ch == open {
+                if depth > 0 {
+                    buf.push(ch);
+                }
+                depth += 1;
+            } else if ch == close && depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    let t = buf.trim();
+                    if !t.is_empty() {
+                        segments.push(t.to_string());
+                    }
+                    buf.clear();
+                } else {
+                    buf.push(ch);
+                }
+            } else if depth > 0 {
+                buf.push(ch);
+            }
+        }
+    }
+    segments
 }
 
+fn normalized_word_pad(s: &str) -> (Vec<String>, String) {
+    let folded = strip_vietnamese_diacritics(s);
+    let words: Vec<String> = folded.split_whitespace().map(str::to_string).collect();
+    let padded = if words.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", words.join(" "))
+    };
+    (words, padded)
+}
+
+/// Word-boundary & context-aware version tag detector covering Remix, Vinahouse, EDM,
+/// Speed Up, Slowed + Reverb, Nightcore, Mashup, Nonstop, Live, Acoustic, Cover, and Lofi.
+pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
+    let mut tags = HashSet::new();
+    let (words, padded) = normalized_word_pad(s);
+    if words.is_empty() {
+        return tags;
+    }
+
+    for &(phrase, canonical) in UNAMBIGUOUS_PHRASE_TAGS {
+        if padded.contains(phrase) {
+            tags.insert(canonical);
+        }
+    }
+
+    for w in &words {
+        for &(tok, canonical) in UNAMBIGUOUS_WORD_TAGS {
+            if w == tok {
+                tags.insert(canonical);
+            }
+        }
+    }
+
+    // Contextual tags inside `(...)`, `[...]`, `【...】`, `「...」`, or after `|` / `｜` / ` - `
+    let mut ctx_parts = extract_bracket_segments(s);
+    for sep in [" | ", " ｜ ", " - ", " – ", " — "] {
+        if let Some((_, tail)) = s.split_once(sep) {
+            ctx_parts.push(tail.to_string());
+        }
+    }
+    for part in ctx_parts {
+        let (cwords, _) = normalized_word_pad(&part);
+        for w in &cwords {
+            for &(tok, canonical) in CONTEXTUAL_WORD_TAGS {
+                if w == tok {
+                    tags.insert(canonical);
+                }
+            }
+        }
+    }
+
+    // Trailing standalone "cover" at the end of an unbracketed title (e.g. "Lạc Trôi Cover")
+    if words.len() >= 2 && words.last().is_some_and(|w| w == "cover") {
+        tags.insert("cover");
+    }
+
+    tags
+}
+
+pub fn classify_version_kind(tags: &HashSet<&'static str>) -> VersionKind {
+    if tags.is_empty() {
+        return VersionKind::Original;
+    }
+    if tags.iter().all(|t| LINEAR_TEMPO_TAGS.contains(t)) {
+        VersionKind::LinearTempoShift
+    } else {
+        VersionKind::StructuralRemix
+    }
+}
+
+/// Two-way version tag penalty:
+/// - Strongly penalizes candidates carrying unrequested version tags (e.g. Remix when user plays Original).
+/// - Moderately penalizes Original candidates when user plays a Remix/SpeedUp/Slowed so a real
+///   matching Remix always wins, while still allowing Original lyrics as a labeled reference fallback.
 pub fn version_tag_penalty(candidate_text: &str, query_tags: &HashSet<&'static str>) -> f64 {
     let cand_tags = detect_version_tags(candidate_text);
     let mut penalty = 0.0;
-    for tag in cand_tags {
+    for tag in &cand_tags {
         if !query_tags.contains(tag) {
             penalty += 550.0;
         }
     }
+    if !query_tags.is_empty() {
+        let mut missing_pen = 0.0f64;
+        for tag in query_tags {
+            if !cand_tags.contains(tag) {
+                missing_pen += 260.0;
+            }
+        }
+        penalty += missing_pen.min(520.0);
+    }
     penalty
+}
+
+/// Returns `true` when user is playing a Remix / SpeedUp / Slowed / Live version
+/// (`!query_tags.is_empty()`), yet `candidate_text` carries none of those version tags
+/// (meaning it is the original studio track serving as reference lyrics).
+pub fn is_version_mismatch(candidate_text: &str, query_tags: &HashSet<&'static str>) -> bool {
+    if query_tags.is_empty() {
+        return false;
+    }
+    let cand_tags = detect_version_tags(candidate_text);
+    cand_tags.is_disjoint(query_tags)
 }
 
 /// Returns `true` if the lyric text is predominantly CJK (e.g. Chinese/Japanese/Korean)
@@ -416,13 +605,86 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
     hyps
 }
 
+fn extract_remix_descriptor(raw_title: &str, query_tags: &HashSet<&'static str>) -> Option<String> {
+    for seg in extract_bracket_segments(raw_title) {
+        let seg_tags = detect_version_tags(&seg);
+        if !seg_tags.is_empty() {
+            let cleaned = seg
+                .split_whitespace()
+                .filter(|w| !w.eq_ignore_ascii_case("official") && !w.eq_ignore_ascii_case("audio") && !w.eq_ignore_ascii_case("mv") && !w.eq_ignore_ascii_case("video"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !cleaned.is_empty() && cleaned.chars().count() <= 36 {
+                return Some(cleaned);
+            }
+        }
+    }
+    // Fallback to highest-signal canonical tag
+    for preferred in [
+        "vinahouse",
+        "remix",
+        "speed up",
+        "sped up",
+        "slowed",
+        "nightcore",
+        "lofi",
+        "acoustic",
+        "live",
+        "cover",
+        "mashup",
+    ] {
+        if query_tags.contains(preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    None
+}
+
+/// Builds a complete Remix-aware search plan:
+/// - `base_hyps`: clean original-title hypotheses
+/// - `remix_hyps`: version-preserving queries tried in parallel when the track is a Remix/SpeedUp/Slowed/Live
+pub fn generate_search_plan(raw_title: &str, raw_artist: &str) -> SearchPlan {
+    let base_hyps = generate_query_hypotheses(raw_title, raw_artist);
+    let query_tags = detect_version_tags(&format!("{raw_title} {raw_artist}"));
+    let version_kind = classify_version_kind(&query_tags);
+    let mut remix_hyps: Vec<(String, String)> = Vec::new();
+
+    if !query_tags.is_empty() {
+        if let Some((base_t, base_a)) = base_hyps.first() {
+            if let Some(desc) = extract_remix_descriptor(raw_title, &query_tags) {
+                let norm_t = strip_vietnamese_diacritics(base_t);
+                let norm_d = strip_vietnamese_diacritics(&desc);
+                let combined_t = if norm_t.contains(&norm_d) {
+                    base_t.clone()
+                } else {
+                    format!("{base_t} {desc}")
+                };
+                remix_hyps.push((combined_t, base_a.clone()));
+            }
+            if query_tags.contains("remix") {
+                let fallback_remix = format!("{base_t} Remix");
+                if !remix_hyps.iter().any(|(t, _)| t.eq_ignore_ascii_case(&fallback_remix)) {
+                    remix_hyps.push((fallback_remix, base_a.clone()));
+                }
+            }
+        }
+    }
+
+    SearchPlan {
+        base_hyps,
+        remix_hyps,
+        query_tags,
+        version_kind,
+    }
+}
+
 pub fn track_signature(title: &str, artist: &str) -> String {
     let hyps = generate_query_hypotheses(title, artist);
     let (t, a) = hyps
         .first()
         .cloned()
         .unwrap_or_else(|| (title.to_string(), artist.to_string()));
-    format!(
+    let base = format!(
         "{}|{}",
         strip_vietnamese_diacritics(&a)
             .split_whitespace()
@@ -432,7 +694,15 @@ pub fn track_signature(title: &str, artist: &str) -> String {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
-    )
+    );
+    let tags = detect_version_tags(&format!("{title} {artist}"));
+    if tags.is_empty() {
+        base
+    } else {
+        let mut sorted: Vec<&'static str> = tags.into_iter().collect();
+        sorted.sort_unstable();
+        format!("{base}|v:{}", sorted.join(","))
+    }
 }
 
 /// 15-second duration bucket distinguishing original edits (e.g. 3:30) from long MV intros (e.g. 4:45).

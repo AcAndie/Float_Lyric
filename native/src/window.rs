@@ -93,6 +93,7 @@ pub const HK_TOGGLE_LOCK: i32 = 1;
 pub const HK_TOGGLE_VISIBLE: i32 = 2;
 pub const HK_OFFSET_MINUS: i32 = 3;
 pub const HK_OFFSET_PLUS: i32 = 4;
+pub const HK_TAP_SYNC: i32 = 5;
 
 thread_local! {
     pub static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -728,6 +729,10 @@ pub unsafe extern "system" fn wnd_proc(
                                 app.adjust_offset(100, false);
                                 Vec::new()
                             }
+                            HK_TAP_SYNC => {
+                                app.tap_sync_hotkey();
+                                Vec::new()
+                            }
                             _ => Vec::new(),
                         })
                     })
@@ -870,6 +875,7 @@ pub unsafe extern "system" fn wnd_proc(
             let _ = UnregisterHotKey(hwnd, HK_TOGGLE_VISIBLE);
             let _ = UnregisterHotKey(hwnd, HK_OFFSET_MINUS);
             let _ = UnregisterHotKey(hwnd, HK_OFFSET_PLUS);
+            let _ = UnregisterHotKey(hwnd, HK_TAP_SYNC);
             remove_tray_icon(hwnd);
             PostQuitMessage(0);
             LRESULT(0)

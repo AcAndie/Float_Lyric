@@ -1,6 +1,7 @@
 use crate::config::{DisplayMode, ThemeId};
 use crate::logger;
 use crate::lrc::YoutubeCaptionCue;
+use crate::providers::VersionKind;
 use crate::window::WakeSender;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,14 @@ pub struct ExtensionMediaPacket {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SyncPreviewLine {
+    pub idx: usize,
+    pub start_sec: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppRemoteState {
     pub ok: bool,
     pub app_version: &'static str,
@@ -75,6 +84,13 @@ pub struct AppRemoteState {
     pub showcase_active: bool,
     pub has_manual_override: bool,
     pub current_offset_ms: i32,
+    pub lyric_rate: f64,
+    pub version_kind: VersionKind,
+    pub is_reference_fallback: bool,
+    pub anchors_count: usize,
+    pub media_position: f64,
+    pub active_line_idx: Option<usize>,
+    pub sync_preview_lines: Vec<SyncPreviewLine>,
     pub visible: bool,
     pub locked: bool,
     pub always_on_top: bool,
@@ -109,6 +125,10 @@ pub struct RemoteControlPatch {
     pub silent: Option<bool>,
     pub adjust_offset_ms: Option<i32>,
     pub offset_ms: Option<i32>,
+    pub lyric_rate: Option<f64>,
+    pub adjust_lyric_rate: Option<f64>,
+    /// Pins `lines[idx].start_time` onto the current media playback position (Remix Tap-Sync / DJ Drop jump)
+    pub anchor_line_idx: Option<usize>,
     pub locked: Option<bool>,
     pub visible: Option<bool>,
     pub always_on_top: Option<bool>,
@@ -536,6 +556,7 @@ pub async fn run_http_bridge(
                                 && !packet.is_ad
                                 && !packet.video_id.is_empty()
                                 && !packet.video_id.starts_with("tts:")
+                                && !packet.video_id.starts_with("yttrk:")
                                 && packet.captions.as_ref().is_none_or(|c| c.is_empty())
                                 && cap_vid_clone
                                     .lock()

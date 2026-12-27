@@ -1,7 +1,7 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{token_similarity, version_tag_penalty};
+use crate::providers::{is_version_mismatch, token_similarity, version_tag_penalty};
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -121,7 +121,10 @@ pub async fn search(
         return (true, None);
     };
 
-    let song_dur = (best.duration / 1000.0).max(target_dur.unwrap_or(180.0));
+    let raw_dur = best.duration / 1000.0;
+    let matched_dur = if raw_dur > 5.0 { Some(raw_dur) } else { None };
+    let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
+    let version_mismatch = is_version_mismatch(&best.song, &query_tags);
 
     // 1. Try word-level KRC (`fmt=krc`, decrypted via XOR + miniz_oxide zlib)
     if let Ok(dl_res) = client
@@ -153,6 +156,8 @@ pub async fn search(
                                         is_plain: false,
                                         format: LyricFormat::Krc,
                                         secondary_lrc: None,
+                                        is_reference_fallback: version_mismatch,
+                                        matched_duration: matched_dur,
                                     }),
                                 );
                             }
@@ -209,6 +214,8 @@ pub async fn search(
             is_plain: false,
             format: LyricFormat::Lrc,
             secondary_lrc: None,
+            is_reference_fallback: version_mismatch,
+            matched_duration: matched_dur,
         }),
     )
 }

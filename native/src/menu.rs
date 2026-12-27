@@ -36,11 +36,18 @@ pub const CMD_SPEED_FAST: usize = 1042;
 pub const CMD_BG_0: usize = 1050;
 pub const CMD_BG_20: usize = 1051;
 pub const CMD_BG_40: usize = 1052;
+pub const CMD_OFFSET_M5000: usize = 1058;
+pub const CMD_OFFSET_M1000: usize = 1059;
 pub const CMD_OFFSET_M250: usize = 1060;
 pub const CMD_OFFSET_M100: usize = 1061;
 pub const CMD_OFFSET_ZERO: usize = 1062;
 pub const CMD_OFFSET_P100: usize = 1063;
 pub const CMD_OFFSET_P250: usize = 1064;
+pub const CMD_OFFSET_P1000: usize = 1065;
+pub const CMD_OFFSET_P5000: usize = 1066;
+pub const CMD_REMIX_RATE_085: usize = 1067;
+pub const CMD_REMIX_RATE_100: usize = 1068;
+pub const CMD_REMIX_RATE_120: usize = 1069;
 pub const CMD_TOGGLE_AUTOHIDE: usize = 1070;
 pub const CMD_TOGGLE_HEADER: usize = 1071;
 pub const CMD_TOGGLE_TOPMOST: usize = 1072;
@@ -58,6 +65,10 @@ pub const CMD_PROV_LRCLIB: usize = 1083;
 pub const CMD_PROV_NETEASE: usize = 1084;
 pub const CMD_PROV_KUGOU: usize = 1085;
 pub const CMD_PROV_QQMUSIC: usize = 1086;
+pub const CMD_REMIX_RATE_125: usize = 1087;
+pub const CMD_REMIX_TAP_SYNC: usize = 1088;
+pub const CMD_REMIX_CLEAR_ANCHORS: usize = 1089;
+pub const CMD_REMIX_SAVE_LRC: usize = 1090;
 pub const CMD_QUIT: usize = 1099;
 
 // Dynamic SMTC source filtering menu IDs
@@ -77,6 +88,8 @@ pub struct MenuSnapshot {
     pub track_title: String,
     pub source_badge: String,
     pub current_offset_ms: i32,
+    pub lyric_rate: f64,
+    pub anchors_count: usize,
     pub has_manual_override: bool,
     pub current_smtc_app_id: String,
     pub menu_smtc_apps: Vec<String>,
@@ -106,7 +119,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         menu,
         lock_flags,
         CMD_TOGGLE_LOCK,
-        w!("Khóa xuyên chuột & Ẩn khung  (Ctrl+Alt+L)"),
+        w!("Khóa xuyên chuột && Ẩn khung  (Ctrl+Alt+L)"),
     );
 
     let vis_flags = MF_STRING | if snap.visible { MF_CHECKED } else { MF_UNCHECKED };
@@ -170,7 +183,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
                 } else {
                     MF_UNCHECKED
                 };
-            let _ = AppendMenuW(sub, fx_f, CMD_TOGGLE_FX, w!("Hiệu ứng hạt sáng & tia lửa"));
+            let _ = AppendMenuW(sub, fx_f, CMD_TOGGLE_FX, w!("Hiệu ứng hạt sáng && tia lửa"));
         }
         let tr_f = MF_STRING
             | if snap.cfg.show_translation {
@@ -309,14 +322,18 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Nền khung lời"));
     }
 
-    // Submenu: Sync Offset
+    // Submenu: Sync Offset & Remix Tempo/Tap-Sync (±60s, lyric_rate, 2-point anchor)
     if let Ok(sub) = CreatePopupMenu() {
         let cur_label = format!(
-            "Hiện tại: {}{:.2}s",
+            "Hiện tại: {}{:.2}s · Nhịp {:.2}x ({} neo)",
             if snap.current_offset_ms >= 0 { "+" } else { "" },
-            snap.current_offset_ms as f64 / 1000.0
+            snap.current_offset_ms as f64 / 1000.0,
+            snap.lyric_rate,
+            snap.anchors_count
         );
         let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(cur_label));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_M5000, w!("Lùi lời -5.00s (Intro MV/DJ)"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_M1000, w!("Lùi lời -1.00s"));
         let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_M250, w!("Lùi lời -0.25s"));
         let _ = AppendMenuW(
             sub,
@@ -324,7 +341,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             CMD_OFFSET_M100,
             w!("Lùi lời -0.10s  (Ctrl+Alt+[)"),
         );
-        let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_ZERO, w!("Đặt về 0.00s"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_ZERO, w!("Đặt bù trễ về 0.00s"));
         let _ = AppendMenuW(
             sub,
             MF_STRING,
@@ -332,7 +349,46 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             w!("Sớm lời +0.10s  (Ctrl+Alt+])"),
         );
         let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_P250, w!("Sớm lời +0.25s"));
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Bù trễ lời bài này"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_P1000, w!("Sớm lời +1.00s"));
+        let _ = AppendMenuW(sub, MF_STRING, CMD_OFFSET_P5000, w!("Sớm lời +5.00s"));
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+        let rate_items = [
+            (CMD_REMIX_RATE_085, 0.85f64, w!("Nhịp lời: Slowed (0.85x)")),
+            (CMD_REMIX_RATE_100, 1.00, w!("Nhịp lời: Chuẩn (1.00x)")),
+            (CMD_REMIX_RATE_120, 1.20, w!("Nhịp lời: Speed Up (1.20x)")),
+            (CMD_REMIX_RATE_125, 1.25, w!("Nhịp lời: Nightcore (1.25x)")),
+        ];
+        for (id, val, label) in rate_items {
+            let f = MF_STRING
+                | if (snap.lyric_rate - val).abs() < 0.02 {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(sub, f, id, label);
+        }
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            sub,
+            MF_STRING,
+            CMD_REMIX_TAP_SYNC,
+            w!("Neo nhịp câu hiện tại / câu đầu  (Ctrl+Alt+T)"),
+        );
+        if snap.anchors_count > 0 || (snap.lyric_rate - 1.0).abs() >= 0.01 {
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                CMD_REMIX_SAVE_LRC,
+                w!("Lưu bản căn chỉnh Remix thành .lrc cố định"),
+            );
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING,
+                CMD_REMIX_CLEAR_ANCHORS,
+                w!("Xóa điểm neo && đặt lại nhịp 1.00x"),
+            );
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Đồng bộ && Remix bài này"));
     }
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -463,7 +519,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             (
                 CMD_TOGGLE_EXCLUDE_CAPTURE,
                 snap.cfg.exclude_from_capture,
-                w!("Ẩn khỏi chia sẻ & quay màn hình (OBS/Zoom)"),
+                w!("Ẩn khỏi chia sẻ && quay màn hình (OBS/Zoom)"),
             ),
             (
                 CMD_TOGGLE_LOW_RAM,
@@ -480,7 +536,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             let f = MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(sub, f, id, label);
         }
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Hành vi & Hệ thống"));
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Hành vi && Hệ thống"));
     }
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -508,7 +564,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         menu,
         MF_STRING,
         CMD_OPEN_DATA_DIR,
-        w!("Mở thư mục dữ liệu & nhật ký lỗi"),
+        w!("Mở thư mục dữ liệu && nhật ký lỗi"),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Thoát Float Lyric"));

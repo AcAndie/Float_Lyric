@@ -1,3 +1,4 @@
+use crate::clock::LyricTimeMap;
 use crate::providers::track_offset_key;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -121,6 +122,9 @@ pub struct AppConfig {
     pub track_offsets: HashMap<String, i32>,
     /// LRU order (oldest first, most recently adjusted last) for deterministic offset pruning
     pub track_offset_order: Vec<String>,
+    /// Per-track Remix/SpeedUp time-warp maps (`lyric_rate`, wide `±60s` offset, piecewise anchors)
+    pub track_time_maps: HashMap<String, LyricTimeMap>,
+    pub track_time_map_order: Vec<String>,
     /// Optional SMTC SourceAppUserModelId pinned by user (None = Auto)
     pub smtc_pinned_app: Option<String>,
     /// SMTC SourceAppUserModelIds ignored by user
@@ -159,6 +163,8 @@ impl Default for AppConfig {
             show_track_header: true,
             track_offsets: HashMap::new(),
             track_offset_order: Vec::new(),
+            track_time_maps: HashMap::new(),
+            track_time_map_order: Vec::new(),
             smtc_pinned_app: None,
             smtc_blocked_apps: Vec::new(),
         }
@@ -236,6 +242,53 @@ impl AppConfig {
             }
         }
     }
+
+    pub fn get_track_time_map(&self, sig: &str, duration: f64) -> LyricTimeMap {
+        if sig.is_empty() {
+            return LyricTimeMap::default();
+        }
+        let scoped = track_offset_key(sig, duration);
+        if let Some(m) = self.track_time_maps.get(&scoped) {
+            return m.clone();
+        }
+        if let Some(m) = self.track_time_maps.get(sig) {
+            return m.clone();
+        }
+        let legacy_off = self.get_track_offset(sig, duration);
+        let mut map = LyricTimeMap::default();
+        map.set_offset_ms(legacy_off);
+        map
+    }
+
+    pub fn set_track_time_map(&mut self, sig: &str, duration: f64, map: &LyricTimeMap) {
+        if sig.is_empty() {
+            return;
+        }
+        let key = track_offset_key(sig, duration);
+        self.track_time_map_order.retain(|k| k != &key);
+        if map.is_identity() {
+            self.track_time_maps.remove(&key);
+            if key != sig {
+                self.track_time_maps.remove(sig);
+                self.track_time_map_order.retain(|k| k != sig);
+            }
+            self.set_track_offset(sig, duration, 0);
+        } else {
+            self.track_time_maps.insert(key.clone(), map.clone());
+            self.track_time_map_order.push(key);
+            while self.track_time_maps.len() > MAX_TRACK_OFFSETS {
+                if let Some(oldest) = self.track_time_map_order.first().cloned() {
+                    self.track_time_map_order.remove(0);
+                    self.track_time_maps.remove(&oldest);
+                } else if let Some(k) = self.track_time_maps.keys().next().cloned() {
+                    self.track_time_maps.remove(&k);
+                } else {
+                    break;
+                }
+            }
+            self.set_track_offset(sig, duration, map.offset_ms);
+        }
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -261,9 +314,12 @@ pub fn load_config() -> AppConfig {
     let path = app_data_dir().join("native_config.json");
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            // Backfill LRU order list for configs migrated from v0.3.0
+            // Backfill LRU order lists for configs migrated from older versions
             if cfg.track_offset_order.is_empty() && !cfg.track_offsets.is_empty() {
                 cfg.track_offset_order = cfg.track_offsets.keys().cloned().collect();
+            }
+            if cfg.track_time_map_order.is_empty() && !cfg.track_time_maps.is_empty() {
+                cfg.track_time_map_order = cfg.track_time_maps.keys().cloned().collect();
             }
             return cfg;
         }

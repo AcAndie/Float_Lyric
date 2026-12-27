@@ -3,6 +3,9 @@
 (function () {
   'use strict';
 
+  if (window.__flYtMainLoaded) return;
+  window.__flYtMainLoaded = true;
+
   const POST_SOURCE = 'FLOAT_LYRIC_YT_MAIN';
   let resolvedVideoId = '';
   let lastEmitted = null;
@@ -183,8 +186,65 @@
     return null;
   }
 
+  function extractChaptersFromInitialData(videoId) {
+    try {
+      const data = window.ytInitialData;
+      if (!data) return [];
+      // Verify ytInitialData matches current videoId if present
+      const currentEndpointId = data?.currentVideoEndpoint?.watchEndpoint?.videoId;
+      if (videoId && currentEndpointId && currentEndpointId !== videoId) {
+        return [];
+      }
+      const markersMap =
+        data?.playerOverlays?.playerOverlayRenderer?.decoratedPlayerBarRenderer
+          ?.decoratedPlayerBarRenderer?.playerBar?.multiMarkersPlayerBarRenderer?.markersMap;
+      if (!Array.isArray(markersMap)) return [];
+      for (const entry of markersMap) {
+        const chapters = entry?.value?.chapters;
+        if (!Array.isArray(chapters) || chapters.length < 2) continue;
+        const out = [];
+        for (const ch of chapters) {
+          const r = ch?.chapterRenderer;
+          if (!r) continue;
+          const title =
+            r.title?.simpleText ||
+            (Array.isArray(r.title?.runs) ? r.title.runs.map((x) => x.text || '').join('') : '');
+          const startMs = Number(r.timeRangeStartMillis);
+          if (title.trim() && Number.isFinite(startMs) && startMs >= 0) {
+            out.push({ startSec: startMs / 1000, rawText: title.trim() });
+          }
+        }
+        if (out.length >= 2) return out;
+      }
+    } catch {
+      // Ignore
+    }
+    return [];
+  }
+
+  function emitVideoMeta(videoId, resp) {
+    if (!videoId || !resp?.videoDetails) return;
+    const vd = resp.videoDetails;
+    if (vd.videoId && vd.videoId !== videoId) return;
+    const description = typeof vd.shortDescription === 'string' ? vd.shortDescription : '';
+    const chapters = extractChaptersFromInitialData(videoId);
+    window.postMessage(
+      {
+        source: POST_SOURCE,
+        type: 'VIDEO_META',
+        videoId,
+        title: vd.title || '',
+        author: vd.author || '',
+        lengthSeconds: Number(vd.lengthSeconds) || 0,
+        description,
+        chapters,
+      },
+      location.origin,
+    );
+  }
+
   async function tryFetchPlayerCaptionTrack(videoId, attempt = 0) {
-    if (!videoId || videoId === resolvedVideoId) return;
+    if (!videoId) return;
 
     const resp = findVerifiedPlayerResponse(videoId);
     if (!resp) {
@@ -193,13 +253,18 @@
         const delays = [450, 900, 1500, 2200];
         clearTimeout(retryTimer);
         retryTimer = setTimeout(() => {
-          if (getCurrentVideoId() === videoId && resolvedVideoId !== videoId) {
+          if (getCurrentVideoId() === videoId) {
             void tryFetchPlayerCaptionTrack(videoId, attempt + 1);
           }
         }, delays[attempt]);
       }
       return;
     }
+
+    // Always emit full untruncated description & chapters for music tracklist parsing!
+    emitVideoMeta(videoId, resp);
+
+    if (videoId === resolvedVideoId) return;
 
     const tracks = resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
     const chosen = pickBestTrack(tracks);
@@ -233,12 +298,16 @@
     if (ev.data.type === 'REQUEST_CAPTIONS') {
       const reqId = ev.data.videoId || getCurrentVideoId();
       if (!reqId) return;
+      const resp = findVerifiedPlayerResponse(reqId);
+      if (resp) {
+        emitVideoMeta(reqId, resp);
+      }
       // If user navigated to YouTube Home and Back to the exact same video, re-emit cached cues immediately!
       if (lastEmitted && lastEmitted.videoId === reqId && lastEmitted.cues.length > 0) {
         emitCaptions(lastEmitted.videoId, lastEmitted.lang, lastEmitted.cues);
         return;
       }
-      if (reqId !== resolvedVideoId) {
+      if (reqId !== resolvedVideoId || !resp) {
         clearTimeout(retryTimer);
         void tryFetchPlayerCaptionTrack(reqId, 0);
       }

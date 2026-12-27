@@ -274,6 +274,8 @@ fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> (f64, f
 fn read_session_snapshot(
     session: &GlobalSystemMediaTransportControlsSession,
     prev: &Option<SmtcSnapshot>,
+    wake_rx: &mpsc::Receiver<()>,
+    shutdown: &AtomicBool,
 ) -> Option<SmtcSnapshot> {
     let props = try_get_media_properties_bounded(session)?;
     let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
@@ -307,8 +309,10 @@ fn read_session_snapshot(
 
     let (mut position, mut duration, mut last_updated_unix_ms) = read_timeline(session);
 
-    // Anti-stale timeline debounce on track change:
+    // Interruptible anti-stale timeline debounce on track change:
     // Windows SMTC often updates Title slightly before resetting Position from the previous song.
+    // Waiting on `wake_rx` (instead of blocking `thread::sleep`) wakes immediately if WinRT fires
+    // `TimelinePropertiesChanged` or shutdown arrives!
     let trimmed_title = title.trim().to_string();
     let trimmed_artist = artist.trim().to_string();
     if let Some(p) = prev {
@@ -317,8 +321,13 @@ fn read_session_snapshot(
             && is_playing
             && position > 4.0
             && (position - p.position).abs() < 3.5
+            && !shutdown.load(Ordering::Relaxed)
         {
-            std::thread::sleep(Duration::from_millis(180));
+            let _ = wake_rx.recv_timeout(Duration::from_millis(180));
+            if shutdown.load(Ordering::Relaxed) {
+                return None;
+            }
+            while wake_rx.try_recv().is_ok() {}
             let (p2, d2, u2) = read_timeline(session);
             position = p2;
             duration = d2;
@@ -535,7 +544,8 @@ pub fn spawn_smtc_watcher(
                     }
                 }
 
-                if let Some(snapshot) = picked.and_then(|s| read_session_snapshot(&s, &last_emitted))
+                if let Some(snapshot) = picked
+                    .and_then(|s| read_session_snapshot(&s, &last_emitted, &wake_rx, &shutdown_bg))
                 {
                     let changed = should_emit(&last_emitted, &snapshot);
                     let heartbeat = snapshot.is_playing

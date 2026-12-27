@@ -3,10 +3,12 @@
 //! (never blocking lyric lookups), and stream-scans the index with ~0 MB persistent RAM!
 
 use crate::config::app_data_dir;
-use crate::lrc::LyricFormat;
+use crate::lrc::{parse_ttml_time, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{strip_vietnamese_diacritics, token_similarity, version_tag_penalty};
+use crate::providers::{
+    is_version_mismatch, strip_vietnamese_diacritics, token_similarity, version_tag_penalty,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -180,35 +182,50 @@ fn score_amll_entry(
     }
 
     best_score -= version_tag_penalty(&format!("{} {}", entry.music_name, entry.album), query_tags);
-    if best_score >= 620.0 {
+    let floor = if query_tags.is_empty() {
+        620.0
+    } else if best_title_sim >= 0.78 {
+        420.0
+    } else {
+        560.0
+    };
+    if best_score >= floor {
         Some(best_score)
     } else {
         None
     }
 }
 
-/// Extracts fast lowercase anchor tokens from title hypotheses so streaming scans skip
-/// >99% of non-matching JSONL lines before ever running `serde_json` or `HashSet` allocations.
-fn extract_prefilter_anchors(hyps: &[(String, String)]) -> Vec<String> {
-    let mut anchors: Vec<String> = Vec::new();
-    for (ht, _) in hyps.iter().take(3) {
-        // Keep both raw lowercase tokens (for CJK / accented exact match) and ASCII-folded anchors
+/// Extracts fast lowercase raw anchors (for CJK & accented exact matches) AND ASCII-folded anchors
+/// (for unaccented Vietnamese/European queries like `"Lac Troi"` matching `"Lạc Trôi"` in the index).
+fn extract_prefilter_anchors(hyps: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    let mut raw_anchors: Vec<String> = Vec::new();
+    let mut folded_anchors: Vec<String> = Vec::new();
+    for (ht, _) in hyps.iter().take(4) {
         for tok in ht.split_whitespace() {
             let lower = tok
                 .trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase();
-            if lower.chars().count() >= 2 && !anchors.contains(&lower) {
-                anchors.push(lower);
+            if lower.chars().count() >= 2 && !raw_anchors.contains(&lower) {
+                raw_anchors.push(lower);
             }
         }
         let folded = strip_vietnamese_diacritics(ht);
         for tok in folded.split_whitespace() {
-            if tok.len() >= 3 && tok.is_ascii() && !anchors.contains(&tok.to_string()) {
-                anchors.push(tok.to_string());
+            if tok.len() >= 3 && tok.is_ascii() && !folded_anchors.contains(&tok.to_string()) {
+                folded_anchors.push(tok.to_string());
             }
         }
     }
-    anchors
+    (raw_anchors, folded_anchors)
+}
+
+#[inline]
+fn has_accented_latin(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        (0x00C0..=0x024F).contains(&u) || (0x1E00..=0x1EFF).contains(&u)
+    })
 }
 
 /// Zero-persistent-RAM streaming search over `amll_index.jsonl` via `BufReader`.
@@ -217,7 +234,7 @@ pub fn stream_find_best_amll_in_reader<R: BufRead>(
     hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
 ) -> Option<AmllIndexEntry> {
-    let anchors = extract_prefilter_anchors(hyps);
+    let (raw_anchors, folded_anchors) = extract_prefilter_anchors(hyps);
     let mut best: Option<(AmllIndexEntry, f64)> = None;
 
     for line_res in reader.lines() {
@@ -227,10 +244,23 @@ pub fn stream_find_best_amll_in_reader<R: BufRead>(
         if line.len() < 16 {
             continue;
         }
-        if !anchors.is_empty() {
+        if !raw_anchors.is_empty() || !folded_anchors.is_empty() {
             let lower_line = line.to_lowercase();
-            if !anchors.iter().any(|a| lower_line.contains(a.as_str())) {
-                continue;
+            let raw_hit = raw_anchors.iter().any(|a| lower_line.contains(a.as_str()));
+            if !raw_hit {
+                // Only fold diacritics on lines containing Latin/Vietnamese extended chars
+                // (skips 95%+ of pure ASCII & CJK lines cleanly while catching "Lac Troi" -> "Lạc Trôi")
+                let folded_hit = !folded_anchors.is_empty()
+                    && has_accented_latin(&line)
+                    && {
+                        let folded_line = strip_vietnamese_diacritics(&line);
+                        folded_anchors
+                            .iter()
+                            .any(|a| folded_line.contains(a.as_str()))
+                    };
+                if !folded_hit {
+                    continue;
+                }
             }
         }
         let Some(entry) = parse_amll_index_line(&line) else {
@@ -244,6 +274,28 @@ pub fn stream_find_best_amll_in_reader<R: BufRead>(
     }
 
     best.map(|(e, _)| e)
+}
+
+/// Estimates the lyric span/duration from the last `<p>` element in a TTML XML document.
+pub fn estimate_ttml_duration(ttml_xml: &str) -> Option<f64> {
+    let cleaned = ttml_xml.trim_start_matches('\u{feff}').trim();
+    let doc = roxmltree::Document::parse(cleaned).ok()?;
+    let mut max_end = 0.0f64;
+    for node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "p")
+    {
+        if let Some(end_s) = node.attribute("end").and_then(parse_ttml_time) {
+            max_end = max_end.max(end_s);
+        } else if let Some(beg_s) = node.attribute("begin").and_then(parse_ttml_time) {
+            max_end = max_end.max(beg_s + 3.5);
+        }
+    }
+    if max_end > 5.0 {
+        Some(max_end)
+    } else {
+        None
+    }
 }
 
 fn stream_find_best_amll_on_disk(
@@ -317,8 +369,9 @@ impl AmllProvider {
             return (false, None);
         }
 
+        let query_tags_for_scan = query_tags.clone();
         let matched_entry = tokio::task::spawn_blocking(move || {
-            stream_find_best_amll_on_disk(&cache_path, &hyps, &query_tags)
+            stream_find_best_amll_on_disk(&cache_path, &hyps, &query_tags_for_scan)
         })
         .await
         .ok()
@@ -343,15 +396,21 @@ impl AmllProvider {
             return (true, None);
         }
 
+        let ttml_dur = estimate_ttml_duration(&ttml);
+        let cand_label = format!("{} {}", entry.music_name, entry.album);
+        let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
+
         (
             true,
             Some(MatchedLyrics {
                 raw_lrc: ttml,
-                duration: if duration > 5.0 { duration } else { 180.0 },
+                duration: ttml_dur.unwrap_or(if duration > 5.0 { duration } else { 180.0 }),
                 provider: "amll_ttml".to_string(),
                 is_plain: false,
                 format: LyricFormat::Ttml,
                 secondary_lrc: None,
+                is_reference_fallback: version_mismatch,
+                matched_duration: ttml_dur,
             }),
         )
     }
@@ -477,5 +536,26 @@ mod tests {
             matched.as_ref().map(|m| m.raw_file.as_str()),
             Some("1712-02-bbbb.ttml")
         );
+    }
+
+    #[test]
+    fn test_amll_unaccented_vietnamese_prefilter_and_duration() {
+        let jsonl = concat!(
+            r#"{"rawLyricFile":"vn-01.ttml","metadata":{"musicName":"Lạc Trôi","artists":"Sơn Tùng M-TP","album":"Single"}}"#,
+            "\n",
+            r#"{"rawLyricFile":"jp-02.ttml","metadata":{"musicName":"夜に駆ける","artists":"YOASOBI"}}"#
+        );
+        // Unaccented YouTube query "Lac Troi" MUST match accented "Lạc Trôi" in JSONL!
+        let hyps = vec![("Lac Troi".to_string(), "Son Tung M-TP".to_string())];
+        let matched =
+            stream_find_best_amll_in_reader(Cursor::new(jsonl.as_bytes()), &hyps, &HashSet::new());
+        assert_eq!(
+            matched.as_ref().map(|m| m.raw_file.as_str()),
+            Some("vn-01.ttml")
+        );
+
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:10.000" end="00:15.000">One</p><p begin="03:18.500" end="03:24.250">Last</p></div></body></tt>"#;
+        let dur = estimate_ttml_duration(ttml).expect("ttml duration");
+        assert!((dur - 204.25).abs() < 0.05);
     }
 }

@@ -664,12 +664,76 @@ function registerContextMenus() {
   }
 }
 
+async function reattachYouTubeTab(tabId) {
+  if (typeof tabId !== 'number') return false;
+  try {
+    await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        files: ['injected.js'],
+        world: 'MAIN',
+      })
+      .catch(() => {});
+    await chrome.scripting
+      .executeScript({
+        target: { tabId },
+        files: ['content.js'],
+      })
+      .catch(() => {});
+    // Also nudge already-attached content.js to immediately push state & refresh metadata
+    chrome.tabs.sendMessage(tabId, { type: 'FL_YT_PING_RECONNECT' }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function reattachOpenYouTubeTabs() {
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ['https://www.youtube.com/*', 'https://music.youtube.com/*'],
+    });
+    for (const tab of tabs) {
+      if (tab?.id) {
+        void reattachYouTubeTab(tab.id);
+      }
+    }
+  } catch {
+    // Ignore tab query errors
+  }
+}
+
+const BOOT_REATTACH_KEY = 'floatLyricBootReattached';
+
+// Handles the Toggle OFF -> ON case in chrome://extensions where `onInstalled` does NOT fire
+// (Chrome clears chrome.storage.session on disable/enable and browser restart!).
+async function ensureBootReattachOnce() {
+  try {
+    const data = await chrome.storage?.session?.get(BOOT_REATTACH_KEY);
+    if (!data?.[BOOT_REATTACH_KEY]) {
+      await chrome.storage?.session?.set({ [BOOT_REATTACH_KEY]: true });
+      await reattachOpenYouTubeTabs();
+    }
+  } catch {
+    void reattachOpenYouTubeTabs();
+  }
+}
+
+void ensureBootReattachOnce();
+
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenus();
+  try {
+    chrome.storage?.session?.set({ [BOOT_REATTACH_KEY]: true });
+  } catch {
+    // Ignore
+  }
+  void reattachOpenYouTubeTabs();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
+  void reattachOpenYouTubeTabs();
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -833,6 +897,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       broadcastStateToPopup();
       sendResponse({ ok: true });
       return false;
+
+    case 'FL_ENSURE_YT_ATTACH':
+      if (typeof message.tabId === 'number') {
+        void reattachYouTubeTab(message.tabId).then((ok) => sendResponse({ ok }));
+        return true;
+      }
+      void reattachOpenYouTubeTabs().then(() => sendResponse({ ok: true }));
+      return true;
 
     default:
       break;

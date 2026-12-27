@@ -1,16 +1,18 @@
 use crate::bridge_http::{
     AppRemoteState, BridgeControlRequest, ExtensionMediaPacket, RemoteControlPatch,
+    SyncPreviewLine,
 };
-use crate::clock::MediaClock;
+use crate::clock::{LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
 use crate::config::{
     app_data_dir, cache_dir, is_autostart_enabled, normalize_hex_color, save_config,
     set_autostart_enabled, AppConfig, DisplayMode, ThemeId,
 };
 use crate::logger;
 use crate::lrc::{
-    compute_organic_flow_x, compute_word_emphasis, detect_lyric_format, get_launch_seed,
-    parse_any_lyrics, parse_lrc_full, parse_youtube_captions_full, split_line_into_words,
-    stagger_flow_x, LyricFormat, LyricWordBubble, SyncedLine, SHOWCASE_ENHANCED_LRC,
+    compute_organic_flow_x, compute_word_emphasis, detect_lyric_format, export_warped_lrc,
+    get_launch_seed, parse_any_lyrics, parse_lrc_full, parse_youtube_captions_full,
+    split_line_into_words, stagger_flow_x, LyricFormat, LyricWordBubble, SyncedLine,
+    SHOWCASE_ENHANCED_LRC,
 };
 use crate::lyrics::{
     clear_cached_entry, clear_manual_override, has_manual_override, save_manual_override,
@@ -19,18 +21,22 @@ use crate::lyrics::{
 use crate::menu::{
     MenuSnapshot, CMD_BG_0, CMD_BG_20, CMD_BG_40, CMD_CLEAR_CACHE, CMD_CLEAR_OVERRIDE,
     CMD_CORNER_BL, CMD_CORNER_BR, CMD_CORNER_TL, CMD_CORNER_TR, CMD_MODE_KARAOKE,
-    CMD_MODE_KINETIC, CMD_MODE_SCROLL, CMD_OFFSET_M100, CMD_OFFSET_M250, CMD_OFFSET_P100,
-    CMD_OFFSET_P250, CMD_OFFSET_ZERO, CMD_OPEN_DATA_DIR, CMD_PROV_AMLL, CMD_PROV_KUGOU,
-    CMD_PROV_LRCLIB, CMD_PROV_NETEASE, CMD_PROV_QQMUSIC, CMD_QUIT, CMD_REFETCH_LYRICS,
-    CMD_SCALE_100, CMD_SCALE_115, CMD_SCALE_130, CMD_SCALE_80, CMD_SCALE_90, CMD_SMTC_AUTO,
-    CMD_SMTC_BLOCK_CURRENT, CMD_SMTC_CLEAR_BLOCKED, CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX,
-    CMD_SPEED_FAST, CMD_SPEED_NORM, CMD_SPEED_SLOW, CMD_THEME_CLASSIC, CMD_THEME_TEAL,
-    CMD_THEME_TWILIGHT, CMD_TOGGLE_AUTOHIDE, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_EXCLUDE_CAPTURE,
-    CMD_TOGGLE_FULLSCREEN_HIDE, CMD_TOGGLE_FX, CMD_TOGGLE_HEADER, CMD_TOGGLE_HOVER_FADE,
-    CMD_TOGGLE_LOCK, CMD_TOGGLE_LOW_RAM, CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE, CMD_TOGGLE_TOPMOST,
-    CMD_TOGGLE_TRANSLATION, CMD_TOGGLE_VISIBLE,
+    CMD_MODE_KINETIC, CMD_MODE_SCROLL, CMD_OFFSET_M100, CMD_OFFSET_M1000, CMD_OFFSET_M250,
+    CMD_OFFSET_M5000, CMD_OFFSET_P100, CMD_OFFSET_P1000, CMD_OFFSET_P250, CMD_OFFSET_P5000,
+    CMD_OFFSET_ZERO, CMD_OPEN_DATA_DIR, CMD_PROV_AMLL, CMD_PROV_KUGOU, CMD_PROV_LRCLIB,
+    CMD_PROV_NETEASE, CMD_PROV_QQMUSIC, CMD_QUIT, CMD_REFETCH_LYRICS, CMD_REMIX_CLEAR_ANCHORS,
+    CMD_REMIX_RATE_085, CMD_REMIX_RATE_100, CMD_REMIX_RATE_120, CMD_REMIX_RATE_125,
+    CMD_REMIX_SAVE_LRC, CMD_REMIX_TAP_SYNC, CMD_SCALE_100, CMD_SCALE_115, CMD_SCALE_130,
+    CMD_SCALE_80, CMD_SCALE_90, CMD_SMTC_AUTO, CMD_SMTC_BLOCK_CURRENT, CMD_SMTC_CLEAR_BLOCKED,
+    CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX, CMD_SPEED_FAST, CMD_SPEED_NORM, CMD_SPEED_SLOW,
+    CMD_THEME_CLASSIC, CMD_THEME_TEAL, CMD_THEME_TWILIGHT, CMD_TOGGLE_AUTOHIDE,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_EXCLUDE_CAPTURE, CMD_TOGGLE_FULLSCREEN_HIDE, CMD_TOGGLE_FX,
+    CMD_TOGGLE_HEADER, CMD_TOGGLE_HOVER_FADE, CMD_TOGGLE_LOCK, CMD_TOGGLE_LOW_RAM,
+    CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE, CMD_TOGGLE_TOPMOST, CMD_TOGGLE_TRANSLATION,
+    CMD_TOGGLE_VISIBLE,
 };
 use crate::providers::kugou::decrypt_kugou_krc_bytes;
+use crate::providers::{classify_version_kind, detect_version_tags, VersionKind};
 use crate::renderer::{Direct2DRenderer, RenderSnapshot};
 use crate::smtc::{friendly_app_label, SmtcController, SmtcSnapshot};
 use crate::window::{
@@ -126,6 +132,10 @@ pub struct AppState {
     pub live_seq: u64,
     pub last_live_caption: String,
     pub current_offset_ms: i32,
+    pub current_time_map: LyricTimeMap,
+    pub current_version_kind: VersionKind,
+    pub is_reference_fallback: bool,
+    pub reference_orig_duration: Option<f64>,
     pub lookup_token: u64,
     pub showcase_active: bool,
     pub has_manual_override: bool,
@@ -227,6 +237,11 @@ impl AppState {
         self.was_in_ad = false;
         self.has_manual_override = false;
         self.is_live_wall_mode = false;
+        self.current_offset_ms = 0;
+        self.current_time_map = LyricTimeMap::default();
+        self.current_version_kind = VersionKind::Original;
+        self.is_reference_fallback = false;
+        self.reference_orig_duration = None;
         self.playback_stopped = true;
         self.status_hint =
             "Đang chờ nhạc từ YouTube / Spotify...\nChuột phải để chạy thử hoặc tùy chỉnh"
@@ -246,18 +261,26 @@ impl AppState {
 
         self.playback_stopped = false;
         let sig = track_signature(&snap.title, &snap.artist);
-        let changed = sig != self.track_sig;
+        let dur_jumped = self.clock.duration > 5.0
+            && snap.duration > 5.0
+            && (snap.duration - self.clock.duration).abs() > 12.0;
+        let changed = sig != self.track_sig || dur_jumped;
 
         if changed {
             self.track_title = snap.title.clone();
             self.track_artist = snap.artist.clone();
             self.track_sig = sig.clone();
+            self.current_version_kind =
+                classify_version_kind(&detect_version_tags(&format!("{} {}", snap.title, snap.artist)));
+            self.is_reference_fallback = false;
+            self.reference_orig_duration = None;
             self.is_live_wall_mode = false;
             self.ext_has_captions = false;
             self.has_manual_override = has_manual_override(&sig, snap.duration);
             self.last_ext_video_id.clear();
             self.set_active_caption_video("");
-            self.current_offset_ms = self.cfg.get_track_offset(&sig, snap.duration);
+            self.current_time_map = self.cfg.get_track_time_map(&sig, snap.duration);
+            self.current_offset_ms = self.current_time_map.offset_ms;
             self.bubbles.clear();
             self.lines.clear();
             self.renderer.clear_word_cache();
@@ -304,23 +327,158 @@ impl AppState {
         }]
     }
 
+    pub fn effective_lyric_time(&self) -> f64 {
+        let media_t = self.clock.current_time();
+        if self.is_live_wall_mode || self.showcase_active {
+            (media_t + (self.current_offset_ms as f64) / 1000.0).max(0.0)
+        } else {
+            self.current_time_map.media_to_lyric(media_t)
+        }
+    }
+
+    fn persist_current_time_map(&mut self) {
+        if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
+            self.cfg
+                .set_track_time_map(&self.track_sig, self.clock.duration, &self.current_time_map);
+            save_config(&self.cfg);
+        }
+    }
+
     pub fn adjust_offset(&mut self, delta_ms: i32, reset: bool) {
         let next = if reset {
             0
         } else {
-            (self.current_offset_ms + delta_ms).clamp(-5000, 5000)
+            (self.current_offset_ms + delta_ms).clamp(MIN_OFFSET_MS, MAX_OFFSET_MS)
         };
         self.current_offset_ms = next;
-        if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
-            self.cfg
-                .set_track_offset(&self.track_sig, self.clock.duration, next);
-            save_config(&self.cfg);
-        }
+        self.current_time_map.set_offset_ms(next);
+        self.persist_current_time_map();
         self.show_toast(format!(
             "Bù trễ lời: {}{:.2}s",
             if next >= 0 { "+" } else { "" },
             next as f64 / 1000.0
         ));
+    }
+
+    pub fn set_lyric_rate(&mut self, rate: f64, silent: bool) {
+        let next = LyricTimeMap::sanitize_lyric_rate(rate);
+        if (next - self.current_time_map.lyric_rate).abs() < 0.002 {
+            return;
+        }
+        self.current_time_map.set_lyric_rate(next);
+        self.persist_current_time_map();
+        if !silent {
+            self.show_toast(format!("Nhịp lời (Remix / Speed Up): {:.2}x", next));
+        }
+        self.ensure_pacer();
+    }
+
+    pub fn anchor_line_at_current_time(&mut self, line_idx: usize) {
+        if self.showcase_active || self.is_live_wall_mode || self.lines.is_empty() {
+            self.show_toast("Chưa có lời bài hát để neo nhịp");
+            return;
+        }
+        let clamped_idx = line_idx.min(self.lines.len() - 1);
+        let lyric_sec = self.lines[clamped_idx].start_time;
+        let media_sec = self.clock.current_time();
+        let solved_rate = self
+            .current_time_map
+            .add_or_update_anchor(media_sec, lyric_sec);
+        self.current_offset_ms = self.current_time_map.offset_ms;
+        self.persist_current_time_map();
+        let count = self.current_time_map.anchors.len();
+        if let Some(r) = solved_rate {
+            self.show_toast(format!(
+                "Neo câu #{} · Tự khóa nhịp {:.2}x ({} điểm neo)",
+                clamped_idx + 1,
+                r,
+                count
+            ));
+        } else {
+            self.show_toast(format!(
+                "Đã neo câu #{} tại {:.1}s ({} điểm neo)",
+                clamped_idx + 1,
+                media_sec,
+                count
+            ));
+        }
+        self.ensure_pacer();
+    }
+
+    /// Global hotkey `Ctrl+Alt+T`:
+    /// - First tap anchors Line #1 (instant DJ-intro / MV-intro sync!)
+    /// - Subsequent taps snap the nearest/current lyric line to lock tempo drift or skip a DJ drop.
+    pub fn tap_sync_hotkey(&mut self) {
+        if self.showcase_active || self.is_live_wall_mode || self.lines.is_empty() {
+            self.show_toast("Chưa có lời bài hát để neo nhịp");
+            return;
+        }
+        if self.current_time_map.anchors.is_empty() {
+            self.anchor_line_at_current_time(0);
+            return;
+        }
+        let eff_t = self.effective_lyric_time();
+        let next_pos = self.lines.partition_point(|l| l.start_time <= eff_t);
+        let chosen = if next_pos == 0 {
+            0
+        } else if next_pos >= self.lines.len() {
+            self.lines.len() - 1
+        } else {
+            let prev = next_pos - 1;
+            let dist_prev = (eff_t - self.lines[prev].start_time).abs();
+            let dist_next = (self.lines[next_pos].start_time - eff_t).abs();
+            if dist_next <= dist_prev {
+                next_pos
+            } else {
+                prev
+            }
+        };
+        self.anchor_line_at_current_time(chosen);
+    }
+
+    pub fn clear_time_anchors(&mut self, reset_rate: bool) {
+        self.current_time_map.anchors.clear();
+        if reset_rate {
+            self.current_time_map.lyric_rate = 1.0;
+            self.current_time_map.offset_ms = 0;
+            self.current_offset_ms = 0;
+        }
+        self.persist_current_time_map();
+        self.show_toast(if reset_rate {
+            "Đã đặt lại toàn bộ đồng bộ Remix (1.00x · 0.00s)"
+        } else {
+            "Đã xóa các điểm neo Remix"
+        });
+        self.ensure_pacer();
+    }
+
+    pub fn save_warped_override(&mut self) {
+        if self.track_sig.is_empty()
+            || self.showcase_active
+            || self.is_live_wall_mode
+            || self.lines.is_empty()
+        {
+            self.show_toast("Chưa có lời bài hát hợp lệ để lưu .lrc");
+            return;
+        }
+        let warped_lrc = export_warped_lrc(&self.lines, &self.bubbles, &self.current_time_map);
+        if warped_lrc.trim().is_empty() {
+            return;
+        }
+        let dur = self.clock.duration;
+        save_manual_override(&self.track_sig, dur, &warped_lrc);
+        self.current_time_map = LyricTimeMap::default();
+        self.current_offset_ms = 0;
+        self.persist_current_time_map();
+        let parsed = parse_lrc_full(&warped_lrc, if dur > 5.0 { dur } else { 180.0 });
+        self.bubbles = parsed.bubbles;
+        self.lines = parsed.lines;
+        self.has_manual_override = true;
+        self.is_reference_fallback = false;
+        self.source_badge = "LRC Remix Đã Lưu".to_string();
+        self.renderer.clear_word_cache();
+        self.show_toast("Đã lưu bản lời Remix cố định (.lrc) cho bài này!");
+        self.ensure_pacer();
     }
 
     pub fn toggle_showcase(&mut self) -> Vec<WindowAction> {
@@ -356,6 +514,10 @@ impl AppState {
             self.track_sig = "showcase".to_string();
             self.source_badge = "Chạy thử".to_string();
             self.current_offset_ms = 0;
+            self.current_time_map = LyricTimeMap::default();
+            self.current_version_kind = VersionKind::Original;
+            self.is_reference_fallback = false;
+            self.reference_orig_duration = None;
             let synced = parse_lrc_full(SHOWCASE_ENHANCED_LRC, 35.0);
             self.bubbles = synced.bubbles;
             self.lines = synced.lines;
@@ -454,6 +616,10 @@ impl AppState {
         self.is_live_wall_mode = false;
         self.ext_has_captions = false;
         self.has_manual_override = true;
+        self.is_reference_fallback = false;
+        self.current_time_map = LyricTimeMap::default();
+        self.current_offset_ms = 0;
+        self.persist_current_time_map();
         if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
             self.set_active_caption_video(&self.last_ext_video_id);
         }
@@ -497,6 +663,8 @@ impl AppState {
             track_title: self.track_title.clone(),
             source_badge: self.source_badge.clone(),
             current_offset_ms: self.current_offset_ms,
+            lyric_rate: self.current_time_map.lyric_rate,
+            anchors_count: self.current_time_map.anchors.len(),
             has_manual_override: self.has_manual_override,
             current_smtc_app_id: self.current_smtc_app_id.clone(),
             menu_smtc_apps: self.menu_smtc_apps.clone(),
@@ -504,6 +672,34 @@ impl AppState {
     }
 
     pub fn build_remote_state(&self) -> AppRemoteState {
+        let media_position = self.clock.current_time();
+        let eff_t = self.effective_lyric_time();
+        let active_line_idx = if self.lines.is_empty() {
+            None
+        } else {
+            let next = self.lines.partition_point(|l| l.start_time <= eff_t);
+            Some(next.saturating_sub(1))
+        };
+        let is_tts = self.last_ext_video_id.starts_with("tts:");
+        let sync_preview_lines = if !self.is_live_wall_mode
+            && !self.showcase_active
+            && !is_tts
+            && !self.lines.is_empty()
+        {
+            self.lines
+                .iter()
+                .enumerate()
+                .take(140)
+                .map(|(idx, l)| SyncPreviewLine {
+                    idx,
+                    start_sec: (l.start_time * 100.0).round() / 100.0,
+                    text: l.text.chars().take(72).collect(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         AppRemoteState {
             ok: true,
             app_version: env!("CARGO_PKG_VERSION"),
@@ -518,6 +714,13 @@ impl AppState {
             showcase_active: self.showcase_active,
             has_manual_override: self.has_manual_override,
             current_offset_ms: self.current_offset_ms,
+            lyric_rate: self.current_time_map.lyric_rate,
+            version_kind: self.current_version_kind,
+            is_reference_fallback: self.is_reference_fallback,
+            anchors_count: self.current_time_map.anchors.len(),
+            media_position: (media_position * 100.0).round() / 100.0,
+            active_line_idx,
+            sync_preview_lines,
             visible: self.visible,
             locked: self.cfg.locked,
             always_on_top: self.cfg.always_on_top,
@@ -559,6 +762,11 @@ impl AppState {
                 "clear_override" => actions.extend(self.handle_menu_command(CMD_CLEAR_OVERRIDE)),
                 "clear_cache" => actions.extend(self.handle_menu_command(CMD_CLEAR_CACHE)),
                 "open_data_dir" => actions.extend(self.handle_menu_command(CMD_OPEN_DATA_DIR)),
+                "tap_sync_first" => self.anchor_line_at_current_time(0),
+                "tap_sync_hotkey" => self.tap_sync_hotkey(),
+                "clear_anchors" => self.clear_time_anchors(false),
+                "reset_time_map" => self.clear_time_anchors(true),
+                "save_warped_override" => self.save_warped_override(),
                 _ => {}
             }
         }
@@ -566,11 +774,12 @@ impl AppState {
         if let Some(delta) = patch.adjust_offset_ms {
             self.adjust_offset(delta, false);
         } else if let Some(val) = patch.offset_ms {
-            let next = val.clamp(-5000, 5000);
+            let next = val.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
             self.current_offset_ms = next;
+            self.current_time_map.set_offset_ms(next);
             if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
                 self.cfg
-                    .set_track_offset(&self.track_sig, self.clock.duration, next);
+                    .set_track_time_map(&self.track_sig, self.clock.duration, &self.current_time_map);
                 config_dirty = true;
             }
             if !silent {
@@ -580,6 +789,20 @@ impl AppState {
                     next as f64 / 1000.0
                 ));
             }
+        }
+
+        if let Some(delta_r) = patch.adjust_lyric_rate {
+            if delta_r.is_finite() {
+                self.set_lyric_rate(self.current_time_map.lyric_rate + delta_r, silent);
+            }
+        } else if let Some(rate) = patch.lyric_rate {
+            if rate.is_finite() {
+                self.set_lyric_rate(rate, silent);
+            }
+        }
+
+        if let Some(line_idx) = patch.anchor_line_idx {
+            self.anchor_line_at_current_time(line_idx);
         }
 
         if let Some(locked) = patch.locked {
@@ -823,6 +1046,8 @@ impl AppState {
             if let Some(m) = msg.matched {
                 self.is_live_wall_mode = false;
                 self.has_manual_override = m.provider == "override";
+                self.is_reference_fallback = m.is_reference_fallback;
+                self.reference_orig_duration = m.matched_duration;
                 let fmt = if m.is_plain {
                     LyricFormat::Plain
                 } else {
@@ -833,7 +1058,7 @@ impl AppState {
                 self.bubbles = synced.bubbles;
                 self.lines = synced.lines;
                 self.renderer.clear_word_cache();
-                self.source_badge = match m.provider.as_str() {
+                let mut badge = match m.provider.as_str() {
                     "override" => "LRC Cục Bộ".to_string(),
                     "amll_ttml" => "AMLL TTML".to_string(),
                     "netease_yrc" => "NetEase YRC".to_string(),
@@ -864,6 +1089,32 @@ impl AppState {
                     "lrclib_plain" => "LRCLIB (Ước lượng)".to_string(),
                     _ => "LRCLIB".to_string(),
                 };
+                if m.is_reference_fallback && !self.has_manual_override {
+                    badge.push_str(" · Lời gốc");
+                    // Auto-estimate tempo ratio for Speed Up / Nightcore / Slowed uploads!
+                    if self.current_version_kind == VersionKind::LinearTempoShift
+                        && self.current_time_map.is_identity()
+                    {
+                        if let Some(auto_rate) = m
+                            .matched_duration
+                            .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, self.clock.duration))
+                        {
+                            self.current_time_map.set_lyric_rate(auto_rate);
+                            self.persist_current_time_map();
+                            self.show_toast(format!(
+                                "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",
+                                auto_rate
+                            ));
+                        }
+                    } else if self.current_time_map.anchors.is_empty()
+                        && (self.current_time_map.lyric_rate - 1.0).abs() < 0.01
+                    {
+                        self.show_toast(
+                            "Đang dùng lời gốc cho Remix · Bấm Ctrl+Alt+T hoặc Popup để neo nhịp",
+                        );
+                    }
+                }
+                self.source_badge = badge;
                 self.status_hint.clear();
             } else if !self.ext_has_captions {
                 self.status_hint =
@@ -957,11 +1208,22 @@ impl AppState {
                 self.track_title = pkt.title.clone();
                 self.track_artist = pkt.artist.clone();
                 self.track_sig = track_signature(&pkt.title, &pkt.artist);
+                self.current_version_kind = if pkt.video_id.starts_with("tts:") {
+                    VersionKind::Original
+                } else {
+                    classify_version_kind(&detect_version_tags(&format!(
+                        "{} {}",
+                        pkt.title, pkt.artist
+                    )))
+                };
+                self.is_reference_fallback = false;
+                self.reference_orig_duration = None;
                 self.has_manual_override = has_manual_override(&self.track_sig, pkt.duration);
                 if self.has_manual_override && !pkt.video_id.starts_with("tts:") {
                     self.set_active_caption_video(&pkt.video_id);
                 }
-                self.current_offset_ms = self.cfg.get_track_offset(&self.track_sig, pkt.duration);
+                self.current_time_map = self.cfg.get_track_time_map(&self.track_sig, pkt.duration);
+                self.current_offset_ms = self.current_time_map.offset_ms;
                 if let Some(ref site) = pkt.source_site {
                     if !site.is_empty() {
                         self.source_badge = site.clone();
@@ -1158,6 +1420,7 @@ impl AppState {
             if stale {
                 let was_playing = self.clock.is_playing;
                 let was_tts = self.last_ext_video_id.starts_with("tts:");
+                let was_yt_tracklist = self.last_ext_video_id.starts_with("yttrk:");
                 self.ext_driving = false;
                 self.last_ext_update = None;
                 self.active_ext_tab_id = None;
@@ -1168,7 +1431,17 @@ impl AppState {
                     .filter(|s| s.is_playing && !s.is_stopped)
                 {
                     let smtc_sig = track_signature(&smtc_snap.title, &smtc_snap.artist);
-                    if !was_tts && smtc_sig == self.track_sig && !self.bubbles.is_empty() {
+                    let same_browser_tracklist = was_yt_tracklist
+                        && !self.bubbles.is_empty()
+                        && matches!(
+                            friendly_app_label(&smtc_snap.source_app_id).as_str(),
+                            "Google Chrome" | "Microsoft Edge" | "Firefox"
+                        );
+                    if same_browser_tracklist {
+                        // Throttled background YouTube mix tab: preserve active tracklist song & keep flowing!
+                        self.clock.set_playing(true);
+                        self.clock.set_playback_rate(smtc_snap.playback_rate);
+                    } else if !was_tts && smtc_sig == self.track_sig && !self.bubbles.is_empty() {
                         // Same song still playing in throttled browser tab -> keep lyrics & sync from SMTC!
                         self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
@@ -1241,7 +1514,7 @@ impl AppState {
             self.hover_dim_alpha = hover_dim_target;
         }
 
-        let effective_time = self.clock.current_time() + (self.current_offset_ms as f64) / 1000.0;
+        let effective_time = self.effective_lyric_time();
 
         let snap = RenderSnapshot {
             bubbles: &self.bubbles,
@@ -1394,11 +1667,22 @@ impl AppState {
                 save_config(&self.cfg);
                 self.show_toast("Nền: Mờ vừa 40%");
             }
+            CMD_OFFSET_M5000 => self.adjust_offset(-5000, false),
+            CMD_OFFSET_M1000 => self.adjust_offset(-1000, false),
             CMD_OFFSET_M250 => self.adjust_offset(-250, false),
             CMD_OFFSET_M100 => self.adjust_offset(-100, false),
             CMD_OFFSET_ZERO => self.adjust_offset(0, true),
             CMD_OFFSET_P100 => self.adjust_offset(100, false),
             CMD_OFFSET_P250 => self.adjust_offset(250, false),
+            CMD_OFFSET_P1000 => self.adjust_offset(1000, false),
+            CMD_OFFSET_P5000 => self.adjust_offset(5000, false),
+            CMD_REMIX_RATE_085 => self.set_lyric_rate(0.85, false),
+            CMD_REMIX_RATE_100 => self.set_lyric_rate(1.00, false),
+            CMD_REMIX_RATE_120 => self.set_lyric_rate(1.20, false),
+            CMD_REMIX_RATE_125 => self.set_lyric_rate(1.25, false),
+            CMD_REMIX_TAP_SYNC => self.tap_sync_hotkey(),
+            CMD_REMIX_CLEAR_ANCHORS => self.clear_time_anchors(true),
+            CMD_REMIX_SAVE_LRC => self.save_warped_override(),
             CMD_TOGGLE_AUTOHIDE => {
                 self.cfg.auto_hide_when_paused = !self.cfg.auto_hide_when_paused;
                 save_config(&self.cfg);

@@ -316,18 +316,108 @@
     .offset-btns {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      gap: 5px;
-      margin-bottom: 8px;
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .offset-btns.wide {
+      grid-template-columns: repeat(4, 1fr);
+      margin-bottom: 6px;
     }
     .offset-btns button {
-      padding: 6px 2px;
-      font-size: 11.4px;
+      padding: 5px 2px;
+      font-size: 11.1px;
       font-variant-numeric: tabular-nums;
       background: #0d172c;
     }
     .offset-btns button.reset-btn {
       font-weight: 600;
       color: #cbd5e1;
+    }
+
+    /* Remix / Tap-Sync panel */
+    .remix-panel {
+      border-color: rgba(94, 234, 212, 0.24);
+    }
+    .remix-panel.highlighted {
+      border-color: rgba(251, 191, 36, 0.58);
+      box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.16) inset;
+    }
+    .remix-badge {
+      font-size: 10.3px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(251, 191, 36, 0.16);
+      color: #fde68a;
+      white-space: nowrap;
+    }
+    .remix-rate-btns {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      margin-bottom: 7px;
+    }
+    .remix-rate-btns button {
+      padding: 5px 3px;
+      font-size: 11px;
+      background: #0d172c;
+    }
+    .sync-search {
+      width: 100%;
+      background: #0b1326;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 8px;
+      font-size: 11.4px;
+      outline: none;
+      margin-bottom: 6px;
+    }
+    .sync-search:focus { border-color: var(--accent-2); }
+    .sync-line-list {
+      max-height: 138px;
+      overflow-y: auto;
+      background: #091122;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 7px;
+      padding: 3px;
+      margin-bottom: 7px;
+      scrollbar-width: thin;
+    }
+    .sync-line-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      text-align: left;
+      padding: 4px 6px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: #cbd5e1;
+      font-size: 11.2px;
+      cursor: pointer;
+    }
+    .sync-line-item:hover {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(125, 211, 252, 0.35);
+      color: #ffffff;
+    }
+    .sync-line-item.active {
+      background: rgba(94, 234, 212, 0.16);
+      border-color: rgba(94, 234, 212, 0.45);
+      color: #f0fdfa;
+      font-weight: 600;
+    }
+    .sync-line-ts {
+      font-size: 10.2px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .sync-line-txt {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     /* Color swatches */
@@ -603,14 +693,21 @@
         </div>
       </div>
 
-      <!-- 2. Sync Offset (Tăng sớm / Giảm lại) -->
+      <!-- 2. Sync Offset (Tăng sớm / Giảm lại · ±60s cho Intro MV / DJ) -->
       <div class="section">
         <div class="section-head">
           <div>
-            <div class="section-title">⏱️ Bù trễ lời</div>
+            <div class="section-title">⏱️ Bù trễ lời (±60s)</div>
             <div class="section-meta">＋ sớm hơn · − lùi lại</div>
           </div>
           <div id="appOffsetValue" class="offset-value zero">0.00s</div>
+        </div>
+
+        <div class="offset-btns wide">
+          <button id="btnOffM5000" title="Lùi lời 5 giây (Intro MV / DJ)">−5s</button>
+          <button id="btnOffM1000" title="Lùi lời 1 giây">−1s</button>
+          <button id="btnOffP1000" title="Sớm lời 1 giây">+1s</button>
+          <button id="btnOffP5000" title="Sớm lời 5 giây">+5s</button>
         </div>
 
         <div class="offset-btns">
@@ -621,13 +718,67 @@
           <button id="btnOffP500" title="Sớm lời 0.5 giây">+0.5s</button>
         </div>
 
-        <input id="appOffsetRange" type="range" min="-3000" max="3000" step="50" value="0" />
+        <input id="appOffsetRange" type="range" min="-30000" max="30000" step="100" value="0" />
 
         <div class="btn-row" style="margin-top:8px;">
           <button id="btnAppRefetch" class="micro">↻ Tìm lại lời</button>
           <button id="btnAppClearOverride" class="micro danger hidden">✕ Xóa .lrc đã gán</button>
         </div>
       </div>
+
+      <!-- 2.5. Remix / Speed Up / Tap-Sync 2 điểm & Nhảy DJ Drop -->
+      <details id="remixDetails" class="acc remix-panel">
+        <summary>
+          <span>🎛️ Đồng bộ Remix / Speed Up</span>
+          <span id="remixStatusBadge" class="remix-badge hidden">Remix</span>
+        </summary>
+        <div class="acc-body" style="padding-top:8px;">
+          <div class="field">
+            <div class="label-row">
+              <span>Tốc độ lời (Speed Up / Slowed)</span>
+              <strong id="appLyricRateLabel" class="val-readout">1.00x</strong>
+            </div>
+            <div class="remix-rate-btns">
+              <button class="rate-preset" data-rate="0.85">0.85x Slow</button>
+              <button class="rate-preset" data-rate="1.00">1.00x Chuẩn</button>
+              <button class="rate-preset" data-rate="1.20">1.20x Fast</button>
+              <button class="rate-preset" data-rate="1.25">1.25x NC</button>
+            </div>
+            <input id="appLyricRateRange" type="range" min="0.70" max="1.50" step="0.01" value="1.00" />
+          </div>
+
+          <div class="field" style="padding-top:6px;border-top:1px solid rgba(148,163,184,0.12);">
+            <div class="label-row">
+              <span>Tap-Sync / Bấm câu đang hát để neo</span>
+              <strong id="remixAnchorsLabel" class="val-readout">0 neo</strong>
+            </div>
+            <div class="btn-row" style="margin-bottom:6px;">
+              <button id="btnTapSyncFirst" class="micro primary" title="Bấm khi ca sĩ bắt đầu hát câu đầu tiên (Ctrl+Alt+T)">🎯 Neo câu đầu</button>
+              <button id="btnSaveWarpedLrc" class="micro" title="Lưu kết quả căn chỉnh thành file .lrc cố định">💾 Lưu .lrc</button>
+              <button id="btnResetTimeMap" class="micro danger" title="Xóa hết điểm neo & đưa tốc độ về 1.00x">↺ Đặt lại</button>
+            </div>
+            <input id="syncLineFilter" class="sync-search" type="text" placeholder="Lọc nhanh lời bài hát rồi bấm câu đang hát..." />
+            <div id="syncLineList" class="sync-line-list">
+              <div class="hint" style="margin:6px 0;">Chưa có câu lời nào để neo</div>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- 2.6. YouTube Description Tracklist (Auto for Nonstop/Mix & 1-click picker for untimed lists) -->
+      <details id="ytTracklistDetails" class="acc remix-panel hidden">
+        <summary>
+          <span id="ytTracklistTitle">🎵 List nhạc trong mô tả</span>
+          <span id="ytTracklistBadge" class="remix-badge">0 bài</span>
+        </summary>
+        <div class="acc-body" style="padding-top:8px;">
+          <div class="label-row" style="margin-bottom:6px;">
+            <span id="ytTracklistHint">Bấm bài đang phát để tìm &amp; khớp lời ngay</span>
+            <button id="btnYtTracklistAuto" class="micro hidden" style="flex:0 0 auto;padding:3px 7px;">↺ Tự động</button>
+          </div>
+          <div id="ytTracklistList" class="sync-line-list"></div>
+        </div>
+      </details>
 
       <!-- 3. Color & Appearance -->
       <div class="section">
@@ -730,7 +881,7 @@
       </details>
 
       <div class="hint">
-        Phím tắt Windows: <strong>Ctrl+Alt+L</strong> khóa · <strong>Ctrl+Alt+[ / ]</strong> chỉnh sớm/trễ
+        Phím tắt: <strong>Ctrl+Alt+L</strong> khóa · <strong>Ctrl+Alt+[ / ]</strong> bù trễ · <strong>Ctrl+Alt+T</strong> neo nhịp Remix
       </div>
     </div>
   </div>

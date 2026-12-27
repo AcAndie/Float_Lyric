@@ -224,31 +224,86 @@ pub fn stagger_flow_x(candidate: f32, prev1: Option<f32>, prev2: Option<f32>) ->
     x.clamp(0.16, 0.84)
 }
 
-/// Enforces strictly monotonic `start_time` across all bubbles so binary search
-/// (`partition_point`) never breaks and overlapping cues never spawn two words simultaneously.
-fn enforce_monotonic_bubbles(bubbles: &mut [LyricWordBubble]) {
-    if bubbles.len() <= 1 {
-        return;
-    }
-    bubbles.sort_by(|a, b| {
-        a.start_time
-            .partial_cmp(&b.start_time)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+/// Enforces strict invariants across ALL lyric formats (LRC, eLRC, YouTube CC, YRC, KRC, TTML):
+/// 1. `lines` is monotonically sorted by `start_time` (safe for `partition_point` in Scroll & Karaoke).
+/// 2. Each line's words stay contiguous in `bubbles` (preserving `word_start_idx..word_end_idx` for Karaoke).
+/// 3. `bubbles` is strictly monotonic in `start_time` (safe for `partition_point` in KineticBurst).
+fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
+    if synced.lines.len() > 1 {
+        let mut order: Vec<usize> = (0..synced.lines.len()).collect();
+        order.sort_by(|&a, &b| {
+            synced.lines[a]
+                .start_time
+                .partial_cmp(&synced.lines[b].start_time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
 
-    for i in 1..bubbles.len() {
-        let prev_start = bubbles[i - 1].start_time;
-        if bubbles[i].start_time < prev_start + 0.045 {
-            bubbles[i].start_time = prev_start + 0.045;
+        let already_sorted = order.iter().enumerate().all(|(new_i, &old_i)| new_i == old_i);
+        if !already_sorted {
+            let mut old_to_new = vec![0usize; synced.lines.len()];
+            let mut reordered_lines = Vec::with_capacity(synced.lines.len());
+            let old_lines = std::mem::take(&mut synced.lines);
+            let mut slots: Vec<Option<SyncedLine>> = old_lines.into_iter().map(Some).collect();
+            for (new_i, old_i) in order.into_iter().enumerate() {
+                old_to_new[old_i] = new_i;
+                if let Some(l) = slots[old_i].take() {
+                    reordered_lines.push(l);
+                }
+            }
+            synced.lines = reordered_lines;
+            for b in &mut synced.bubbles {
+                if b.line_index < old_to_new.len() {
+                    b.line_index = old_to_new[b.line_index];
+                }
+            }
         }
-        if bubbles[i].end_time < bubbles[i].start_time + 0.06 {
-            bubbles[i].end_time = bubbles[i].start_time + 0.06;
+    }
+
+    if synced.bubbles.len() > 1 {
+        // Sort by `(line_index, start_time, id)` so every line's words remain strictly contiguous
+        synced.bubbles.sort_by(|a, b| {
+            a.line_index
+                .cmp(&b.line_index)
+                .then_with(|| {
+                    a.start_time
+                        .partial_cmp(&b.start_time)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        for i in 1..synced.bubbles.len() {
+            let prev_start = synced.bubbles[i - 1].start_time;
+            if synced.bubbles[i].start_time < prev_start + 0.045 {
+                synced.bubbles[i].start_time = prev_start + 0.045;
+            }
+            if synced.bubbles[i].end_time < synced.bubbles[i].start_time + 0.06 {
+                synced.bubbles[i].end_time = synced.bubbles[i].start_time + 0.06;
+            }
+            let next_start = synced.bubbles[i].start_time;
+            if synced.bubbles[i - 1].end_time > next_start {
+                synced.bubbles[i - 1].end_time =
+                    next_start.max(synced.bubbles[i - 1].start_time + 0.045);
+            }
         }
-        // Prevent the previous word's active window from overlapping into the next word
-        let next_start = bubbles[i].start_time;
-        if bubbles[i - 1].end_time > next_start {
-            bubbles[i - 1].end_time = next_start.max(bubbles[i - 1].start_time + 0.045);
+    }
+
+    // Rebuild `word_start_idx..word_end_idx` cleanly from finalized contiguous `bubbles`
+    for line in &mut synced.lines {
+        line.word_start_idx = 0;
+        line.word_end_idx = 0;
+    }
+    let mut b_idx = 0usize;
+    while b_idx < synced.bubbles.len() {
+        let li = synced.bubbles[b_idx].line_index;
+        let start = b_idx;
+        while b_idx < synced.bubbles.len() && synced.bubbles[b_idx].line_index == li {
+            b_idx += 1;
+        }
+        if let Some(line) = synced.lines.get_mut(li) {
+            line.word_start_idx = start;
+            line.word_end_idx = b_idx;
         }
     }
 }
@@ -671,8 +726,9 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         }
     }
 
-    enforce_monotonic_bubbles(&mut bubbles);
-    SyncedLyrics { bubbles, lines }
+    let mut synced = SyncedLyrics { bubbles, lines };
+    finalize_synced_lyrics(&mut synced);
+    synced
 }
 
 /// Converts YouTube CC timedtext cues (supporting word-level `tOffsetMs` segments!) into unified lyrics.
@@ -796,8 +852,9 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         }
     }
 
-    enforce_monotonic_bubbles(&mut bubbles);
-    SyncedLyrics { bubbles, lines }
+    let mut synced = SyncedLyrics { bubbles, lines };
+    finalize_synced_lyrics(&mut synced);
+    synced
 }
 
 /// Returns true if the text contains at least one `[mm:ss]` LRC timestamp.
@@ -1059,6 +1116,7 @@ pub fn parse_yrc_full(
     if let Some(rm) = romalrc.filter(|s| !s.trim().is_empty()) {
         attach_secondary_lrc(&mut synced, rm);
     }
+    finalize_synced_lyrics(&mut synced);
     synced
 }
 
@@ -1190,10 +1248,35 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
         }
     }
 
-    SyncedLyrics { bubbles, lines }
+    // Filter unsolicited Chinese `[language:]` translations on Latin/Vietnamese tracks
+    let primary_sample: String = lines
+        .iter()
+        .take(24)
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sec_sample: String = lines
+        .iter()
+        .filter_map(|l| l.secondary.as_deref())
+        .take(24)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !primary_sample.is_empty()
+        && !sec_sample.is_empty()
+        && !crate::providers::is_predominantly_cjk(&primary_sample)
+        && crate::providers::is_predominantly_cjk(&sec_sample)
+    {
+        for line in &mut lines {
+            line.secondary = None;
+        }
+    }
+
+    let mut synced = SyncedLyrics { bubbles, lines };
+    finalize_synced_lyrics(&mut synced);
+    synced
 }
 
-fn parse_ttml_time(s: &str) -> Option<f64> {
+pub(crate) fn parse_ttml_time(s: &str) -> Option<f64> {
     let t = s.trim();
     if let Some(ms) = t.strip_suffix("ms") {
         return ms.trim().parse::<f64>().ok().map(|v| v / 1000.0);
@@ -1220,6 +1303,60 @@ fn parse_ttml_time(s: &str) -> Option<f64> {
 }
 
 const TTM_NS: &str = "http://www.w3.org/ns/ttml#metadata";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+fn xml_lang_attr<'a>(node: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
+    node.attribute((XML_NS, "lang"))
+        .or_else(|| node.attribute("lang"))
+        .or_else(|| {
+            node.attributes()
+                .find(|a| a.name() == "lang")
+                .map(|a| a.value())
+        })
+}
+
+fn select_best_ttml_secondary(
+    primary_text: &str,
+    translations: &[(Option<String>, String)],
+    roman: Option<String>,
+) -> Option<String> {
+    let primary_cjk = crate::providers::is_predominantly_cjk(primary_text);
+
+    // 1. Always prefer explicit Vietnamese translation if available
+    if let Some((_, txt)) = translations.iter().find(|(lang, _)| {
+        lang.as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().starts_with("vi"))
+    }) {
+        return Some(txt.clone());
+    }
+
+    // 2. For CJK primary lyrics: prefer English translation, then romanization (Romaji/Pinyin),
+    //    then any non-identical translation (including zh if JP/KR).
+    if primary_cjk {
+        if let Some((_, txt)) = translations.iter().find(|(lang, _)| {
+            lang.as_deref()
+                .is_some_and(|l| l.to_ascii_lowercase().starts_with("en"))
+        }) {
+            return Some(txt.clone());
+        }
+        if let Some(rm) = roman {
+            return Some(rm);
+        }
+        return translations.first().map(|(_, txt)| txt.clone());
+    }
+
+    // 3. For Latin / Vietnamese primary lyrics: drop unsolicited Chinese/CJK translations!
+    if let Some((_, txt)) = translations.iter().find(|(lang, txt)| {
+        let is_zh = lang
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"));
+        !is_zh && !crate::providers::is_predominantly_cjk(txt)
+    }) {
+        return Some(txt.clone());
+    }
+
+    roman.filter(|r| !crate::providers::is_predominantly_cjk(r))
+}
 
 fn collect_xml_text(node: roxmltree::Node<'_, '_>, out: &mut String) {
     for child in node.children() {
@@ -1270,7 +1407,7 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
 
         let mut raw_tokens: Vec<(String, f64, f64)> = Vec::new();
         let mut full_text = String::new();
-        let mut translation: Option<String> = None;
+        let mut translations: Vec<(Option<String>, String)> = Vec::new();
         let mut roman: Option<String> = None;
         let mut found_span = false;
 
@@ -1306,8 +1443,9 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
                         }
                     }
                     let clean = clean_display_line(&buf);
-                    if !clean.is_empty() && translation.is_none() {
-                        translation = Some(clean);
+                    if !clean.is_empty() {
+                        let lang = xml_lang_attr(child).map(str::to_string);
+                        translations.push((lang, clean));
                     }
                     continue;
                 }
@@ -1379,7 +1517,8 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
         push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
         let display = clean_display_line(&full_text);
-        let secondary = translation.or(roman).filter(|s| *s != display);
+        let secondary = select_best_ttml_secondary(&display, &translations, roman)
+            .filter(|s| *s != display);
         if !display.is_empty() {
             lines.push(SyncedLine {
                 start_time: line_start,
@@ -1392,7 +1531,69 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
         }
     }
 
-    SyncedLyrics { bubbles, lines }
+    let mut synced = SyncedLyrics { bubbles, lines };
+    finalize_synced_lyrics(&mut synced);
+    synced
+}
+
+fn format_lrc_ts(sec: f64) -> String {
+    let clamped = sec.max(0.0);
+    let total_cs = (clamped * 100.0).round() as u64;
+    let mins = total_cs / 6000;
+    let secs = (total_cs % 6000) / 100;
+    let cs = total_cs % 100;
+    format!("{mins:02}:{secs:02}.{cs:02}")
+}
+
+/// Exports the current synced lyrics warped through `time_map` as Enhanced LRC (`[mm:ss.xx]<mm:ss.xx>word`),
+/// allowing users to permanently save a Remix / Speed Up / Tap-Sync alignment to `%APPDATA%\FloatLyric\overrides`.
+pub fn export_warped_lrc(
+    lines: &[SyncedLine],
+    bubbles: &[LyricWordBubble],
+    time_map: &crate::clock::LyricTimeMap,
+) -> String {
+    let mut out = String::with_capacity(lines.len() * 48);
+    for line in lines {
+        let line_media = time_map.lyric_to_media(line.start_time);
+        let ts = format_lrc_ts(line_media);
+        let words = bubbles
+            .get(line.word_start_idx..line.word_end_idx)
+            .unwrap_or(&[]);
+
+        if words.len() > 1 {
+            out.push('[');
+            out.push_str(&ts);
+            out.push_str("] ");
+            for (i, w) in words.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let wt = format_lrc_ts(time_map.lyric_to_media(w.start_time));
+                out.push('<');
+                out.push_str(&wt);
+                out.push_str("> ");
+                out.push_str(&w.text);
+            }
+            out.push('\n');
+        } else {
+            out.push('[');
+            out.push_str(&ts);
+            out.push_str("] ");
+            out.push_str(&line.text);
+            out.push('\n');
+        }
+
+        if let Some(ref sec) = line.secondary {
+            if !sec.trim().is_empty() {
+                out.push('[');
+                out.push_str(&ts);
+                out.push_str("] ");
+                out.push_str(sec.trim());
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 /// Auto-detects format (`Ttml` / `Yrc` / `Krc` / `Lrc` / `Plain`) for dropped files or cached strings.
@@ -1683,5 +1884,90 @@ mod tests {
             "Long TTS sentence should not be clamped to 6s, got {:.2}s",
             synced.lines[0].end_time
         );
+    }
+
+    #[test]
+    fn test_yrc_krc_ttml_monotonic_and_karaoke_slice_integrity() {
+        // Out-of-order duet lines in TTML: line 2 starts earlier than line 1!
+        let duet_ttml = r#"<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <body><div>
+    <p begin="00:20.000" end="00:23.000"><span begin="00:20.000" end="00:21.000">Second</span> <span begin="00:21.000" end="00:22.500">line</span></p>
+    <p begin="00:10.000" end="00:13.000"><span begin="00:10.000" end="00:11.000">First</span> <span begin="00:11.000" end="00:12.500">line</span></p>
+  </div></body>
+</tt>"#;
+        let synced = parse_ttml_full(duet_ttml);
+        assert_eq!(synced.lines.len(), 2);
+        assert_eq!(synced.lines[0].text, "First line");
+        assert_eq!(synced.lines[1].text, "Second line");
+
+        // Verify strict monotonicity of bubbles AND exact contiguous line slices for KaraokeLine!
+        for i in 1..synced.bubbles.len() {
+            assert!(synced.bubbles[i].start_time > synced.bubbles[i - 1].start_time);
+        }
+        let l0_words: Vec<&str> = synced.bubbles[synced.lines[0].word_start_idx..synced.lines[0].word_end_idx]
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect();
+        let l1_words: Vec<&str> = synced.bubbles[synced.lines[1].word_start_idx..synced.lines[1].word_end_idx]
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(l0_words, vec!["First", "line"]);
+        assert_eq!(l1_words, vec!["Second", "line"]);
+    }
+
+    #[test]
+    fn test_ttml_and_krc_language_filtering() {
+        // TTML with both Chinese (first!) and Vietnamese translation on English song -> MUST pick Vietnamese!
+        let ttml_multi = r#"<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <body><div>
+    <p begin="00:05.000" end="00:08.000">
+      <span begin="00:05.000" end="00:06.500">Hello</span> <span begin="00:06.500" end="00:08.000">world</span>
+      <span ttm:role="x-translation" xml:lang="zh-Hans">你好世界</span>
+      <span ttm:role="x-translation" xml:lang="vi">Xin chào thế giới</span>
+    </p>
+  </div></body>
+</tt>"#;
+        let s_vi = parse_ttml_full(ttml_multi);
+        assert_eq!(s_vi.lines[0].secondary.as_deref(), Some("Xin chào thế giới"));
+
+        // TTML with ONLY unsolicited Chinese translation on Vietnamese song -> MUST drop it!
+        let ttml_zh_only = r#"<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <body><div>
+    <p begin="00:05.000" end="00:08.000">
+      <span begin="00:05.000" end="00:08.000">Nơi này có anh</span>
+      <span ttm:role="x-translation" xml:lang="zh-Hans">这里有我</span>
+    </p>
+  </div></body>
+</tt>"#;
+        let s_drop = parse_ttml_full(ttml_zh_only);
+        assert_eq!(s_drop.lines[0].secondary, None);
+
+        // KRC with Chinese `[language:]` on English track -> MUST drop it!
+        let zh_lang_json =
+            r#"{"version":1,"content":[{"language":0,"type":1,"lyricContent":[["你好","世界"]]}]}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(zh_lang_json);
+        let krc = format!("[language:{b64}]\n[5000,2000]<0,500,0>Hello <500,800,0>world");
+        let s_krc = parse_krc_full(&krc);
+        assert_eq!(s_krc.lines[0].secondary, None);
+    }
+
+    #[test]
+    fn test_export_warped_lrc_roundtrip() {
+        let orig = "[00:10.00] <00:10.00> Đêm <00:11.00> buông\n[00:20.00] <00:20.00> Nhẹ <00:21.00> trôi";
+        let synced = parse_lrc_full(orig, 30.0);
+        let mut tm = crate::clock::LyricTimeMap::default();
+        // Speed Up 1.25x + 12s DJ intro: lyric 10s -> media 20s, lyric 20s -> media 28s
+        tm.add_or_update_anchor(20.0, 10.0);
+        tm.add_or_update_anchor(28.0, 20.0);
+
+        let exported = export_warped_lrc(&synced.lines, &synced.bubbles, &tm);
+        let reparsed = parse_lrc_full(&exported, 40.0);
+        assert_eq!(reparsed.lines.len(), 2);
+        assert!((reparsed.lines[0].start_time - 20.0).abs() < 0.05);
+        assert!((reparsed.lines[1].start_time - 28.0).abs() < 0.05);
     }
 }
