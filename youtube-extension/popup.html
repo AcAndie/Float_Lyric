@@ -187,6 +187,59 @@
       line-height: 1.35;
       display: none;
     }
+    .matched-info {
+      margin-top: 5px;
+      font-size: 11px;
+      color: #7dd3fc;
+      line-height: 1.35;
+      display: none;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ai-plan-box {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(125, 211, 252, 0.22);
+      font-size: 10.9px;
+      color: #cbd5e1;
+      line-height: 1.4;
+      display: none;
+    }
+    .ai-plan-row {
+      margin-bottom: 2px;
+      word-break: break-word;
+    }
+    .ai-plan-row:last-child { margin-bottom: 0; }
+    .ai-plan-lbl { color: #7dd3fc; font-weight: 600; }
+    .inline-select-row {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+    }
+    .inline-select-row select { flex: 1; min-width: 0; }
+    .inline-select-row button { flex: 0 0 auto; white-space: nowrap; }
+    .ok-msg {
+      margin-top: 5px;
+      font-size: 11px;
+      color: #4ade80;
+      line-height: 1.35;
+      display: none;
+    }
+    .text-input {
+      width: 100%;
+      background: #0b1326;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 11.8px;
+      outline: none;
+      font-family: inherit;
+    }
+    .text-input:focus { border-color: var(--accent-2); }
 
     .btn-row {
       display: flex;
@@ -684,6 +737,8 @@
           <span id="appTrackArtist" class="status-sub-left">Mở YouTube, Spotify hoặc bấm Chạy thử</span>
           <span id="appSourceBadge" class="badge">SMTC</span>
         </div>
+        <div id="appMatchedInfo" class="matched-info"></div>
+        <div id="appAiPlanBox" class="ai-plan-box"></div>
         <div id="appLyricHint" class="app-hint"></div>
         <div class="quick-grid">
           <button id="btnAppLock" class="compact">🔓 Khóa khung</button>
@@ -692,6 +747,27 @@
           <button id="btnAppShowcase" class="compact">✨ Chạy thử</button>
         </div>
       </div>
+
+      <!-- 1.5. Fix Song Title / Manual Search & AI Trigger -->
+      <details id="fixTitleDetails" class="acc">
+        <summary>
+          <span>🔍 Sửa tên bài / Tìm bằng AI</span>
+          <span id="fixTitleBadge" class="badge hidden">Đã sửa tay</span>
+        </summary>
+        <div class="acc-body" style="padding-top:8px;">
+          <div class="field">
+            <input id="inpFixTitle" class="text-input" type="text" placeholder="Tên bài hát chuẩn (VD: 你的答案 hoặc Nơi Này Có Anh)" />
+          </div>
+          <div class="field">
+            <input id="inpFixArtist" class="text-input" type="text" placeholder="Ca sĩ (tùy chọn — để trống nếu không chắc)" />
+          </div>
+          <div class="btn-row">
+            <button id="btnFixSearch" class="micro primary">🔎 Tìm &amp; Lưu</button>
+            <button id="btnAiIdentify" class="micro" title="Dùng AI phân tích tiêu đề + mô tả + keywords để chọn đúng tên gốc & nguồn lời">🤖 Dùng AI</button>
+            <button id="btnFixClear" class="micro danger hidden">↺ Mặc định</button>
+          </div>
+        </div>
+      </details>
 
       <!-- 2. Sync Offset (Tăng sớm / Giảm lại · ±60s cho Intro MV / DJ) -->
       <div class="section">
@@ -772,10 +848,14 @@
           <span id="ytTracklistBadge" class="remix-badge">0 bài</span>
         </summary>
         <div class="acc-body" style="padding-top:8px;">
-          <div class="label-row" style="margin-bottom:6px;">
+          <div class="label-row" style="margin-bottom:6px;gap:6px;">
             <span id="ytTracklistHint">Bấm bài đang phát để tìm &amp; khớp lời ngay</span>
-            <button id="btnYtTracklistAuto" class="micro hidden" style="flex:0 0 auto;padding:3px 7px;">↺ Tự động</button>
+            <div style="display:flex;gap:4px;flex-shrink:0;">
+              <button id="btnYtAiTracklist" class="micro hidden" style="flex:0 0 auto;padding:3px 7px;" title="Nhờ AI tách danh sách bài + mốc giờ + nguồn lời từ mô tả video dài">🤖 AI tách list</button>
+              <button id="btnYtTracklistAuto" class="micro hidden" style="flex:0 0 auto;padding:3px 7px;">↺ Tự động</button>
+            </div>
           </div>
+          <div id="ytTracklistError" class="error-msg" style="margin-bottom:6px;"></div>
           <div id="ytTracklistList" class="sync-line-list"></div>
         </div>
       </details>
@@ -876,6 +956,56 @@
           <div class="btn-row" style="margin-top:8px;">
             <button id="btnAppClearCache" class="micro">🧹 Xóa cache lời</button>
             <button id="btnAppOpenDir" class="micro">📂 Thư mục dữ liệu</button>
+          </div>
+        </div>
+      </details>
+
+      <!-- 6. Optional AI Song Identifier & Provider Router -->
+      <details id="aiSettingsDetails" class="acc">
+        <summary>
+          <span>🤖 AI nhận diện bài &amp; chọn nguồn</span>
+          <span id="aiStatusBadge" class="badge">Đang tắt</span>
+        </summary>
+        <div class="acc-body" style="padding-top:8px;">
+          <div class="field">
+            <div class="label-row"><span>Nhà cung cấp AI</span></div>
+            <select id="selAiPreset">
+              <option value="disabled">Tắt (Chỉ dùng Content ID + iTunes/Deezer)</option>
+              <option value="gemini">Google Gemini (Miễn phí · AI Studio)</option>
+              <option value="groq">Groq (Miễn phí · Siêu nhanh)</option>
+              <option value="openai">OpenAI (GPT-4o mini / GPT-4.1)</option>
+              <option value="deepseek">DeepSeek (Mạnh nhạc Hoa / Việt)</option>
+              <option value="openrouter">OpenRouter (Nhiều model · Có Free)</option>
+              <option value="ollama">Ollama (Chạy cục bộ · Không cần key)</option>
+              <option value="custom">Tùy chỉnh (OpenAI-compatible khác)</option>
+            </select>
+          </div>
+          <div id="aiKeyField" class="field hidden">
+            <div class="label-row">
+              <span>API Key</span>
+              <span id="aiKeyState" class="section-meta"></span>
+            </div>
+            <input id="inpAiApiKey" class="text-input" type="password" autocomplete="off" placeholder="Dán API key vào đây" />
+          </div>
+          <div id="aiBaseUrlField" class="field hidden">
+            <div class="label-row"><span>Endpoint URL</span></div>
+            <input id="inpAiBaseUrl" class="text-input" type="text" placeholder="http://localhost:11434/v1" />
+          </div>
+          <div id="aiModelField" class="field hidden">
+            <div class="label-row"><span>Chọn Model AI</span></div>
+            <div class="inline-select-row">
+              <select id="selAiModel"></select>
+              <button id="btnLoadAiModels" class="micro" type="button" title="Tải danh sách model khả dụng thực tế từ nhà cung cấp / Ollama">↻ Tải</button>
+            </div>
+            <input id="inpAiModelCustom" class="text-input hidden" style="margin-top:6px;" type="text" placeholder="Nhập tên model tùy chỉnh..." />
+            <div id="aiModelsOk" class="ok-msg"></div>
+            <div id="aiModelsErr" class="error-msg"></div>
+          </div>
+          <div class="btn-row" style="margin-top:8px;">
+            <button id="btnSaveAiSettings" class="micro primary">💾 Lưu cài đặt AI</button>
+          </div>
+          <div class="hint" style="text-align:left;margin-top:6px;">
+            Khi chạy, app gửi đầy đủ <strong>YouTube ID, tiêu đề, mốc giờ đang phát, Content ID, chapters, list tự trích &amp; mô tả</strong> để AI trả tên bài + từ khóa + nền tảng tìm, sau đó app <strong>tự tìm theo đúng thứ tự AI chọn</strong> (cache 30 ngày).
           </div>
         </div>
       </details>

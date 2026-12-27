@@ -1,6 +1,7 @@
 use crate::lrc::LyricFormat;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{is_version_mismatch, token_similarity, version_tag_penalty};
+use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
+use crate::providers::{is_version_mismatch, token_similarity};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -21,77 +22,85 @@ pub struct LrclibItem {
     pub plain_lyrics: Option<String>,
 }
 
-pub fn score_lrclib_item(
+#[derive(Debug, Clone, Copy)]
+pub struct LrclibScoreDetail {
+    pub score: f64,
+    pub title_sim: f64,
+    pub artist_sim: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score_lrclib_item_detailed(
     it: &LrclibItem,
     hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
     target_duration: Option<f64>,
+    artist_trusted: bool,
+    expected_lang: ScriptLang,
+    expected_iso_lang: &str,
     require_synced: bool,
-) -> Option<f64> {
+) -> Option<LrclibScoreDetail> {
     if it.instrumental {
         return None;
     }
-    let has_synced = it
-        .synced_lyrics
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_plain = it
-        .plain_lyrics
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if require_synced && !has_synced {
+    let synced_opt = it.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty());
+    let plain_opt = it.plain_lyrics.as_deref().filter(|s| !s.trim().is_empty());
+    if require_synced && synced_opt.is_none() {
         return None;
     }
-    if !has_synced && !has_plain {
-        return None;
-    }
+    let lyric_body = synced_opt.or(plain_opt)?;
 
-    let mut best_text_score = 0.0f64;
-    let mut best_title_sim = 0.0f64;
+    let mut best_t_sim = 0.0f64;
+    let mut best_a_sim: Option<f64> = None;
+    let mut best_pair_rank = -1.0f64;
     for (ht, ha) in hyps {
         let t_sim = token_similarity(ht, &it.track_name);
-        let a_sim = if ha.is_empty() {
-            0.35
+        let a_sim_opt = if ha.is_empty() {
+            None
         } else {
-            token_similarity(ha, &it.artist_name)
+            Some(token_similarity(ha, &it.artist_name))
         };
-        let combined = t_sim * 650.0 + a_sim * 360.0;
-        if combined > best_text_score {
-            best_text_score = combined;
-            best_title_sim = t_sim;
+        let rank = t_sim * 620.0 + a_sim_opt.unwrap_or(0.45) * 340.0;
+        if rank > best_pair_rank {
+            best_pair_rank = rank;
+            best_t_sim = t_sim;
+            best_a_sim = a_sim_opt;
         }
     }
 
-    if best_title_sim < 0.38 {
-        return None;
+    let cand_dur = if it.duration > 5.0 {
+        Some(it.duration)
+    } else {
+        None
+    };
+    let cand_label = format!("{} {}", it.track_name, it.album_name);
+
+    let mut score = score_lyric_candidate(
+        best_t_sim,
+        best_a_sim,
+        artist_trusted,
+        cand_dur,
+        target_duration,
+        &cand_label,
+        lyric_body,
+        query_tags,
+        expected_lang,
+        expected_iso_lang,
+    )?;
+
+    let is_enhanced = synced_opt.is_some_and(|s| s.contains('<') && s.contains('>'));
+    if is_enhanced {
+        score += 80.0;
     }
 
-    let mut score = if has_synced { 1000.0 } else { 0.0 } + best_text_score;
-
-    // Bonus for Enhanced LRC (<mm:ss.xx>) word-level tags inside synced_lyrics
-    if it
-        .synced_lyrics
-        .as_deref()
-        .is_some_and(|s| s.contains('<') && s.contains('>'))
-    {
-        score += 180.0;
-    }
-
-    if let Some(dur) = target_duration {
-        if dur > 5.0 && it.duration > 5.0 {
-            let delta = (it.duration - dur).abs();
-            if delta <= 2.5 {
-                score += 360.0;
-            }
-            score -= (delta * 8.0).min(240.0);
-        }
-    }
-
-    score -= version_tag_penalty(&format!("{} {}", it.track_name, it.album_name), query_tags);
-
-    Some(score)
+    Some(LrclibScoreDetail {
+        score,
+        title_sim: best_t_sim,
+        artist_sim: best_a_sim.unwrap_or(0.0),
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_exact(
     client: reqwest::Client,
     title: String,
@@ -100,8 +109,11 @@ pub async fn fetch_exact(
     duration: f64,
     target_dur: Option<f64>,
     query_tags: HashSet<&'static str>,
+    artist_trusted: bool,
+    expected_lang: ScriptLang,
+    expected_iso_lang: String,
 ) -> (bool, Option<MatchedLyrics>) {
-    let mut params = vec![("track_name", title), ("artist_name", artist)];
+    let mut params = vec![("track_name", title.clone()), ("artist_name", artist.clone())];
     if !album.trim().is_empty() {
         params.push(("album_name", album.trim().to_string()));
     }
@@ -122,9 +134,19 @@ pub async fn fetch_exact(
     let Ok(item) = res.json::<LrclibItem>().await else {
         return (true, None);
     };
-    if item.instrumental {
+    let hyps = vec![(title, artist)];
+    let Some(detail) = score_lrclib_item_detailed(
+        &item,
+        &hyps,
+        &query_tags,
+        target_dur,
+        artist_trusted,
+        expected_lang,
+        &expected_iso_lang,
+        true,
+    ) else {
         return (true, None);
-    }
+    };
     let Some(lrc) = item.synced_lyrics.filter(|s| !s.trim().is_empty()) else {
         return (true, None);
     };
@@ -146,25 +168,39 @@ pub async fn fetch_exact(
             secondary_lrc: None,
             is_reference_fallback: mismatched,
             matched_duration: actual_dur,
+            matched_title: item.track_name,
+            matched_artist: item.artist_name,
+            match_score: detail.score + 20.0,
+            title_sim: detail.title_sim,
+            artist_sim: detail.artist_sim,
+            ..Default::default()
         }),
     )
 }
 
+/// Runs LRCLIB `/api/search` using structured `track_name`+`artist_name` OR free-text `?q=`.
+/// Free-text `?q=` is critical when artist formatting differs slightly from LRCLIB's exact column.
 pub async fn fetch_search(
     client: reqwest::Client,
     hyp: Option<(String, String)>,
+    free_text: bool,
 ) -> (bool, Vec<LrclibItem>) {
     let Some((ht, ha)) = hyp else {
         return (false, Vec::new());
     };
-    let req = if !ha.is_empty() {
+    let q_joined = if ha.is_empty() {
+        ht.clone()
+    } else {
+        format!("{ht} {ha}")
+    };
+    let req = if free_text || ha.is_empty() {
         client
             .get("https://lrclib.net/api/search")
-            .query(&[("track_name", ht.as_str()), ("artist_name", ha.as_str())])
+            .query(&[("q", q_joined.as_str())])
     } else {
         client
             .get("https://lrclib.net/api/search")
-            .query(&[("q", ht.as_str())])
+            .query(&[("track_name", ht.as_str()), ("artist_name", ha.as_str())])
     };
 
     match req.send().await {

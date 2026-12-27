@@ -17,12 +17,13 @@ use bridge_http::{BridgeControlRequest, ExtensionMediaPacket};
 use clock::{LyricTimeMap, MediaClock};
 use config::{load_config, prune_disk_cache};
 use lyrics::LyricsFetcher;
+use providers::metadata::TrackContext;
 use providers::VersionKind;
 use renderer::Direct2DRenderer;
 use smtc::SmtcSnapshot;
 use state::{AppState, LyricsReadyMsg};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 use window::{
@@ -201,6 +202,8 @@ fn main() -> windows::core::Result<()> {
         let notice_tx = WakeSender::new(notice_raw_tx, hwnd);
 
         let active_caption_video = Arc::new(Mutex::new(String::new()));
+        let preferred_cc_lang = Arc::new(Mutex::new((String::new(), String::new())));
+        let shared_ai_config = Arc::new(RwLock::new(cfg.ai_config()));
 
         let smtc_ctrl = smtc::spawn_smtc_watcher(
             smtc_tx,
@@ -211,6 +214,9 @@ fn main() -> windows::core::Result<()> {
             ext_tx,
             control_tx,
             active_caption_video.clone(),
+            preferred_cc_lang.clone(),
+            fetcher.clone(),
+            shared_ai_config.clone(),
             Some(notice_tx),
         ));
 
@@ -228,6 +234,19 @@ fn main() -> windows::core::Result<()> {
             track_title: String::new(),
             track_artist: String::new(),
             track_sig: String::new(),
+            resolved_title: String::new(),
+            resolved_artist: String::new(),
+            resolved_source: String::new(),
+            resolved_providers: Vec::new(),
+            resolved_keywords: Vec::new(),
+            resolved_iso_lang: String::new(),
+            ai_reason: String::new(),
+            matched_title: String::new(),
+            matched_artist: String::new(),
+            current_track_ctx: TrackContext::default(),
+            pending_fallback_cc: None,
+            has_online_lyrics: false,
+            suppress_cc_for_video: String::new(),
             source_badge: String::new(),
             status_hint:
                 "Đang chờ nhạc từ YouTube / Spotify...\nChuột phải để chạy thử hoặc tùy chỉnh"
@@ -267,11 +286,13 @@ fn main() -> windows::core::Result<()> {
             rt: rt_handle,
             _rt_shutdown: Some(rt_shutdown),
             fetcher,
+            shared_ai_config,
             smtc_ctrl,
             smtc_rx,
             ext_rx,
             control_rx,
             active_caption_video,
+            preferred_cc_lang,
             lyrics_tx,
             lyrics_rx,
             notice_rx,

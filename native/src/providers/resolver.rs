@@ -1,0 +1,1741 @@
+//! 3-Stage Canonical Song Identifier & AI Provider Router:
+//! - Stage A (0 ms): Manual override -> YouTube Content ID -> Description credits & Keywords -> Smart Title Parser
+//! - Stage B (~0.4-2.0s, free/no-auth, cached 30d): iTunes Search API (VN + global) & Deezer Search API
+//! - Stage C (optional, cached 30d): AI Metadata Extractor & Provider Router (Gemini / OpenAI-compatible / Ollama)
+//!   plus AI 1-hour Compilation Tracklist Extractor (`POST /ai-tracklist`)
+
+use crate::bridge_http::{
+    AiModelsRequest, AiModelsResponse, AiTracklistItem, AiTracklistRequest, AiTracklistResponse,
+};
+use crate::config::{fnv1a_hex, is_local_ai_url, resolve_cache_dir, AiConfig, AiProvider};
+use crate::logger;
+use crate::providers::metadata::{
+    default_provider_priority_for_lang, detect_script_lang, extract_description_credits,
+    extract_keyword_clues, has_cjk_or_kana_or_hangul, infer_local_iso_lang, normalize_iso_lang,
+    split_bilingual_pair, ProviderId, ResolvedTrack, ScriptLang, TrackContext,
+};
+use crate::providers::{
+    classify_version_kind, clean_artist_text, clean_single_text, detect_version_tags,
+    generate_search_plan, is_likely_reup_channel, strip_vietnamese_diacritics, token_similarity,
+    version_tag_penalty, VersionKind,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const RESOLVE_CACHE_TTL_SECS: i64 = 30 * 24 * 3600; // 30 days
+const CATALOG_TIMEOUT_MS: u64 = 2200;
+const AI_SINGLE_TIMEOUT_MS: u64 = 6500;
+const AI_TRACKLIST_TIMEOUT_MS: u64 = 13500;
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedCatalogEntry {
+    cached_at_unix: i64,
+    found: bool,
+    title: String,
+    artist: String,
+    album: String,
+    duration: Option<f64>,
+    source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSongIdentity {
+    #[serde(default = "default_true")]
+    pub is_music: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default, alias = "alt_titles")]
+    pub alt_titles: Vec<String>,
+    #[serde(default, alias = "search_keywords")]
+    pub search_keywords: Vec<String>,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAiSongEntry {
+    cached_at_unix: i64,
+    identity: AiSongIdentity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAiTracklistEntry {
+    cached_at_unix: i64,
+    is_compilation: bool,
+    tracks: Vec<AiTracklistItem>,
+}
+
+fn load_json_cache<T: for<'de> Deserialize<'de>>(prefix: &str, key: &str) -> Option<T> {
+    let path = resolve_cache_dir().join(format!("{prefix}_{}.json", fnv1a_hex(key)));
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_json_cache<T: Serialize>(prefix: &str, key: &str, value: &T) {
+    let path = resolve_cache_dir().join(format!("{prefix}_{}.json", fnv1a_hex(key)));
+    if let Ok(json) = serde_json::to_string(value) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn push_unique_hyp(list: &mut Vec<(String, String)>, t: String, a: String) {
+    let tt = t.trim().to_string();
+    let aa = a.trim().to_string();
+    if tt.is_empty() {
+        return;
+    }
+    let key = format!(
+        "{}|{}",
+        strip_vietnamese_diacritics(&tt),
+        strip_vietnamese_diacritics(&aa)
+    );
+    if !list.iter().any(|(et, ea)| {
+        format!(
+            "{}|{}",
+            strip_vietnamese_diacritics(et),
+            strip_vietnamese_diacritics(ea)
+        ) == key
+    }) {
+        list.push((tt, aa));
+    }
+}
+
+fn build_remix_hyps(
+    base_hyps: &[(String, String)],
+    raw_title: &str,
+    query_tags: &HashSet<&'static str>,
+) -> Vec<(String, String)> {
+    if query_tags.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let plan = generate_search_plan(raw_title, "");
+    for h in plan.remix_hyps {
+        push_unique_hyp(&mut out, h.0, h.1);
+    }
+    if let Some((bt, ba)) = base_hyps.first() {
+        for preferred in [
+            "vinahouse",
+            "remix",
+            "speed up",
+            "sped up",
+            "slowed",
+            "nightcore",
+            "lofi",
+            "acoustic",
+            "live",
+            "cover",
+            "mashup",
+        ] {
+            if query_tags.contains(preferred) {
+                let norm_t = strip_vietnamese_diacritics(bt);
+                if !norm_t.contains(preferred) {
+                    push_unique_hyp(&mut out, format!("{bt} {preferred}"), ba.clone());
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Stage A (0 ms, local): builds the initial `ResolvedTrack` from manual overrides,
+/// YouTube Content ID (`music_attribution`), structured description credits, keywords,
+/// and the fixed smart title/artist parser.
+pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
+    let query_tags = detect_version_tags(&format!("{} {}", ctx.title, ctx.artist));
+    let version_kind = classify_version_kind(&query_tags);
+    let mut base_hyps: Vec<(String, String)> = Vec::new();
+
+    // 0. User Manual Query Override (highest priority, 100% trusted)
+    if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
+        let tt = ov_t.trim().to_string();
+        let aa = ov_a.trim().to_string();
+        if !tt.is_empty() {
+            for v in split_bilingual_pair(&tt) {
+                push_unique_hyp(&mut base_hyps, v, aa.clone());
+            }
+            push_unique_hyp(&mut base_hyps, tt.clone(), aa.clone());
+            if !aa.is_empty() {
+                push_unique_hyp(&mut base_hyps, tt.clone(), String::new());
+            }
+            let expected_lang = ctx
+                .preferred_language
+                .unwrap_or_else(|| detect_script_lang(&tt));
+            let expected_iso_lang = ctx
+                .preferred_iso_lang
+                .as_deref()
+                .map(normalize_iso_lang)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| infer_local_iso_lang(&tt, expected_lang));
+            let provider_priority = if !ctx.preferred_providers.is_empty() {
+                ctx.preferred_providers.clone()
+            } else {
+                default_provider_priority_for_lang(expected_lang, version_kind)
+            };
+            let remix_hyps = build_remix_hyps(&base_hyps, &tt, &query_tags);
+            return ResolvedTrack {
+                canonical_title: tt,
+                canonical_artist: aa.clone(),
+                canonical_album: ctx.album.clone(),
+                canonical_duration: if ctx.duration > 5.0 { Some(ctx.duration) } else { None },
+                base_hyps,
+                remix_hyps,
+                search_keywords: ctx.search_keywords.clone(),
+                query_tags,
+                version_kind,
+                expected_lang,
+                expected_iso_lang,
+                artist_trusted: !aa.is_empty(),
+                resolve_source: "Sửa tay".to_string(),
+                provider_priority,
+                ai_reason: String::new(),
+                ai_directed: false,
+                is_non_music: false,
+            };
+        }
+    }
+
+    let mut canonical_title = String::new();
+    let mut canonical_artist = String::new();
+    let mut canonical_album = ctx.album.clone();
+    let mut artist_trusted = false;
+    let mut resolve_source = "Tiêu đề".to_string();
+
+    // 1. YouTube Official Content ID ("Music in this video") — audio-fingerprinted truth!
+    if let Some(ref ma) = ctx.music_attribution {
+        let ma_t = clean_single_text(&ma.track);
+        let ma_a = clean_artist_text(&ma.artist);
+        if !ma_t.is_empty() {
+            canonical_title = ma_t.clone();
+            canonical_artist = ma_a.clone();
+            if !ma.album.trim().is_empty() {
+                canonical_album = ma.album.trim().to_string();
+            }
+            artist_trusted = !ma_a.is_empty();
+            resolve_source = "YouTube Music ID".to_string();
+            for v in split_bilingual_pair(&ma.track) {
+                push_unique_hyp(&mut base_hyps, v, ma_a.clone());
+            }
+            push_unique_hyp(&mut base_hyps, ma_t, ma_a);
+        }
+    }
+
+    // 2. Description Structured Credits (`Bài hát:`, `Tên gốc:`, `Song:`, `Nguyên xướng:`, `歌名:`, `原唱:`, Topic `·`)
+    let desc_pairs = ctx
+        .description
+        .as_deref()
+        .map(extract_description_credits)
+        .unwrap_or_default();
+    if !desc_pairs.is_empty() {
+        let desc_has_native = desc_pairs
+            .iter()
+            .any(|(t, _)| has_cjk_or_kana_or_hangul(t));
+        let raw_has_native = has_cjk_or_kana_or_hangul(&ctx.title);
+        if canonical_title.is_empty() || (desc_has_native && !raw_has_native && resolve_source == "Tiêu đề") {
+            let best = desc_pairs
+                .iter()
+                .find(|(t, _)| has_cjk_or_kana_or_hangul(t))
+                .or_else(|| desc_pairs.first())
+                .cloned();
+            if let Some((dt, da)) = best {
+                canonical_title = dt;
+                canonical_artist = da.clone();
+                artist_trusted = !da.is_empty();
+                resolve_source = "Mô tả video".to_string();
+            }
+        }
+        for (dt, da) in desc_pairs {
+            push_unique_hyp(&mut base_hyps, dt, da);
+        }
+    }
+
+    // 3. YouTube Keywords (native-script tags hidden on Vietsub/re-up uploads!)
+    let kw_clues = extract_keyword_clues(&ctx.keywords, &ctx.title);
+    let native_kws: Vec<String> = kw_clues
+        .iter()
+        .filter(|k| has_cjk_or_kana_or_hangul(k))
+        .cloned()
+        .collect();
+    if !native_kws.is_empty() {
+        // Pair first 2 native keywords together (often [song_name, artist_name]) and individually
+        if native_kws.len() >= 2 {
+            push_unique_hyp(&mut base_hyps, native_kws[0].clone(), native_kws[1].clone());
+            push_unique_hyp(&mut base_hyps, native_kws[1].clone(), native_kws[0].clone());
+        }
+        for nk in native_kws.iter().take(2) {
+            push_unique_hyp(&mut base_hyps, nk.clone(), String::new());
+        }
+        if canonical_title.is_empty() {
+            canonical_title = native_kws[0].clone();
+            if native_kws.len() >= 2 {
+                canonical_artist = native_kws[1].clone();
+            }
+            resolve_source = "Từ khóa video".to_string();
+        }
+    }
+
+    // 4. Smart Title/Artist Parser hypotheses
+    let plan = generate_search_plan(&ctx.title, &ctx.artist);
+    for (ht, ha) in &plan.base_hyps {
+        push_unique_hyp(&mut base_hyps, ht.clone(), ha.clone());
+    }
+
+    if canonical_title.is_empty() {
+        if let Some((ht, ha)) = base_hyps.first() {
+            canonical_title = ht.clone();
+            canonical_artist = ha.clone();
+            // Trust artist when SMTC gave an album or clean non-reup artist without separator ambiguity
+            let clean_ch = clean_artist_text(&ctx.artist);
+            artist_trusted = !ha.is_empty()
+                && (!ctx.album.trim().is_empty()
+                    || (!clean_ch.is_empty() && token_similarity(&clean_ch, ha) >= 0.45));
+        } else {
+            canonical_title = ctx.title.trim().to_string();
+            canonical_artist = clean_artist_text(&ctx.artist);
+        }
+    }
+
+    // Infer expected language: explicit preferred_language > native title > description/keyword native > title script
+    let expected_lang = ctx.preferred_language.unwrap_or_else(|| {
+        let ct_lang = detect_script_lang(&canonical_title);
+        if ct_lang != ScriptLang::MixedOrUnknown {
+            // If video title is Vietnamese Vietsub but we extracted a CJK/Kana/Hangul hypothesis, prefer that native script!
+            if ct_lang == ScriptLang::Vietnamese {
+                if let Some((native_t, _)) = base_hyps
+                    .iter()
+                    .find(|(t, _)| has_cjk_or_kana_or_hangul(t))
+                {
+                    let nl = detect_script_lang(native_t);
+                    if nl.is_cjk_family() {
+                        return nl;
+                    }
+                }
+            }
+            ct_lang
+        } else {
+            detect_script_lang(&ctx.title)
+        }
+    });
+
+    let expected_iso_lang = ctx
+        .preferred_iso_lang
+        .as_deref()
+        .map(normalize_iso_lang)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let h = infer_local_iso_lang(&canonical_title, expected_lang);
+            if !h.is_empty() {
+                h
+            } else {
+                infer_local_iso_lang(&ctx.title, expected_lang)
+            }
+        });
+
+    let provider_priority = if !ctx.preferred_providers.is_empty() {
+        ctx.preferred_providers.clone()
+    } else {
+        default_provider_priority_for_lang(expected_lang, version_kind)
+    };
+
+    let remix_hyps = build_remix_hyps(&base_hyps, &ctx.title, &query_tags);
+    let ai_directed = !ctx.preferred_providers.is_empty() && !ctx.search_keywords.is_empty();
+
+    ResolvedTrack {
+        canonical_title,
+        canonical_artist,
+        canonical_album,
+        canonical_duration: if ctx.duration > 5.0 { Some(ctx.duration) } else { None },
+        base_hyps,
+        remix_hyps,
+        search_keywords: ctx.search_keywords.clone(),
+        query_tags,
+        version_kind,
+        expected_lang,
+        expected_iso_lang,
+        artist_trusted,
+        resolve_source,
+        provider_priority,
+        ai_reason: String::new(),
+        ai_directed,
+        is_non_music: false,
+    }
+}
+
+/// Decides whether Stage B (free iTunes + Deezer catalog canonicalization) should run.
+/// Skips Spotify/Apple Music tracks with trusted album metadata and YouTube Content ID / manual overrides.
+pub fn should_query_catalog(ctx: &TrackContext, local: &ResolvedTrack) -> bool {
+    if ctx.manual_override.is_some() || ctx.music_attribution.is_some() {
+        return false;
+    }
+    if local.resolve_source == "Mô tả video" && local.artist_trusted {
+        return false;
+    }
+    // Clean SMTC from Spotify / Apple Music already has canonical album + artist
+    if !ctx.album.trim().is_empty() && local.artist_trusted && ctx.video_id.is_empty() {
+        return false;
+    }
+    // Messy YouTube titles, re-up channels, unaccented titles, missing artists, or ambiguous `A - B` -> resolve!
+    !local.artist_trusted
+        || is_likely_reup_channel(&ctx.artist)
+        || !ctx.video_id.is_empty()
+        || local.canonical_artist.is_empty()
+}
+
+// ================================================================
+// Stage B: Free Catalog Canonicalization (iTunes Search API + Deezer API)
+// ================================================================
+
+#[derive(Debug, Clone)]
+struct CatalogCandidate {
+    title: String,
+    artist: String,
+    album: String,
+    duration: Option<f64>,
+    source: &'static str,
+}
+
+#[derive(Deserialize)]
+struct ItunesResp {
+    #[serde(default)]
+    results: Vec<ItunesItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItunesItem {
+    #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    #[serde(default)]
+    collection_name: String,
+    #[serde(default)]
+    track_time_millis: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct DeezerResp {
+    #[serde(default)]
+    data: Vec<DeezerItem>,
+}
+
+#[derive(Deserialize)]
+struct DeezerItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    artist: Option<DeezerArtist>,
+    #[serde(default)]
+    album: Option<DeezerAlbum>,
+}
+
+#[derive(Deserialize)]
+struct DeezerArtist {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DeezerAlbum {
+    #[serde(default)]
+    title: String,
+}
+
+pub fn parse_itunes_candidates(json: &str) -> Vec<(String, String, String, Option<f64>)> {
+    let Ok(parsed) = serde_json::from_str::<ItunesResp>(json) else {
+        return Vec::new();
+    };
+    parsed
+        .results
+        .into_iter()
+        .filter(|it| !it.track_name.trim().is_empty() && !it.artist_name.trim().is_empty())
+        .map(|it| {
+            let dur = it
+                .track_time_millis
+                .map(|ms| ms / 1000.0)
+                .filter(|&s| s > 5.0);
+            (it.track_name, it.artist_name, it.collection_name, dur)
+        })
+        .collect()
+}
+
+pub fn parse_deezer_candidates(json: &str) -> Vec<(String, String, String, Option<f64>)> {
+    let Ok(parsed) = serde_json::from_str::<DeezerResp>(json) else {
+        return Vec::new();
+    };
+    parsed
+        .data
+        .into_iter()
+        .filter_map(|it| {
+            let artist = it.artist?.name;
+            if it.title.trim().is_empty() || artist.trim().is_empty() {
+                return None;
+            }
+            let album = it.album.map(|a| a.title).unwrap_or_default();
+            let dur = if it.duration > 5.0 {
+                Some(it.duration)
+            } else {
+                None
+            };
+            Some((it.title, artist, album, dur))
+        })
+        .collect()
+}
+
+async fn fetch_itunes_search(
+    client: reqwest::Client,
+    term: String,
+    country: Option<&'static str>,
+) -> Vec<CatalogCandidate> {
+    let mut params = vec![
+        ("term", term.as_str()),
+        ("media", "music"),
+        ("entity", "song"),
+        ("limit", "6"),
+    ];
+    if let Some(c) = country {
+        params.push(("country", c));
+    }
+    let Ok(res) = client
+        .get("https://itunes.apple.com/search")
+        .query(&params)
+        .timeout(Duration::from_millis(CATALOG_TIMEOUT_MS))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !res.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(txt) = res.text().await else {
+        return Vec::new();
+    };
+    parse_itunes_candidates(&txt)
+        .into_iter()
+        .map(|(title, artist, album, duration)| CatalogCandidate {
+            title,
+            artist,
+            album,
+            duration,
+            source: "iTunes",
+        })
+        .collect()
+}
+
+async fn fetch_deezer_search(client: reqwest::Client, query: String) -> Vec<CatalogCandidate> {
+    let Ok(res) = client
+        .get("https://api.deezer.com/search")
+        .query(&[("q", query.as_str()), ("limit", "6")])
+        .timeout(Duration::from_millis(CATALOG_TIMEOUT_MS))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !res.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(txt) = res.text().await else {
+        return Vec::new();
+    };
+    parse_deezer_candidates(&txt)
+        .into_iter()
+        .map(|(title, artist, album, duration)| CatalogCandidate {
+            title,
+            artist,
+            album,
+            duration,
+            source: "Deezer",
+        })
+        .collect()
+}
+
+fn score_catalog_candidate(
+    cand: &CatalogCandidate,
+    combined_context: &str,
+    local: &ResolvedTrack,
+    target_dur: Option<f64>,
+) -> Option<f64> {
+    let cand_title_clean = clean_single_text(&cand.title);
+    let cand_artist_clean = clean_artist_text(&cand.artist);
+    if cand_title_clean.is_empty() || cand_artist_clean.is_empty() {
+        return None;
+    }
+
+    // Score candidate against BOTH parsed hypotheses AND the full combined raw text
+    // (critical when raw title had swapped `Artist - Title` on a re-up channel!)
+    let mut best_hyp_score = 0.0f64;
+    let mut best_t_sim = 0.0f64;
+    let mut best_a_sim = 0.0f64;
+    for (ht, ha) in local.base_hyps.iter().take(4) {
+        let ts = token_similarity(ht, &cand_title_clean);
+        let asim = if ha.is_empty() {
+            token_similarity(combined_context, &cand_artist_clean) * 0.75
+        } else {
+            token_similarity(ha, &cand_artist_clean)
+        };
+        let sc = ts * 620.0 + asim * 360.0;
+        if sc > best_hyp_score {
+            best_hyp_score = sc;
+            best_t_sim = ts;
+            best_a_sim = asim;
+        }
+    }
+
+    // Also measure combined bag-of-tokens match (`title + artist` against raw context)
+    let cand_full = format!("{cand_title_clean} {cand_artist_clean}");
+    let full_sim = token_similarity(combined_context, &cand_full);
+
+    // Must meaningfully match the song title AND have at least some signal against the overall context
+    if best_t_sim < 0.52 && full_sim < 0.52 {
+        return None;
+    }
+
+    let mut score = best_hyp_score.max(full_sim * 860.0);
+
+    // Strong artist verification bonus when artist also appears in title/channel/description
+    let artist_in_ctx = token_similarity(combined_context, &cand_artist_clean);
+    if best_a_sim >= 0.55 || artist_in_ctx >= 0.35 {
+        score += 180.0;
+    } else if !local.canonical_artist.is_empty() && local.artist_trusted && best_a_sim < 0.20 {
+        score -= 320.0;
+    }
+
+    // Duration verification
+    if let (Some(cd), Some(td)) = (cand.duration, target_dur) {
+        let delta = (cd - td).abs();
+        if delta <= 3.0 {
+            score += 240.0;
+        } else if delta <= 10.0 {
+            score += 110.0;
+        } else if local.version_kind == VersionKind::Original && delta > 65.0 {
+            score -= 280.0;
+        }
+    }
+
+    score -= version_tag_penalty(&format!("{} {}", cand.title, cand.album), &local.query_tags);
+
+    // Strict confidence floor so catalog never overwrites a real song with an unrelated hit
+    if score >= 620.0 {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+/// Runs Stage A (local) + optional Stage B (cached iTunes + Deezer catalog lookup) to produce
+/// a richly canonicalized `ResolvedTrack` ready for multi-provider lyrics lookup.
+pub async fn resolve_local_and_catalog(
+    client: &reqwest::Client,
+    ctx: &TrackContext,
+    bypass_cache: bool,
+) -> ResolvedTrack {
+    let mut resolved = resolve_local(ctx);
+    if !should_query_catalog(ctx, &resolved) {
+        return resolved;
+    }
+
+    // Build free-text search term combining cleanest title + artist (works regardless of Artist-Title order!)
+    let (h0_t, h0_a) = resolved
+        .base_hyps
+        .first()
+        .cloned()
+        .unwrap_or_else(|| (resolved.canonical_title.clone(), resolved.canonical_artist.clone()));
+    let term = if h0_a.is_empty() {
+        h0_t.clone()
+    } else {
+        format!("{h0_t} {h0_a}")
+    };
+    if term.trim().chars().count() < 2 {
+        return resolved;
+    }
+
+    let cache_key = format!(
+        "cat_v1|{}|{}",
+        strip_vietnamese_diacritics(&term),
+        if ctx.duration > 5.0 {
+            (ctx.duration / 15.0).round() as i32
+        } else {
+            0
+        }
+    );
+
+    if !bypass_cache {
+        if let Some(entry) = load_json_cache::<CachedCatalogEntry>("cat", &cache_key) {
+            if now_unix_secs() - entry.cached_at_unix < RESOLVE_CACHE_TTL_SECS {
+                if entry.found && !entry.title.is_empty() {
+                    apply_catalog_match(
+                        &mut resolved,
+                        entry.title,
+                        entry.artist,
+                        entry.album,
+                        entry.duration,
+                        entry.source,
+                    );
+                }
+                return resolved;
+            }
+        }
+    }
+
+    let is_vn_context = resolved.expected_lang == ScriptLang::Vietnamese
+        || detect_script_lang(&ctx.title) == ScriptLang::Vietnamese;
+    let itunes_country = if is_vn_context { Some("VN") } else { None };
+
+    let it_handle = tokio::spawn(fetch_itunes_search(
+        client.clone(),
+        term.clone(),
+        itunes_country,
+    ));
+    let dz_handle = tokio::spawn(fetch_deezer_search(client.clone(), term.clone()));
+    let it_res = it_handle.await.unwrap_or_default();
+    let dz_res = dz_handle.await.unwrap_or_default();
+
+    let mut all_cands = it_res;
+    all_cands.extend(dz_res);
+
+    // If VN storefront returned empty for an international track with Vietnamese surrounding text, try global iTunes
+    if all_cands.is_empty() && itunes_country.is_some() {
+        all_cands = fetch_itunes_search(client.clone(), term.clone(), None).await;
+    }
+
+    let combined_ctx = format!(
+        "{} {} {}",
+        clean_single_text(&ctx.title),
+        clean_artist_text(&ctx.artist),
+        ctx.keywords.iter().take(6).cloned().collect::<Vec<_>>().join(" ")
+    );
+    let target_dur = if ctx.duration > 5.0 {
+        Some(ctx.duration)
+    } else {
+        None
+    };
+
+    let best = all_cands
+        .into_iter()
+        .filter_map(|c| {
+            score_catalog_candidate(&c, &combined_ctx, &resolved, target_dur).map(|sc| (c, sc))
+        })
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    if let Some((cand, _)) = best {
+        let clean_t = clean_single_text(&cand.title);
+        let clean_a = clean_artist_text(&cand.artist);
+        let final_t = if clean_t.is_empty() {
+            cand.title.clone()
+        } else {
+            clean_t
+        };
+        let final_a = if clean_a.is_empty() {
+            cand.artist.clone()
+        } else {
+            clean_a
+        };
+        save_json_cache(
+            "cat",
+            &cache_key,
+            &CachedCatalogEntry {
+                cached_at_unix: now_unix_secs(),
+                found: true,
+                title: final_t.clone(),
+                artist: final_a.clone(),
+                album: cand.album.clone(),
+                duration: cand.duration,
+                source: cand.source.to_string(),
+            },
+        );
+        apply_catalog_match(
+            &mut resolved,
+            final_t,
+            final_a,
+            cand.album,
+            cand.duration,
+            cand.source.to_string(),
+        );
+    } else {
+        save_json_cache(
+            "cat",
+            &cache_key,
+            &CachedCatalogEntry {
+                cached_at_unix: now_unix_secs(),
+                found: false,
+                title: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                duration: None,
+                source: String::new(),
+            },
+        );
+    }
+
+    resolved
+}
+
+fn apply_catalog_match(
+    resolved: &mut ResolvedTrack,
+    title: String,
+    artist: String,
+    album: String,
+    duration: Option<f64>,
+    source: String,
+) {
+    // Prepend canonical catalog `(title, artist)` at index 0 while preserving original hypotheses as fallbacks
+    let mut new_hyps: Vec<(String, String)> = Vec::new();
+    for v in split_bilingual_pair(&title) {
+        push_unique_hyp(&mut new_hyps, v, artist.clone());
+    }
+    push_unique_hyp(&mut new_hyps, title.clone(), artist.clone());
+    for (et, ea) in resolved.base_hyps.drain(..) {
+        push_unique_hyp(&mut new_hyps, et, ea);
+    }
+    resolved.base_hyps = new_hyps;
+    resolved.canonical_title = title.clone();
+    resolved.canonical_artist = artist.clone();
+    if !album.trim().is_empty() {
+        resolved.canonical_album = album;
+    }
+    if duration.is_some() {
+        resolved.canonical_duration = duration;
+    }
+    resolved.artist_trusted = !artist.is_empty();
+    resolved.resolve_source = source;
+    let cat_lang = detect_script_lang(&title);
+    if cat_lang != ScriptLang::MixedOrUnknown {
+        resolved.expected_lang = cat_lang;
+        if resolved.expected_iso_lang.is_empty() {
+            resolved.expected_iso_lang = infer_local_iso_lang(&title, cat_lang);
+        }
+        if resolved.provider_priority.is_empty() {
+            resolved.provider_priority =
+                default_provider_priority_for_lang(cat_lang, resolved.version_kind);
+        }
+    }
+}
+
+// ================================================================
+// Stage C: Optional AI Song Identifier, Provider Router & 1-Hour Tracklist Extractor
+// ================================================================
+
+/// Extracts a raw JSON object string from LLM output (handles markdown fences ```` ```json ... ``` ````).
+pub fn extract_json_object(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end >= start {
+        Some(&trimmed[start..=end])
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+struct GeminiResp {
+    #[serde(default)]
+    candidates: Vec<GeminiCandidate>,
+}
+#[derive(Deserialize)]
+struct GeminiCandidate {
+    content: Option<GeminiContent>,
+}
+#[derive(Deserialize)]
+struct GeminiContent {
+    #[serde(default)]
+    parts: Vec<GeminiPart>,
+}
+#[derive(Deserialize)]
+struct GeminiPart {
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiResp {
+    #[serde(default)]
+    choices: Vec<OpenAiChoice>,
+}
+#[derive(Deserialize)]
+struct OpenAiChoice {
+    message: Option<OpenAiMsg>,
+}
+#[derive(Deserialize)]
+struct OpenAiMsg {
+    content: Option<String>,
+}
+
+pub fn parse_gemini_text_response(raw_json: &str) -> Option<String> {
+    let parsed: GeminiResp = serde_json::from_str(raw_json).ok()?;
+    parsed
+        .candidates
+        .into_iter()
+        .next()?
+        .content?
+        .parts
+        .into_iter()
+        .find_map(|p| p.text)
+}
+
+pub fn parse_openai_text_response(raw_json: &str) -> Option<String> {
+    let parsed: OpenAiResp = serde_json::from_str(raw_json).ok()?;
+    parsed
+        .choices
+        .into_iter()
+        .next()?
+        .message?
+        .content
+}
+
+async fn call_llm_json(
+    client: &reqwest::Client,
+    ai_cfg: &AiConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    if !ai_cfg.is_ready() {
+        return Err("AI chưa được bật hoặc thiếu API key".to_string());
+    }
+    let model = ai_cfg.effective_model();
+    match ai_cfg.provider {
+        AiProvider::Disabled => Err("AI đang tắt".to_string()),
+        AiProvider::Gemini => {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            );
+            let body = serde_json::json!({
+                "system_instruction": { "parts": [{ "text": system_prompt }] },
+                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json"
+                }
+            });
+            let res = client
+                .post(&url)
+                .header("x-goog-api-key", ai_cfg.api_key.trim())
+                .timeout(Duration::from_millis(timeout_ms))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("Lỗi gọi Gemini API: {e}"))?;
+            let status = res.status();
+            let txt = res
+                .text()
+                .await
+                .map_err(|e| format!("Lỗi đọc phản hồi Gemini: {e}"))?;
+            if !status.is_success() {
+                return Err(format!("Gemini trả lỗi HTTP {}", status.as_u16()));
+            }
+            parse_gemini_text_response(&txt)
+                .ok_or_else(|| "Gemini không trả về nội dung văn bản".to_string())
+        }
+        AiProvider::OpenAiCompatible => {
+            let base = ai_cfg.base_url.trim().trim_end_matches('/');
+            let url = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else {
+                format!("{base}/chat/completions")
+            };
+            let mut body = serde_json::json!({
+                "model": model,
+                "temperature": 0.1,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ]
+            });
+            if !is_local_ai_url(base) {
+                body["response_format"] = serde_json::json!({ "type": "json_object" });
+            }
+            let mut req = client
+                .post(&url)
+                .timeout(Duration::from_millis(timeout_ms))
+                .json(&body);
+            if !ai_cfg.api_key.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", ai_cfg.api_key.trim()));
+            }
+            let res = req
+                .send()
+                .await
+                .map_err(|e| format!("Lỗi gọi AI endpoint: {e}"))?;
+            let status = res.status();
+            let txt = res
+                .text()
+                .await
+                .map_err(|e| format!("Lỗi đọc phản hồi AI: {e}"))?;
+            if !status.is_success() {
+                return Err(format!("AI endpoint trả lỗi HTTP {}", status.as_u16()));
+            }
+            parse_openai_text_response(&txt)
+                .ok_or_else(|| "AI endpoint không trả về nội dung".to_string())
+        }
+    }
+}
+
+pub fn parse_ai_song_identity(raw_text: &str) -> Option<AiSongIdentity> {
+    let json_slice = extract_json_object(raw_text)?;
+    let mut id: AiSongIdentity = serde_json::from_str(json_slice).ok()?;
+    id.title = id.title.trim().to_string();
+    id.artist = id.artist.trim().to_string();
+    Some(id)
+}
+
+fn format_mmss_sec(sec: f64) -> String {
+    let total = sec.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Keeps BOTH top intro/credits AND bottom tracklist/attribution lines of a long YouTube description
+/// so credits/tracklists at the bottom are never lost to naive front-truncation.
+pub fn build_smart_description_excerpt(desc: &str, max_chars: usize) -> String {
+    let trimmed = desc.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head_cap = max_chars / 2;
+    let tail_cap = max_chars.saturating_sub(head_cap).saturating_sub(24);
+    let head: String = trimmed.chars().take(head_cap).collect();
+    let total_chars = trimmed.chars().count();
+    let tail: String = trimmed
+        .chars()
+        .skip(total_chars.saturating_sub(tail_cap))
+        .collect();
+    format!("{head}\n...[đã rút gọn]...\n{tail}")
+}
+
+/// Builds the full structured prompt passed to AI for song identification + provider routing:
+/// includes YouTube video ID & URL, current playback timestamp, Content ID credits, chapters,
+/// locally extracted tracklist, keywords, and smart description excerpt!
+pub fn build_ai_song_user_prompt(ctx: &TrackContext) -> String {
+    let clean_vid = ctx
+        .video_id
+        .strip_prefix("yttrk:")
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(&ctx.video_id);
+    let yt_url = if !clean_vid.is_empty()
+        && !clean_vid.starts_with("ytm:")
+        && !clean_vid.starts_with("tts:")
+    {
+        format!("https://www.youtube.com/watch?v={clean_vid}")
+    } else {
+        String::new()
+    };
+
+    let mut content_id_lines: Vec<String> = Vec::new();
+    if let Some(ref ma) = ctx.music_attribution {
+        if !ma.track.is_empty() {
+            content_id_lines.push(format!("{} - {} ({})", ma.track, ma.artist, ma.album));
+        }
+    }
+    for m in ctx.music_attributions.iter().take(25) {
+        let entry = format!("{} - {}", m.track, m.artist);
+        if !content_id_lines.iter().any(|x| x.starts_with(&entry)) {
+            content_id_lines.push(entry);
+        }
+    }
+
+    let chapters_text = ctx
+        .chapters
+        .iter()
+        .take(40)
+        .map(|(s, t)| format!("{} ({:.0}s): {}", format_mmss_sec(*s), s, t))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let local_tl_text = ctx
+        .local_tracklist
+        .iter()
+        .take(40)
+        .enumerate()
+        .map(|(i, (st, lbl))| match st {
+            Some(s) => format!("{}. [{}] {}", i + 1, format_mmss_sec(*s), lbl),
+            None => format!("{}. {}", i + 1, lbl),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let kw_clip = ctx
+        .keywords
+        .iter()
+        .take(25)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let desc_clip = build_smart_description_excerpt(ctx.description.as_deref().unwrap_or(""), 5000);
+
+    let mut out = format!(
+        "YouTubeVideoID: {}\nYouTubeURL: {}\nTitle: {}\nChannel/Artist: {}\nAlbum: {}\nCategory: {}\nDuration: {} ({:.0}s)\nCurrentPlaybackPos: {} ({:.0}s)\n",
+        clean_vid,
+        yt_url,
+        ctx.title,
+        ctx.artist,
+        ctx.album,
+        ctx.video_category.as_deref().unwrap_or(""),
+        format_mmss_sec(ctx.duration),
+        ctx.duration,
+        format_mmss_sec(ctx.current_position),
+        ctx.current_position,
+    );
+    if !content_id_lines.is_empty() {
+        out.push_str("YouTubeContentID_Music:\n");
+        out.push_str(&content_id_lines.join("\n"));
+        out.push('\n');
+    }
+    if !kw_clip.is_empty() {
+        out.push_str(&format!("Keywords: {kw_clip}\n"));
+    }
+    if !chapters_text.is_empty() {
+        out.push_str("Chapters:\n");
+        out.push_str(&chapters_text);
+        out.push('\n');
+    }
+    if !local_tl_text.is_empty() {
+        out.push_str("LocalExtractedTracklist:\n");
+        out.push_str(&local_tl_text);
+        out.push('\n');
+    }
+    if !desc_clip.is_empty() {
+        out.push_str("Description:\n");
+        out.push_str(&desc_clip);
+    }
+    out
+}
+
+/// Builds the disk cache key for `ai_song`, adding a minute bucket on long compilation videos
+/// (`duration >= 600s` and not already sliced via `yttrk:`) so seeking to minute 25 doesn't reuse minute 3's song!
+pub fn build_ai_song_cache_key(ctx: &TrackContext) -> String {
+    let base = if !ctx.video_id.is_empty() {
+        format!(
+            "aisong_v2|vid:{}|t:{}",
+            ctx.video_id,
+            strip_vietnamese_diacritics(&ctx.title)
+        )
+    } else {
+        format!(
+            "aisong_v2|{}|{}",
+            strip_vietnamese_diacritics(&ctx.title),
+            strip_vietnamese_diacritics(&ctx.artist)
+        )
+    };
+    if ctx.duration >= 600.0 && !ctx.video_id.starts_with("yttrk:") {
+        let pos_min = (ctx.current_position.max(0.0) / 60.0).floor() as u64;
+        format!("{base}|m:{pos_min}")
+    } else {
+        base
+    }
+}
+
+/// Stage C1: Calls configured AI (Gemini / OpenAI-compatible / Ollama) to identify the exact
+/// original song title, original artist, explicit search keywords, native language, optimal lyric
+/// provider ordering, and a concise Vietnamese reason.
+pub async fn resolve_with_ai(
+    client: &reqwest::Client,
+    ctx: &TrackContext,
+    ai_cfg: &AiConfig,
+    base: &ResolvedTrack,
+    bypass_cache: bool,
+) -> Option<ResolvedTrack> {
+    if !ai_cfg.is_ready() {
+        return None;
+    }
+    let cache_key = build_ai_song_cache_key(ctx);
+
+    let identity = if !bypass_cache {
+        load_json_cache::<CachedAiSongEntry>("ai_song", &cache_key)
+            .filter(|e| now_unix_secs() - e.cached_at_unix < RESOLVE_CACHE_TTL_SECS)
+            .map(|e| e.identity)
+    } else {
+        None
+    };
+
+    let identity = match identity {
+        Some(cached) => cached,
+        None => {
+            let system_prompt = "You are a music metadata expert & synced-lyrics router. Given complete YouTube/media metadata (video ID, URL, title, channel, playback timestamp, Content ID, chapters, locally extracted tracklist, keywords, description), identify the EXACT song playing at CurrentPlaybackPos and plan how to fetch its synced lyrics. Return ONLY strict JSON: {\"is_music\":bool,\"title\":string,\"artist\":string,\"alt_titles\":string[],\"search_keywords\":string[],\"language\":\"vi\"|\"en\"|\"fr\"|\"es\"|\"de\"|\"it\"|\"pt\"|\"zh\"|\"ja\"|\"ko\"|\"ru\"|\"th\"|\"other\",\"version\":\"original\"|\"remix\"|\"speed_up\"|\"slowed\"|\"cover\"|\"live\",\"providers\":string[],\"reason\":string}. Rules: 1) If this is a multi-song mix/compilation with timestamps, pick the exact song playing at CurrentPlaybackPos! 2) Put the ORIGINAL native-script song title & real singer in title/artist (never a YouTube re-up channel name). 3) Put 2-4 high-precision search strings in search_keywords (e.g. native title+artist, romanized/English title+artist) that the app will immediately execute on the chosen platforms. 4) Order providers best-first from [\"amll\",\"lrclib\",\"qqmusic\",\"netease\",\"kugou\",\"youtube_cc\"] (US-UK/French/European/Spotify->lrclib,amll; Chinese/Douyin->netease,qqmusic,kugou; Japanese/Anime->amll,netease,lrclib; K-Pop->amll,lrclib,netease; V-Pop->lrclib,qqmusic,netease; spoken/non-music->youtube_cc). 5) Write reason in concise Vietnamese (<= 140 chars) explaining which song, language & platforms you picked.";
+
+            let user_prompt = build_ai_song_user_prompt(ctx);
+
+            match call_llm_json(client, ai_cfg, system_prompt, &user_prompt, AI_SINGLE_TIMEOUT_MS)
+                .await
+            {
+                Ok(text) => match parse_ai_song_identity(&text) {
+                    Some(parsed) => {
+                        save_json_cache(
+                            "ai_song",
+                            &cache_key,
+                            &CachedAiSongEntry {
+                                cached_at_unix: now_unix_secs(),
+                                identity: parsed.clone(),
+                            },
+                        );
+                        parsed
+                    }
+                    None => {
+                        logger::log_warn("AI song identity JSON parse failed");
+                        return None;
+                    }
+                },
+                Err(e) => {
+                    logger::log_warn(&e);
+                    return None;
+                }
+            }
+        }
+    };
+
+    let mut out = base.clone();
+    out.ai_reason = identity.reason.trim().to_string();
+    out.ai_directed = true;
+
+    if !identity.is_music {
+        out.is_non_music = true;
+        out.resolve_source = "AI (Không phải nhạc)".to_string();
+        out.provider_priority = vec![ProviderId::YoutubeCc];
+        return Some(out);
+    }
+    if identity.title.is_empty() {
+        return None;
+    }
+
+    let mut new_hyps: Vec<(String, String)> = Vec::new();
+    push_unique_hyp(&mut new_hyps, identity.title.clone(), identity.artist.clone());
+    for alt in &identity.alt_titles {
+        let a = alt.trim();
+        if !a.is_empty() {
+            push_unique_hyp(&mut new_hyps, a.to_string(), identity.artist.clone());
+        }
+    }
+    if !identity.artist.is_empty() {
+        push_unique_hyp(&mut new_hyps, identity.title.clone(), String::new());
+    }
+    for (et, ea) in base.base_hyps.iter() {
+        push_unique_hyp(&mut new_hyps, et.clone(), ea.clone());
+    }
+
+    let mut keywords: Vec<String> = identity
+        .search_keywords
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.chars().count() >= 2)
+        .take(4)
+        .collect();
+    let default_kw = if identity.artist.is_empty() {
+        identity.title.clone()
+    } else {
+        format!("{} {}", identity.title, identity.artist)
+    };
+    if !keywords.iter().any(|k| k.eq_ignore_ascii_case(&default_kw)) {
+        keywords.insert(0, default_kw);
+    }
+
+    let lang = {
+        let from_code = ScriptLang::from_iso_code(&identity.language);
+        if from_code != ScriptLang::MixedOrUnknown {
+            from_code
+        } else {
+            detect_script_lang(&identity.title)
+        }
+    };
+
+    let mut providers: Vec<ProviderId> = identity
+        .providers
+        .iter()
+        .filter_map(|p| ProviderId::from_str_loose(p))
+        .collect();
+    if providers.is_empty() {
+        providers = default_provider_priority_for_lang(lang, out.version_kind);
+    }
+
+    let iso_clean = identity
+        .language
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let iso_lang = if iso_clean.len() == 2 && iso_clean.chars().all(|c| c.is_ascii_alphabetic()) {
+        iso_clean
+    } else {
+        String::new()
+    };
+
+    out.canonical_title = identity.title.clone();
+    out.canonical_artist = identity.artist.clone();
+    out.base_hyps = new_hyps;
+    out.search_keywords = keywords;
+    out.expected_lang = lang;
+    out.expected_iso_lang = iso_lang;
+    out.artist_trusted = !identity.artist.is_empty();
+    out.resolve_source = "AI".to_string();
+    out.provider_priority = providers;
+    Some(out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAiTracklistPayload {
+    #[serde(default, alias = "is_compilation")]
+    is_compilation: bool,
+    #[serde(default)]
+    tracks: Vec<RawAiTrackItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAiTrackItem {
+    #[serde(default, alias = "start_sec")]
+    start_sec: Option<f64>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default, alias = "search_keywords")]
+    search_keywords: Vec<String>,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    providers: Vec<String>,
+}
+
+pub fn parse_ai_tracklist_json(raw_text: &str) -> Option<(bool, Vec<AiTracklistItem>)> {
+    let json_slice = extract_json_object(raw_text)?;
+    let parsed: RawAiTracklistPayload = serde_json::from_str(json_slice).ok()?;
+    let tracks: Vec<AiTracklistItem> = parsed
+        .tracks
+        .into_iter()
+        .filter_map(|t| {
+            let title = t.title.trim().to_string();
+            if title.chars().count() < 2 {
+                return None;
+            }
+            let start_sec = t.start_sec.filter(|s| s.is_finite() && *s >= 0.0);
+            let providers: Vec<String> = t
+                .providers
+                .iter()
+                .filter_map(|p| ProviderId::from_str_loose(p).map(|id| id.as_str().to_string()))
+                .collect();
+            let search_keywords: Vec<String> = t
+                .search_keywords
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.chars().count() >= 2)
+                .take(3)
+                .collect();
+            Some(AiTracklistItem {
+                start_sec,
+                title,
+                artist: t.artist.trim().to_string(),
+                search_keywords,
+                language: t.language.trim().to_ascii_lowercase(),
+                providers,
+            })
+        })
+        .take(80)
+        .collect();
+    Some((parsed.is_compilation || tracks.len() >= 2, tracks))
+}
+
+/// Stage C2: Extracts a structured multi-song tracklist (with timestamps, canonical titles/artists,
+/// explicit search keywords, languages, and provider routing) for 1-hour music mixes / compilations.
+pub async fn extract_tracklist_with_ai(
+    client: &reqwest::Client,
+    req: &AiTracklistRequest,
+    ai_cfg: &AiConfig,
+) -> AiTracklistResponse {
+    if !ai_cfg.is_ready() {
+        return AiTracklistResponse {
+            ok: false,
+            cached: false,
+            is_compilation: false,
+            tracks: Vec::new(),
+            error: Some("Hãy bật AI và chọn model / nhập API key trong Cài đặt AI".to_string()),
+        };
+    }
+
+    let cache_key = if !req.video_id.trim().is_empty() {
+        format!("aitl_v2|{}", req.video_id.trim())
+    } else {
+        format!("aitl_v2|{}", strip_vietnamese_diacritics(&req.title))
+    };
+
+    if !req.bypass_cache {
+        if let Some(entry) = load_json_cache::<CachedAiTracklistEntry>("ai_tl", &cache_key) {
+            if now_unix_secs() - entry.cached_at_unix < RESOLVE_CACHE_TTL_SECS {
+                return AiTracklistResponse {
+                    ok: true,
+                    cached: true,
+                    is_compilation: entry.is_compilation,
+                    tracks: entry.tracks,
+                    error: None,
+                };
+            }
+        }
+    }
+
+    let yt_url = if !req.video_id.trim().is_empty() {
+        format!("https://www.youtube.com/watch?v={}", req.video_id.trim())
+    } else {
+        String::new()
+    };
+    let desc_clip = build_smart_description_excerpt(&req.description, 10000);
+    let kw_clip = req
+        .keywords
+        .iter()
+        .take(25)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let chapters_text = req
+        .chapters
+        .iter()
+        .take(80)
+        .map(|c| format!("{} ({:.0}s): {}", format_mmss_sec(c.start_sec), c.start_sec, c.raw_text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let local_tl_text = req
+        .local_tracklist
+        .iter()
+        .take(80)
+        .enumerate()
+        .map(|(i, t)| match t.start_sec {
+            Some(s) => format!("{}. [{}] {}", i + 1, format_mmss_sec(s), t.label),
+            None => format!("{}. {}", i + 1, t.label),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let attr_text = req
+        .music_attributions
+        .iter()
+        .take(50)
+        .map(|a| format!("{} - {}", a.track, a.artist))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let system_prompt = "You extract a clean ordered song tracklist from a YouTube music mix/nonstop/album video using ALL clues (video ID, URL, chapters, locally extracted tracklist, Content ID credits, keywords, description). Return ONLY strict JSON: {\"isCompilation\":bool,\"tracks\":[{\"startSec\":number|null,\"title\":string,\"artist\":string,\"searchKeywords\":string[],\"language\":\"vi\"|\"en\"|\"zh\"|\"ja\"|\"ko\"|\"other\",\"providers\":string[]}]}. Rules: 1) Convert any timestamp (MM:SS, H:MM:SS, 1h02m) to integer seconds in startSec (or null if untimed). 2) Put CLEAN ORIGINAL native-script song title and real singer in title/artist (strip numbers, DJ spam, emojis). 3) Add 1-2 exact searchKeywords per song for lyric lookup. 4) Skip Intro/Outro/Sponsor. 5) Order best lyric providers per song from [\"amll\",\"lrclib\",\"qqmusic\",\"netease\",\"kugou\"].";
+
+    let user_prompt = format!(
+        "YouTubeVideoID: {}\nYouTubeURL: {}\nVideoTitle: {}\nDuration: {} ({:.0}s)\nCurrentPlaybackPos: {} ({:.0}s)\nKeywords: {}\nChapters:\n{}\nLocalExtractedTracklist:\n{}\nYouTubeContentID_Music:\n{}\nDescription:\n{}",
+        req.video_id,
+        yt_url,
+        req.title,
+        format_mmss_sec(req.duration),
+        req.duration,
+        format_mmss_sec(req.current_position),
+        req.current_position,
+        kw_clip,
+        chapters_text,
+        local_tl_text,
+        attr_text,
+        desc_clip
+    );
+
+    match call_llm_json(
+        client,
+        ai_cfg,
+        system_prompt,
+        &user_prompt,
+        AI_TRACKLIST_TIMEOUT_MS,
+    )
+    .await
+    {
+        Ok(raw_text) => match parse_ai_tracklist_json(&raw_text) {
+            Some((is_compilation, tracks)) => {
+                save_json_cache(
+                    "ai_tl",
+                    &cache_key,
+                    &CachedAiTracklistEntry {
+                        cached_at_unix: now_unix_secs(),
+                        is_compilation,
+                        tracks: tracks.clone(),
+                    },
+                );
+                AiTracklistResponse {
+                    ok: true,
+                    cached: false,
+                    is_compilation,
+                    tracks,
+                    error: None,
+                }
+            }
+            None => AiTracklistResponse {
+                ok: false,
+                cached: false,
+                is_compilation: false,
+                tracks: Vec::new(),
+                error: Some("AI trả về định dạng JSON không hợp lệ".to_string()),
+            },
+        },
+        Err(e) => AiTracklistResponse {
+            ok: false,
+            cached: false,
+            is_compilation: false,
+            tracks: Vec::new(),
+            error: Some(e),
+        },
+    }
+}
+
+// ================================================================
+// Live AI Model Discovery (`POST /ai-models`: Gemini / Ollama / OpenAI-compatible)
+// ================================================================
+
+#[derive(Deserialize)]
+struct GeminiModelsResp {
+    #[serde(default)]
+    models: Vec<GeminiModelItem>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiModelItem {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct OllamaTagsResp {
+    #[serde(default)]
+    models: Vec<OllamaTagItem>,
+}
+#[derive(Deserialize)]
+struct OllamaTagItem {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelsResp {
+    #[serde(default)]
+    data: Vec<OpenAiModelItem>,
+}
+#[derive(Deserialize)]
+struct OpenAiModelItem {
+    #[serde(default)]
+    id: String,
+}
+
+/// Queries live available models from Gemini, local Ollama, or OpenAI-compatible endpoints
+/// so users can pick a verified model from a dropdown instead of guessing model slugs.
+pub async fn list_ai_models(
+    client: &reqwest::Client,
+    req: &AiModelsRequest,
+) -> AiModelsResponse {
+    match req.provider {
+        AiProvider::Disabled => AiModelsResponse {
+            ok: false,
+            models: Vec::new(),
+            error: Some("Hãy chọn một nhà cung cấp AI trước".to_string()),
+        },
+        AiProvider::Gemini => {
+            if req.api_key.trim().is_empty() {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some("Hãy nhập Google AI Studio API key để tải danh sách model".to_string()),
+                };
+            }
+            let res = match client
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", req.api_key.trim())
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return AiModelsResponse {
+                        ok: false,
+                        models: Vec::new(),
+                        error: Some(format!("Không kết nối được Gemini API: {e}")),
+                    };
+                }
+            };
+            if !res.status().is_success() {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some(format!(
+                        "Gemini từ chối yêu cầu (HTTP {} — kiểm tra lại API key)",
+                        res.status().as_u16()
+                    )),
+                };
+            }
+            let Ok(parsed) = res.json::<GeminiModelsResp>().await else {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some("Không đọc được danh sách model từ Gemini".to_string()),
+                };
+            };
+            let mut models: Vec<String> = parsed
+                .models
+                .into_iter()
+                .filter(|m| {
+                    m.supported_generation_methods
+                        .iter()
+                        .any(|meth| meth == "generateContent")
+                })
+                .filter_map(|m| {
+                    let short = m.name.strip_prefix("models/").unwrap_or(&m.name).trim();
+                    if short.starts_with("gemini-") && !short.contains("embedding") && !short.contains("aqa") {
+                        Some(short.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            models.sort();
+            models.dedup();
+            // Put fast flash models near the top
+            models.sort_by_key(|m| {
+                if m.contains("2.5-flash-lite") {
+                    0
+                } else if m.contains("2.5-flash") {
+                    1
+                } else if m.contains("2.0-flash") {
+                    2
+                } else if m.contains("flash") {
+                    3
+                } else {
+                    4
+                }
+            });
+            AiModelsResponse {
+                ok: true,
+                models,
+                error: None,
+            }
+        }
+        AiProvider::OpenAiCompatible => {
+            let base = req.base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some("Thiếu Endpoint URL".to_string()),
+                };
+            }
+
+            // Try Ollama native `/api/tags` first when pointing at localhost:11434
+            if is_local_ai_url(base) && base.contains("11434") {
+                let origin = base.strip_suffix("/v1").unwrap_or(base);
+                let tags_url = format!("{origin}/api/tags");
+                if let Ok(res) = client
+                    .get(&tags_url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if res.status().is_success() {
+                        if let Ok(parsed) = res.json::<OllamaTagsResp>().await {
+                            let models: Vec<String> = parsed
+                                .models
+                                .into_iter()
+                                .map(|m| m.name.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            return AiModelsResponse {
+                                ok: true,
+                                models,
+                                error: None,
+                            };
+                        }
+                    }
+                }
+            }
+
+            let url = format!("{base}/models");
+            let mut http = client.get(&url).timeout(Duration::from_secs(8));
+            if !req.api_key.trim().is_empty() {
+                http = http.header("Authorization", format!("Bearer {}", req.api_key.trim()));
+            }
+            let res = match http.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    return AiModelsResponse {
+                        ok: false,
+                        models: Vec::new(),
+                        error: Some(format!("Không kết nối được {url}: {e}")),
+                    };
+                }
+            };
+            if !res.status().is_success() {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some(format!(
+                        "Endpoint trả lỗi HTTP {} (kiểm tra lại API key / URL)",
+                        res.status().as_u16()
+                    )),
+                };
+            }
+            let Ok(parsed) = res.json::<OpenAiModelsResp>().await else {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some("Không đọc được danh sách model từ endpoint".to_string()),
+                };
+            };
+            let mut models: Vec<String> = parsed
+                .data
+                .into_iter()
+                .map(|m| m.id.trim().to_string())
+                .filter(|id| {
+                    !id.is_empty()
+                        && !id.contains("embed")
+                        && !id.contains("whisper")
+                        && !id.contains("tts")
+                        && !id.contains("dall-e")
+                        && !id.contains("moderation")
+                })
+                .take(40)
+                .collect();
+            models.sort();
+            models.dedup();
+            AiModelsResponse {
+                ok: true,
+                models,
+                error: None,
+            }
+        }
+    }
+}

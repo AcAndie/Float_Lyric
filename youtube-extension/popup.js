@@ -44,11 +44,21 @@
   const appTrackTitle = document.getElementById('appTrackTitle');
   const appTrackArtist = document.getElementById('appTrackArtist');
   const appSourceBadge = document.getElementById('appSourceBadge');
+  const appMatchedInfo = document.getElementById('appMatchedInfo');
+  const appAiPlanBox = document.getElementById('appAiPlanBox');
   const appLyricHint = document.getElementById('appLyricHint');
   const btnAppLock = document.getElementById('btnAppLock');
   const btnAppVisible = document.getElementById('btnAppVisible');
   const btnAppPlayPause = document.getElementById('btnAppPlayPause');
   const btnAppShowcase = document.getElementById('btnAppShowcase');
+
+  // Fix Song Title / Manual Search & AI Trigger elements
+  const fixTitleBadge = document.getElementById('fixTitleBadge');
+  const inpFixTitle = document.getElementById('inpFixTitle');
+  const inpFixArtist = document.getElementById('inpFixArtist');
+  const btnFixSearch = document.getElementById('btnFixSearch');
+  const btnAiIdentify = document.getElementById('btnAiIdentify');
+  const btnFixClear = document.getElementById('btnFixClear');
 
   const appOffsetValue = document.getElementById('appOffsetValue');
   const appOffsetRange = document.getElementById('appOffsetRange');
@@ -82,8 +92,163 @@
   const ytTracklistTitle = document.getElementById('ytTracklistTitle');
   const ytTracklistBadge = document.getElementById('ytTracklistBadge');
   const ytTracklistHint = document.getElementById('ytTracklistHint');
+  const btnYtAiTracklist = document.getElementById('btnYtAiTracklist');
   const btnYtTracklistAuto = document.getElementById('btnYtTracklistAuto');
+  const ytTracklistError = document.getElementById('ytTracklistError');
   const ytTracklistList = document.getElementById('ytTracklistList');
+
+  // Optional AI settings elements
+  const aiStatusBadge = document.getElementById('aiStatusBadge');
+  const selAiPreset = document.getElementById('selAiPreset');
+  const aiKeyField = document.getElementById('aiKeyField');
+  const aiKeyState = document.getElementById('aiKeyState');
+  const inpAiApiKey = document.getElementById('inpAiApiKey');
+  const aiModelField = document.getElementById('aiModelField');
+  const selAiModel = document.getElementById('selAiModel');
+  const btnLoadAiModels = document.getElementById('btnLoadAiModels');
+  const inpAiModelCustom = document.getElementById('inpAiModelCustom');
+  const aiModelsOk = document.getElementById('aiModelsOk');
+  const aiModelsErr = document.getElementById('aiModelsErr');
+  const aiBaseUrlField = document.getElementById('aiBaseUrlField');
+  const inpAiBaseUrl = document.getElementById('inpAiBaseUrl');
+  const btnSaveAiSettings = document.getElementById('btnSaveAiSettings');
+
+  const AI_PRESETS = {
+    disabled: { provider: 'disabled', baseUrl: '', needsKey: false, showUrl: false, models: [] },
+    gemini: {
+      provider: 'gemini',
+      baseUrl: '',
+      needsKey: true,
+      showUrl: false,
+      models: [
+        { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Nhanh nhất · Khuyên dùng)' },
+        { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Thông minh · Cân bằng)' },
+        { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Ổn định)' },
+      ],
+    },
+    groq: {
+      provider: 'open_ai_compatible',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      needsKey: true,
+      showUrl: false,
+      models: [
+        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Chuẩn · Khuyên dùng)' },
+        { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant (Siêu nhanh)' },
+        { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B (Mạnh tiếng Trung/Nhật/Việt)' },
+      ],
+    },
+    openai: {
+      provider: 'open_ai_compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      needsKey: true,
+      showUrl: false,
+      models: [
+        { id: 'gpt-4o-mini', label: 'GPT-4o mini (Rẻ · Nhanh · Khuyên dùng)' },
+        { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini (Chuẩn xác cao)' },
+        { id: 'gpt-4.1-nano', label: 'GPT-4.1 nano (Siêu nhẹ)' },
+      ],
+    },
+    deepseek: {
+      provider: 'open_ai_compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      needsKey: true,
+      showUrl: false,
+      models: [
+        { id: 'deepseek-chat', label: 'DeepSeek V3 Chat (Mạnh nhạc Hoa/Việt)' },
+      ],
+    },
+    openrouter: {
+      provider: 'open_ai_compatible',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      needsKey: true,
+      showUrl: false,
+      models: [
+        { id: 'google/gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite' },
+        { id: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek V3 (Miễn phí)' },
+        { id: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B (Miễn phí)' },
+      ],
+    },
+    ollama: {
+      provider: 'open_ai_compatible',
+      baseUrl: 'http://localhost:11434/v1',
+      needsKey: false,
+      showUrl: true,
+      models: [
+        { id: 'qwen2.5:7b', label: 'Qwen 2.5 7B (Mạnh tiếng Việt/Trung · Khuyên dùng)' },
+        { id: 'qwen2.5:3b', label: 'Qwen 2.5 3B (Nhẹ cho máy yếu)' },
+        { id: 'gemma3:4b', label: 'Gemma 3 4B (Nhanh · Đa ngôn ngữ)' },
+        { id: 'llama3.2:3b', label: 'Llama 3.2 3B (Nhẹ)' },
+      ],
+    },
+    custom: {
+      provider: 'open_ai_compatible',
+      baseUrl: '',
+      needsKey: true,
+      showUrl: true,
+      models: [],
+    },
+  };
+
+  const PROVIDER_DISPLAY_NAMES = {
+    amll: 'AMLL',
+    lrclib: 'LRCLIB',
+    qqmusic: 'QQ Music',
+    netease: 'NetEase',
+    kugou: 'Kugou',
+    youtube_cc: 'YouTube CC',
+  };
+
+  function detectAiPresetFromState(provider, baseUrl) {
+    if (!provider || provider === 'disabled') return 'disabled';
+    if (provider === 'gemini') return 'gemini';
+    const low = (baseUrl || '').toLowerCase();
+    if (low.includes('groq.com')) return 'groq';
+    if (low.includes('deepseek.com')) return 'deepseek';
+    if (low.includes('openrouter.ai')) return 'openrouter';
+    if (low.includes('localhost') || low.includes('127.0.0.1')) return 'ollama';
+    if (!low || low.includes('api.openai.com')) return 'openai';
+    return 'custom';
+  }
+
+  function populateAiModelSelect(presetKey, selectedModel, liveModels = []) {
+    const preset = AI_PRESETS[presetKey] || AI_PRESETS.custom;
+    selAiModel.innerHTML = '';
+    const seen = new Set();
+    const addOpt = (id, label) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = label || id;
+      selAiModel.appendChild(opt);
+    };
+
+    for (const m of preset.models) {
+      addOpt(m.id, m.label);
+    }
+    for (const liveId of liveModels) {
+      addOpt(liveId, `${liveId} (Khả dụng)`);
+    }
+    if (selectedModel && !seen.has(selectedModel)) {
+      addOpt(selectedModel, `${selectedModel} (Đang dùng)`);
+    }
+    const customOpt = document.createElement('option');
+    customOpt.value = '__custom__';
+    customOpt.textContent = '✏️ Tự nhập tên model khác...';
+    selAiModel.appendChild(customOpt);
+
+    if (selectedModel && seen.has(selectedModel)) {
+      selAiModel.value = selectedModel;
+      inpAiModelCustom.classList.add('hidden');
+    } else if (selAiModel.options.length > 1) {
+      selAiModel.selectedIndex = 0;
+      inpAiModelCustom.classList.add('hidden');
+    } else {
+      selAiModel.value = '__custom__';
+      inpAiModelCustom.value = selectedModel || '';
+      inpAiModelCustom.classList.remove('hidden');
+    }
+  }
 
   const appColorHex = document.getElementById('appColorHex');
   const appColorPicker = document.getElementById('appColorPicker');
@@ -132,6 +297,19 @@
   let lastAutoOpenedRemixTrack = '';
   let lastRenderedYtTracklistKey = '';
   let lastAutoOpenedTracklistVideo = '';
+  let lastYtRawMeta = null;
+  let aiSettingsSyncedOnce = false;
+  let lastPrefilledTrackTitle = '';
+  let lastPrefilledResolvedKey = '';
+  let userEditedFixFields = false;
+  let aiIdentifyPending = false;
+  let aiIdentifyTimer = null;
+
+  function presetMatchesSavedKey(presetKey) {
+    if (!appState?.aiHasApiKey) return false;
+    const savedPreset = detectAiPresetFromState(appState.aiProvider, appState.aiBaseUrl);
+    return presetKey === savedPreset;
+  }
 
   // ================================================================
   // Page Navigation
@@ -351,6 +529,123 @@
       appTrackArtist.textContent = 'Mở YouTube, Spotify hoặc bấm Chạy thử để xem trước';
     }
     appSourceBadge.textContent = st.sourceBadge || (st.isPlaying ? 'Đang phát' : 'Sẵn sàng');
+
+    // Matched & resolved song transparency line
+    const matchedLabel = st.matchedTitle
+      ? st.matchedArtist
+        ? `${st.matchedTitle} — ${st.matchedArtist}`
+        : st.matchedTitle
+      : st.resolvedTitle
+        ? st.resolvedArtist
+          ? `${st.resolvedTitle} — ${st.resolvedArtist}`
+          : st.resolvedTitle
+        : '';
+    if (matchedLabel && !st.showcaseActive) {
+      const prefix = st.matchedTitle ? '✓ Khớp: ' : '🔎 Tìm: ';
+      const srcNote = st.resolvedSource ? ` · ${st.resolvedSource}` : '';
+      appMatchedInfo.textContent = `${prefix}${matchedLabel}${srcNote}`;
+      appMatchedInfo.title = appMatchedInfo.textContent;
+      appMatchedInfo.style.display = 'block';
+    } else {
+      appMatchedInfo.style.display = 'none';
+    }
+
+    // AI execution plan transparency box (keywords + platform order + Vietnamese reason)
+    const hasAiPlan =
+      !st.showcaseActive &&
+      (Boolean(st.aiReason) ||
+        (st.resolvedSource && st.resolvedSource.startsWith('AI')) ||
+        (Array.isArray(st.resolvedKeywords) && st.resolvedKeywords.length > 0));
+    if (hasAiPlan) {
+      appAiPlanBox.innerHTML = '';
+      const appendRow = (lbl, val) => {
+        if (!val) return;
+        const row = document.createElement('div');
+        row.className = 'ai-plan-row';
+        const spanLbl = document.createElement('span');
+        spanLbl.className = 'ai-plan-lbl';
+        spanLbl.textContent = lbl;
+        row.appendChild(spanLbl);
+        row.appendChild(document.createTextNode(val));
+        appAiPlanBox.appendChild(row);
+      };
+      if (Array.isArray(st.resolvedKeywords) && st.resolvedKeywords.length > 0) {
+        appendRow('Từ khóa AI: ', st.resolvedKeywords.join(' · '));
+      }
+      if (Array.isArray(st.resolvedProviders) && st.resolvedProviders.length > 0) {
+        const prettyProvs = st.resolvedProviders
+          .map((p) => PROVIDER_DISPLAY_NAMES[p] || p)
+          .join(' → ');
+        appendRow('Nền tảng: ', prettyProvs);
+      }
+      if (st.aiReason) {
+        appendRow('AI chọn vì: ', st.aiReason);
+      }
+      appAiPlanBox.style.display = appAiPlanBox.childNodes.length > 0 ? 'block' : 'none';
+    } else {
+      appAiPlanBox.style.display = 'none';
+    }
+
+    // Manual fix title box + AI trigger state
+    const aiEnabled = st.aiProvider && st.aiProvider !== 'disabled';
+    fixTitleBadge.classList.toggle('hidden', !st.hasQueryOverride);
+    btnFixClear.classList.toggle('hidden', !st.hasQueryOverride);
+    const isTts = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
+    const aiRunningHint = Boolean(st.statusHint && st.statusHint.includes('AI đang nhận diện'));
+    if (aiIdentifyPending && !aiRunningHint && (st.matchedTitle || st.aiReason || st.statusHint)) {
+      aiIdentifyPending = false;
+      if (aiIdentifyTimer !== null) {
+        clearTimeout(aiIdentifyTimer);
+        aiIdentifyTimer = null;
+      }
+    }
+    const aiBusy = aiIdentifyPending || aiRunningHint;
+    btnFixSearch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTts;
+    btnAiIdentify.disabled =
+      aiBusy || !aiEnabled || !st.trackTitle || Boolean(st.showcaseActive) || isTts;
+    btnAiIdentify.textContent = aiBusy ? '🤖 Đang phân tích...' : '🤖 Dùng AI';
+
+    if (st.trackTitle !== lastPrefilledTrackTitle) {
+      lastPrefilledTrackTitle = st.trackTitle || '';
+      lastPrefilledResolvedKey = '';
+      userEditedFixFields = false;
+    }
+    const resolvedKey = `${st.trackTitle || ''}|${st.resolvedTitle || ''}|${st.resolvedArtist || ''}`;
+    if (
+      st.trackTitle &&
+      resolvedKey !== lastPrefilledResolvedKey &&
+      !userEditedFixFields &&
+      document.activeElement !== inpFixTitle &&
+      document.activeElement !== inpFixArtist
+    ) {
+      lastPrefilledResolvedKey = resolvedKey;
+      inpFixTitle.value = st.resolvedTitle || '';
+      inpFixArtist.value = st.resolvedArtist || '';
+    }
+
+    // AI settings UI sync (avoid overwriting while user is editing!)
+    const detectedPreset = detectAiPresetFromState(st.aiProvider, st.aiBaseUrl);
+    const presetBadgeNames = {
+      disabled: 'Đang tắt',
+      gemini: st.aiHasApiKey ? 'Gemini' : 'Thiếu key',
+      groq: st.aiHasApiKey ? 'Groq' : 'Thiếu key',
+      openai: st.aiHasApiKey ? 'OpenAI' : 'Thiếu key',
+      deepseek: st.aiHasApiKey ? 'DeepSeek' : 'Thiếu key',
+      openrouter: st.aiHasApiKey ? 'OpenRouter' : 'Thiếu key',
+      ollama: 'Ollama',
+      custom: 'Tùy chỉnh',
+    };
+    aiStatusBadge.textContent = presetBadgeNames[detectedPreset] || 'Đang tắt';
+    if (!aiSettingsSyncedOnce) {
+      aiSettingsSyncedOnce = true;
+      selAiPreset.value = detectedPreset;
+      inpAiBaseUrl.value = st.aiBaseUrl || AI_PRESETS[detectedPreset]?.baseUrl || '';
+      updateAiPresetUi(detectedPreset, Boolean(st.aiHasApiKey), st.aiModel || '');
+    } else {
+      const sameVendorKey = presetMatchesSavedKey(selAiPreset.value);
+      aiKeyState.textContent = sameVendorKey ? 'Đã lưu key' : '';
+    }
+
     if (!st.visible) {
       appLyricHint.textContent =
         'Khung lời đang bị ẩn — bấm "🙈 Đang ẩn lời" (hoặc Ctrl+Alt+H) để hiện lại.';
@@ -484,41 +779,83 @@
     return controlQueue;
   }
 
+  function updateAiPresetUi(presetKey, hasKey, preferredModel = '', liveModels = []) {
+    const preset = AI_PRESETS[presetKey] || AI_PRESETS.disabled;
+    const on = presetKey !== 'disabled';
+    aiKeyField.classList.toggle('hidden', !preset.needsKey);
+    aiModelField.classList.toggle('hidden', !on);
+    aiBaseUrlField.classList.toggle('hidden', !preset.showUrl);
+    aiKeyState.textContent = hasKey ? 'Đã lưu key' : '';
+    inpAiApiKey.placeholder = hasKey
+      ? 'Đã lưu key (nhập mới để thay đổi)'
+      : presetKey === 'gemini'
+        ? 'Dán Google AI Studio API key'
+        : 'Dán API key vào đây';
+    if (preset.baseUrl && presetKey !== 'custom') {
+      if (presetKey !== 'ollama' || !inpAiBaseUrl.value.trim()) {
+        inpAiBaseUrl.value = preset.baseUrl;
+      }
+    }
+    if (on) {
+      populateAiModelSelect(presetKey, preferredModel, liveModels);
+    }
+    aiModelsOk.style.display = 'none';
+    aiModelsErr.style.display = 'none';
+  }
+
   function renderYtTracklist(info) {
-    if (!info || !info.ok || !Array.isArray(info.tracks) || info.tracks.length < 2) {
+    lastYtRawMeta = info?.rawMeta || null;
+    const count = Array.isArray(info?.tracks) ? info.tracks.length : 0;
+    const aiEnabled = Boolean(appState?.aiProvider && appState.aiProvider !== 'disabled');
+    const isLongVideo = Number(info?.duration || 0) >= 600;
+    const hasDescText = Boolean(info?.rawMeta?.description && info.rawMeta.description.length > 40);
+
+    if (!info || !info.ok || (count < 2 && !(isLongVideo && hasDescText && aiEnabled))) {
       ytTracklistDetails.classList.add('hidden');
       return;
     }
 
     ytTracklistDetails.classList.remove('hidden');
-    const count = info.tracks.length;
     const isManual = info.manualIdx !== null && info.manualIdx !== undefined;
-    ytTracklistTitle.textContent = `🎵 List nhạc mô tả (${count} bài)`;
+    ytTracklistTitle.textContent =
+      count >= 2
+        ? info.aiExtracted
+          ? `🤖 AI List nhạc (${count} bài)`
+          : `🎵 List nhạc mô tả (${count} bài)`
+        : '🎵 Video dài — Tách List nhạc bằng AI';
     ytTracklistBadge.textContent = isManual
       ? 'Đang chọn tay'
-      : info.autoEnabled
-        ? 'Tự đổi theo mốc'
+      : info.aiExtracted
+        ? 'AI đã tách'
+        : info.autoEnabled
+          ? 'Tự đổi theo mốc'
+          : count >= 2
+            ? info.hasTimestamps
+              ? 'Bấm để chọn'
+              : 'Không có mốc giờ'
+            : 'Chưa tách';
+    ytTracklistHint.textContent =
+      count < 2
+        ? 'Video dài chưa tách được list tự động · Bấm "🤖 AI tách list" để đọc mô tả!'
         : info.hasTimestamps
-          ? 'Bấm để chọn'
-          : 'Không có mốc giờ';
-    ytTracklistHint.textContent = info.hasTimestamps
-      ? info.autoEnabled
-        ? 'Tự tìm lời từng bài theo mốc giờ · Bấm bài khác để đổi nhanh'
-        : 'Video có mốc chương · Bấm tên bài nếu muốn tìm lời theo bài đó'
-      : 'Mô tả không có mốc giờ · Bấm tên bài đúng lúc bắt đầu hát!';
+          ? info.autoEnabled
+            ? 'Tự tìm lời từng bài theo mốc giờ · Bấm bài khác để đổi nhanh'
+            : 'Video có mốc chương · Bấm tên bài nếu muốn tìm lời theo bài đó'
+          : 'List không có mốc giờ · Bấm tên bài đúng lúc bắt đầu hát!';
     btnYtTracklistAuto.classList.toggle('hidden', !isManual);
+    btnYtAiTracklist.classList.toggle('hidden', !aiEnabled || !lastYtRawMeta);
 
     if (info.autoEnabled && info.videoId && info.videoId !== lastAutoOpenedTracklistVideo) {
       lastAutoOpenedTracklistVideo = info.videoId;
       ytTracklistDetails.open = true;
     }
 
-    const listKey = `${info.videoId || ''}|${count}|${info.hasTimestamps}`;
+    const listKey = `${info.videoId || ''}|${count}|${info.hasTimestamps}|${Boolean(info.aiExtracted)}`;
     if (listKey !== lastRenderedYtTracklistKey) {
       lastRenderedYtTracklistKey = listKey;
       ytTracklistList.innerHTML = '';
       const frag = document.createDocumentFragment();
-      for (const tr of info.tracks) {
+      for (const tr of info.tracks || []) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'sync-line-item';
@@ -528,7 +865,7 @@
         ts.textContent = tr.startSec !== null ? formatMmSs(tr.startSec) : `#${tr.idx + 1}`;
         const txt = document.createElement('span');
         txt.className = 'sync-line-txt';
-        txt.textContent = tr.label || '';
+        txt.textContent = tr.artist ? `${tr.label} — ${tr.artist}` : tr.label || '';
         btn.appendChild(ts);
         btn.appendChild(txt);
         frag.appendChild(btn);
@@ -727,6 +1064,179 @@
       setTimeout(() => void fetchAppState(), 300);
     } catch {
       // Ignore
+    }
+  });
+
+  // AI 1-hour compilation tracklist extractor (`POST /ai-tracklist`)
+  btnYtAiTracklist.addEventListener('click', async () => {
+    if (!activeTab?.id || !lastYtRawMeta || btnYtAiTracklist.disabled) return;
+    btnYtAiTracklist.disabled = true;
+    btnYtAiTracklist.textContent = '🤖 Đang tách...';
+    ytTracklistError.style.display = 'none';
+    try {
+      const res = await fetch(`${BRIDGE_BASE}/ai-tracklist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(lastYtRawMeta),
+      });
+      const data = await res.json();
+      if (!data?.ok || !Array.isArray(data.tracks) || data.tracks.length === 0) {
+        ytTracklistError.textContent =
+          data?.error || 'AI không tìm thấy danh sách bài hát trong mô tả video này.';
+        ytTracklistError.style.display = 'block';
+      } else {
+        await chrome.tabs.sendMessage(activeTab.id, {
+          type: 'FL_YT_APPLY_AI_TRACKLIST',
+          tracks: data.tracks,
+        });
+        lastRenderedYtTracklistKey = '';
+        await refreshYtTracklist();
+        setTimeout(() => void fetchAppState(), 350);
+      }
+    } catch {
+      ytTracklistError.textContent = 'Không kết nối được Float Lyric Desktop để gọi AI.';
+      ytTracklistError.style.display = 'block';
+    } finally {
+      btnYtAiTracklist.disabled = false;
+      btnYtAiTracklist.textContent = '🤖 AI tách list';
+    }
+  });
+
+  // Fix Song Title / Manual Search & AI Trigger
+  inpFixTitle.addEventListener('input', () => {
+    userEditedFixFields = true;
+  });
+  inpFixArtist.addEventListener('input', () => {
+    userEditedFixFields = true;
+  });
+  const submitFixTitle = () => {
+    const t = (inpFixTitle.value || '').trim();
+    const a = (inpFixArtist.value || '').trim();
+    if (!t) return;
+    userEditedFixFields = false;
+    void sendAppControl({ overrideQueryTitle: t, overrideQueryArtist: a });
+  };
+  btnFixSearch.addEventListener('click', submitFixTitle);
+  inpFixTitle.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitFixTitle();
+  });
+  inpFixArtist.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitFixTitle();
+  });
+  btnFixClear.addEventListener('click', () => {
+    userEditedFixFields = false;
+    void sendAppControl({ action: 'clear_query_override' });
+  });
+  btnAiIdentify.addEventListener('click', () => {
+    if (btnAiIdentify.disabled) return;
+    aiIdentifyPending = true;
+    btnAiIdentify.disabled = true;
+    btnAiIdentify.textContent = '🤖 Đang phân tích...';
+    if (aiIdentifyTimer !== null) clearTimeout(aiIdentifyTimer);
+    aiIdentifyTimer = setTimeout(() => {
+      aiIdentifyPending = false;
+      aiIdentifyTimer = null;
+      if (appState) renderAppState(appState);
+    }, 7500);
+    void sendAppControl({ action: 'trigger_ai_identify' });
+  });
+
+  // Optional AI Settings panel (Preset + Model Dropdown + Live Model Loader)
+  selAiPreset.addEventListener('change', () => {
+    const key = selAiPreset.value;
+    const preset = AI_PRESETS[key] || AI_PRESETS.disabled;
+    if (preset.baseUrl && key !== 'custom') {
+      inpAiBaseUrl.value = preset.baseUrl;
+    }
+    inpAiApiKey.value = '';
+    updateAiPresetUi(key, presetMatchesSavedKey(key), '');
+  });
+
+  selAiModel.addEventListener('change', () => {
+    const isCustom = selAiModel.value === '__custom__';
+    inpAiModelCustom.classList.toggle('hidden', !isCustom);
+    if (isCustom) inpAiModelCustom.focus();
+  });
+
+  btnLoadAiModels.addEventListener('click', async () => {
+    const key = selAiPreset.value;
+    const preset = AI_PRESETS[key];
+    if (!preset || preset.provider === 'disabled' || btnLoadAiModels.disabled) return;
+    btnLoadAiModels.disabled = true;
+    btnLoadAiModels.textContent = '↻ ...';
+    aiModelsOk.style.display = 'none';
+    aiModelsErr.style.display = 'none';
+    try {
+      const baseUrl = preset.showUrl
+        ? (inpAiBaseUrl.value || '').trim() || preset.baseUrl
+        : preset.baseUrl;
+      const res = await fetch(`${BRIDGE_BASE}/ai-models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: preset.provider,
+          apiKey: (inpAiApiKey.value || '').trim(),
+          baseUrl,
+        }),
+      });
+      const data = await res.json();
+      if (!data?.ok || !Array.isArray(data.models) || data.models.length === 0) {
+        aiModelsErr.textContent = data?.error || 'Không tìm thấy model khả dụng nào.';
+        aiModelsErr.style.display = 'block';
+      } else {
+        const curModel =
+          selAiModel.value === '__custom__' ? inpAiModelCustom.value.trim() : selAiModel.value;
+        populateAiModelSelect(key, curModel, data.models);
+        aiModelsOk.textContent = `✓ Đã tải ${data.models.length} model khả dụng!`;
+        aiModelsOk.style.display = 'block';
+      }
+    } catch {
+      aiModelsErr.textContent = 'Không kết nối được Float Lyric Desktop để tải model.';
+      aiModelsErr.style.display = 'block';
+    } finally {
+      btnLoadAiModels.disabled = false;
+      btnLoadAiModels.textContent = '↻ Tải';
+    }
+  });
+
+  btnSaveAiSettings.addEventListener('click', async () => {
+    const key = selAiPreset.value;
+    const preset = AI_PRESETS[key] || AI_PRESETS.disabled;
+    const chosenModel =
+      selAiModel.value === '__custom__'
+        ? (inpAiModelCustom.value || '').trim()
+        : (selAiModel.value || '').trim();
+    const baseUrl = preset.showUrl
+      ? (inpAiBaseUrl.value || '').trim() || preset.baseUrl
+      : preset.baseUrl;
+    const patch = {
+      aiProvider: preset.provider,
+      aiModel: chosenModel,
+      aiBaseUrl: baseUrl,
+    };
+    const typedKey = (inpAiApiKey.value || '').trim();
+    if (typedKey) {
+      patch.aiApiKey = typedKey;
+    } else if (key === 'ollama') {
+      patch.aiApiKey = '';
+    }
+    btnSaveAiSettings.disabled = true;
+    try {
+      await sendAppControl(patch);
+      inpAiApiKey.value = '';
+      const hasSaved = Boolean(appState?.aiHasApiKey);
+      aiKeyState.textContent = hasSaved ? 'Đã lưu key' : '';
+      aiModelsErr.style.display = 'none';
+      aiModelsOk.textContent =
+        key === 'disabled'
+          ? '✓ Đã tắt chế độ AI.'
+          : preset.needsKey && !hasSaved
+            ? '⚠️ Đã đổi hãng — hãy dán API key mới cho hãng này'
+            : `✓ Đã lưu: ${chosenModel || 'mặc định'}`;
+      aiModelsOk.style.display = 'block';
+      void refreshYtTracklist();
+    } finally {
+      btnSaveAiSettings.disabled = false;
     }
   });
 

@@ -4,19 +4,19 @@ use crate::bridge_http::{
 };
 use crate::clock::{LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
 use crate::config::{
-    app_data_dir, cache_dir, is_autostart_enabled, normalize_hex_color, save_config,
-    set_autostart_enabled, AppConfig, DisplayMode, ThemeId,
+    app_data_dir, cache_dir, is_autostart_enabled, normalize_hex_color, resolve_cache_dir,
+    save_config, set_autostart_enabled, AiConfig, AiProvider, AppConfig, DisplayMode, ThemeId,
 };
 use crate::logger;
 use crate::lrc::{
     compute_organic_flow_x, compute_word_emphasis, detect_lyric_format, export_warped_lrc,
     get_launch_seed, parse_any_lyrics, parse_lrc_full, parse_youtube_captions_full,
     split_line_into_words, stagger_flow_x, LyricFormat, LyricWordBubble, SyncedLine,
-    SHOWCASE_ENHANCED_LRC,
+    YoutubeCaptionCue, SHOWCASE_ENHANCED_LRC,
 };
 use crate::lyrics::{
-    clear_cached_entry, clear_manual_override, has_manual_override, save_manual_override,
-    track_signature, LyricsFetcher, MatchedLyrics,
+    clear_cached_entry_for_ctx, clear_manual_override, has_manual_override, save_manual_override,
+    track_signature, LyricsFetcher, MatchOutcome,
 };
 use crate::menu::{
     MenuSnapshot, CMD_BG_0, CMD_BG_20, CMD_BG_40, CMD_CLEAR_CACHE, CMD_CLEAR_OVERRIDE,
@@ -36,14 +36,15 @@ use crate::menu::{
     CMD_TOGGLE_VISIBLE,
 };
 use crate::providers::kugou::decrypt_kugou_krc_bytes;
-use crate::providers::{classify_version_kind, detect_version_tags, VersionKind};
+use crate::providers::metadata::{ProviderId, ScriptLang, TrackContext};
+use crate::providers::{classify_version_kind, detect_version_tags, token_similarity, VersionKind};
 use crate::renderer::{Direct2DRenderer, RenderSnapshot};
 use crate::smtc::{friendly_app_label, SmtcController, SmtcSnapshot};
 use crate::window::{
     compute_corner_pos, is_fullscreen_app_active, VsyncPacer, WakeSender, WindowAction,
 };
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -106,7 +107,236 @@ fn extract_new_live_caption_words(prev: &str, curr: &str) -> Vec<String> {
 
 pub struct LyricsReadyMsg {
     pub lookup_token: u64,
-    pub matched: Option<MatchedLyrics>,
+    pub outcome: MatchOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CcPolicyDecision {
+    ApplyImmediately,
+    BufferAsFallback,
+    Ignore,
+}
+
+fn looks_like_music_video(pkt: &ExtensionMediaPacket, ctx: &TrackContext) -> bool {
+    if pkt.video_id.starts_with("ytm:") || pkt.video_id.starts_with("yttrk:") {
+        return true;
+    }
+    if ctx.music_attribution.is_some() || !ctx.music_attributions.is_empty() {
+        return true;
+    }
+    if let Some(ref cat) = ctx.video_category {
+        let c = cat.trim().to_ascii_lowercase();
+        if c == "music" {
+            return true;
+        }
+        // Explicitly non-music YouTube categories (talks, tutorials, news, gaming, tech...)
+        if matches!(
+            c.as_str(),
+            "education"
+                | "science & technology"
+                | "news & politics"
+                | "howto & style"
+                | "gaming"
+                | "sports"
+                | "autos & vehicles"
+                | "pets & animals"
+                | "nonprofits & activism"
+        ) {
+            return false;
+        }
+    }
+    if pkt
+        .source_site
+        .as_deref()
+        .is_some_and(|s| s.contains("music.youtube"))
+    {
+        return true;
+    }
+    // If VIDEO_META hasn't delivered category yet on a song-length video (<= 9 min),
+    // treat as potential music so YouTube CC never preempts online lyric lookup prematurely!
+    if ctx.video_category.is_none() && ctx.duration > 30.0 && ctx.duration <= 540.0 {
+        return true;
+    }
+    let lower = ctx.title.to_lowercase();
+    lower.contains(" - ")
+        || lower.contains(" | ")
+        || lower.contains("mv")
+        || lower.contains("official")
+        || lower.contains("lyric")
+        || lower.contains("vietsub")
+        || lower.contains("remix")
+        || lower.contains("cover")
+        || lower.contains("audio")
+        || lower.contains("nhạc")
+        || lower.contains("ost")
+        || ctx.title.contains('「')
+        || ctx.title.contains('『')
+        || ctx.title.contains('《')
+}
+
+/// Decides how incoming YouTube captions should interact with online synced lyrics:
+/// - TTS -> always apply immediately
+/// - Music videos -> NEVER cancel/overwrite online synced lyrics! Ignore ASR; buffer manual CC as fallback ONLY!
+/// - Non-music spoken videos (talks/tutorials) -> apply immediately if user enabled or manual CC.
+fn decide_cc_policy(
+    is_tts: bool,
+    cc_user_enabled: bool,
+    cc_is_asr: bool,
+    is_music: bool,
+) -> CcPolicyDecision {
+    if is_tts {
+        return CcPolicyDecision::ApplyImmediately;
+    }
+    if is_music {
+        if cc_is_asr {
+            CcPolicyDecision::Ignore
+        } else {
+            // Even when YouTube's CC toggle happened to be left ON in Chrome (intercepted timedtext),
+            // buffer it as fallback so real online/AI synced lyrics ALWAYS take priority over YT CC!
+            CcPolicyDecision::BufferAsFallback
+        }
+    } else if cc_user_enabled || !cc_is_asr {
+        CcPolicyDecision::ApplyImmediately
+    } else {
+        CcPolicyDecision::BufferAsFallback
+    }
+}
+
+/// Checks whether a YouTube CC language code (e.g. `"en"`, `"en-US"`) conflicts with the
+/// expected song language (e.g. `"fr"` from AI). Returns `false` if they conflict!
+fn cc_lang_matches_expected(cc_lang: Option<&str>, expected_iso_lang: &str) -> bool {
+    let exp = expected_iso_lang.trim().to_ascii_lowercase();
+    if exp.is_empty() {
+        return true;
+    }
+    let Some(raw_cc) = cc_lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let cc_prefix = raw_cc
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if cc_prefix.is_empty() {
+        return true;
+    }
+    cc_prefix == exp
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtMetaUpgrade {
+    None,
+    /// Stale SPA title updated or YouTube Content ID arrived -> MUST replace even cached online lyrics!
+    IdentityChanged,
+    /// Delayed description / keywords arrived -> re-lookup (bypassing earlier NegativeHit) if still unresolved or title-only.
+    RichMetaAdded,
+}
+
+/// Classifies whether a follow-up packet for the SAME `video_id` carries upgraded metadata
+/// (e.g. SPA title caught up after navigation, or delayed Content ID / description / keywords arrived).
+fn classify_ext_meta_upgrade(
+    prev_title: &str,
+    prev_ctx: &TrackContext,
+    pkt: &ExtensionMediaPacket,
+    has_online_lyrics: bool,
+    resolved_source: &str,
+) -> ExtMetaUpgrade {
+    if pkt.video_id.starts_with("tts:") {
+        return ExtMetaUpgrade::None;
+    }
+    // 1. Stale title updated to real new title for this video_id (even if stale title hit cache in 1ms!)
+    if !pkt.title.trim().is_empty() && pkt.title.trim() != prev_title.trim() {
+        return ExtMetaUpgrade::IdentityChanged;
+    }
+    // 2. YouTube Content ID ("Music in this video") arrived asynchronously (audio-fingerprinted truth!)
+    if pkt.music_attribution.is_some() && prev_ctx.music_attribution != pkt.music_attribution {
+        return ExtMetaUpgrade::IdentityChanged;
+    }
+    // 3. Description / keywords arrived after initial lookup while we still have no lyrics or low-signal title-only match
+    let got_new_desc = pkt.description.as_ref().is_some_and(|d| !d.trim().is_empty())
+        && prev_ctx.description.is_none();
+    let got_new_kws = !pkt.keywords.is_empty() && prev_ctx.keywords.is_empty();
+    if (got_new_desc || got_new_kws) && (!has_online_lyrics || resolved_source == "Tiêu đề") {
+        return ExtMetaUpgrade::RichMetaAdded;
+    }
+    ExtMetaUpgrade::None
+}
+
+fn extract_url_host(url: &str) -> String {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    rest.split('/').next().unwrap_or("").to_string()
+}
+
+fn is_browser_smtc_app(app_id: &str) -> bool {
+    let label = friendly_app_label(app_id);
+    if matches!(
+        label.as_str(),
+        "Google Chrome" | "Microsoft Edge" | "Firefox" | "Brave" | "Opera" | "Vivaldi"
+    ) {
+        return true;
+    }
+    let low = app_id.to_ascii_lowercase();
+    low.contains("chrome")
+        || low.contains("msedge")
+        || low.contains("firefox")
+        || low.contains("brave")
+        || low.contains("opera")
+        || low.contains("vivaldi")
+}
+
+/// Applies AI provider / endpoint / model / key changes safely:
+/// automatically wipes the previous vendor's API key if the user switches to a different
+/// AI provider or OpenAI-compatible host without supplying a new key (prevents cross-vendor key leak!).
+fn apply_ai_config_patch(cfg: &mut AppConfig, patch: &RemoteControlPatch) -> bool {
+    let prev_provider = cfg.ai_provider;
+    let prev_host = extract_url_host(&cfg.ai_base_url);
+    let mut changed = false;
+
+    if let Some(p) = patch.ai_provider {
+        if p != cfg.ai_provider {
+            cfg.ai_provider = p;
+            changed = true;
+        }
+    }
+    if let Some(ref m) = patch.ai_model {
+        let trimmed = m.trim().to_string();
+        if trimmed != cfg.ai_model {
+            cfg.ai_model = trimmed;
+            changed = true;
+        }
+    }
+    if let Some(ref u) = patch.ai_base_url {
+        let trimmed = u.trim().to_string();
+        if trimmed != cfg.ai_base_url {
+            cfg.ai_base_url = trimmed;
+            changed = true;
+        }
+    }
+
+    if let Some(ref k) = patch.ai_api_key {
+        let trimmed = k.trim().to_string();
+        if trimmed != cfg.ai_api_key {
+            cfg.ai_api_key = trimmed;
+            changed = true;
+        }
+    } else {
+        let new_host = extract_url_host(&cfg.ai_base_url);
+        let switched_active_provider =
+            cfg.ai_provider != AiProvider::Disabled && cfg.ai_provider != prev_provider;
+        let switched_endpoint_host =
+            cfg.ai_provider == AiProvider::OpenAiCompatible && !new_host.is_empty() && new_host != prev_host;
+        if (switched_active_provider || switched_endpoint_host) && !cfg.ai_api_key.is_empty() {
+            cfg.ai_api_key.clear();
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 pub struct AppState {
@@ -124,6 +354,21 @@ pub struct AppState {
     pub track_title: String,
     pub track_artist: String,
     pub track_sig: String,
+    pub resolved_title: String,
+    pub resolved_artist: String,
+    pub resolved_source: String,
+    pub resolved_providers: Vec<String>,
+    pub resolved_keywords: Vec<String>,
+    pub resolved_iso_lang: String,
+    pub ai_reason: String,
+    pub matched_title: String,
+    pub matched_artist: String,
+    pub current_track_ctx: TrackContext,
+    pub pending_fallback_cc: Option<(Vec<YoutubeCaptionCue>, Option<String>)>,
+    /// True once online/AI synced lyrics have loaded for the active track (blocks YT CC & Live DOM CC from overwriting!)
+    pub has_online_lyrics: bool,
+    /// Video ID for which the user explicitly requested online/AI lyrics (blocks YT CC hijack)
+    pub suppress_cc_for_video: String,
     pub source_badge: String,
     pub status_hint: String,
     pub bubbles: Vec<LyricWordBubble>,
@@ -167,11 +412,13 @@ pub struct AppState {
     pub rt: tokio::runtime::Handle,
     pub _rt_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     pub fetcher: Arc<LyricsFetcher>,
+    pub shared_ai_config: Arc<RwLock<AiConfig>>,
     pub smtc_ctrl: SmtcController,
     pub smtc_rx: UnboundedReceiver<SmtcSnapshot>,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
     pub active_caption_video: Arc<Mutex<String>>,
+    pub preferred_cc_lang: Arc<Mutex<(String, String)>>,
     pub lyrics_tx: WakeSender<LyricsReadyMsg>,
     pub lyrics_rx: UnboundedReceiver<LyricsReadyMsg>,
     pub notice_rx: UnboundedReceiver<String>,
@@ -182,6 +429,15 @@ impl AppState {
         if let Ok(mut guard) = self.active_caption_video.lock() {
             guard.clear();
             guard.push_str(video_id);
+        }
+    }
+
+    fn set_preferred_cc_lang(&self, video_id: &str, iso_lang: &str) {
+        if let Ok(mut guard) = self.preferred_cc_lang.lock() {
+            guard.0.clear();
+            guard.0.push_str(video_id);
+            guard.1.clear();
+            guard.1.push_str(iso_lang);
         }
     }
 
@@ -228,9 +484,23 @@ impl AppState {
         self.track_title.clear();
         self.track_artist.clear();
         self.track_sig.clear();
+        self.resolved_title.clear();
+        self.resolved_artist.clear();
+        self.resolved_source.clear();
+        self.resolved_providers.clear();
+        self.resolved_keywords.clear();
+        self.resolved_iso_lang.clear();
+        self.ai_reason.clear();
+        self.matched_title.clear();
+        self.matched_artist.clear();
+        self.current_track_ctx = TrackContext::default();
+        self.pending_fallback_cc = None;
+        self.has_online_lyrics = false;
+        self.suppress_cc_for_video.clear();
         self.source_badge.clear();
         self.last_ext_video_id.clear();
         self.set_active_caption_video("");
+        self.set_preferred_cc_lang("", "");
         self.last_ext_update = None;
         self.ext_driving = false;
         self.ext_has_captions = false;
@@ -270,6 +540,19 @@ impl AppState {
             self.track_title = snap.title.clone();
             self.track_artist = snap.artist.clone();
             self.track_sig = sig.clone();
+            self.resolved_title.clear();
+            self.resolved_artist.clear();
+            self.resolved_source.clear();
+            self.resolved_providers.clear();
+            self.resolved_keywords.clear();
+            self.resolved_iso_lang.clear();
+            self.ai_reason.clear();
+            self.matched_title.clear();
+            self.matched_artist.clear();
+            self.pending_fallback_cc = None;
+            self.has_online_lyrics = false;
+            self.suppress_cc_for_video.clear();
+            self.set_preferred_cc_lang("", "");
             self.current_version_kind =
                 classify_version_kind(&detect_version_tags(&format!("{} {}", snap.title, snap.artist)));
             self.is_reference_fallback = false;
@@ -291,13 +574,16 @@ impl AppState {
                 self.clock
                     .sync_position(snap.position, Some(snap.last_updated_unix_ms), true);
             }
-            self.trigger_async_lyrics_lookup(
-                snap.title,
-                snap.artist,
-                snap.album,
-                snap.duration,
-                false,
-            );
+            let ctx = TrackContext {
+                title: snap.title,
+                artist: snap.artist,
+                album: snap.album,
+                duration: snap.duration,
+                manual_override: self.cfg.get_track_query_override(&sig),
+                ..Default::default()
+            };
+            self.current_track_ctx = ctx.clone();
+            self.trigger_async_lyrics_lookup(ctx, false, false);
         } else {
             if snap.duration > 5.0 {
                 self.clock.duration = snap.duration;
@@ -485,7 +771,13 @@ impl AppState {
         let mut actions = Vec::new();
         if self.showcase_active {
             self.showcase_active = false;
+            self.has_online_lyrics = false;
+            self.pending_fallback_cc = None;
+            self.suppress_cc_for_video.clear();
+            self.resolved_iso_lang.clear();
+            self.ai_reason.clear();
             self.set_active_caption_video("");
+            self.set_preferred_cc_lang("", "");
             if let Some(smtc_snap) = self
                 .latest_smtc_snapshot
                 .clone()
@@ -502,7 +794,20 @@ impl AppState {
             self.show_toast("Đã tắt chạy thử · Quay lại tự bắt nhạc");
         } else {
             self.showcase_active = true;
+            self.has_online_lyrics = false;
+            self.pending_fallback_cc = None;
+            self.suppress_cc_for_video.clear();
+            self.resolved_title.clear();
+            self.resolved_artist.clear();
+            self.resolved_source.clear();
+            self.resolved_providers.clear();
+            self.resolved_keywords.clear();
+            self.resolved_iso_lang.clear();
+            self.ai_reason.clear();
+            self.matched_title.clear();
+            self.matched_artist.clear();
             self.set_active_caption_video("");
+            self.set_preferred_cc_lang("", "");
             if !self.visible {
                 self.visible = true;
                 actions.push(WindowAction::SetVisible(true));
@@ -531,30 +836,79 @@ impl AppState {
         actions
     }
 
+    fn current_query_override_key(&self) -> String {
+        if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
+            format!("vid:{}", self.last_ext_video_id)
+        } else {
+            self.track_sig.clone()
+        }
+    }
+
     pub fn trigger_async_lyrics_lookup(
         &mut self,
-        title: String,
-        artist: String,
-        album: String,
-        duration: f64,
+        ctx: TrackContext,
         bypass_cache: bool,
+        force_ai: bool,
     ) {
         self.lookup_token += 1;
         let token = self.lookup_token;
         let fetcher = self.fetcher.clone();
         let pcfg = self.cfg.provider_config();
+        let ai_cfg = self.cfg.ai_config();
         let tx = self.lyrics_tx.clone();
-        self.status_hint = format!("Đang tìm lời: {title}...");
+        self.status_hint = if force_ai {
+            format!("🤖 AI đang nhận diện bài: {}...", ctx.title)
+        } else {
+            format!("Đang tìm lời: {}...", ctx.title)
+        };
 
         self.rt.spawn(async move {
-            let matched = fetcher
-                .match_track(&title, &artist, &album, duration, bypass_cache, pcfg)
+            let outcome = fetcher
+                .match_track_with_context(ctx, bypass_cache, force_ai, pcfg, ai_cfg)
                 .await;
             let _ = tx.send(LyricsReadyMsg {
                 lookup_token: token,
-                matched,
+                outcome,
             });
         });
+    }
+
+    fn apply_youtube_captions(
+        &mut self,
+        video_id: &str,
+        cues: &[YoutubeCaptionCue],
+        captions_lang: Option<&str>,
+        source_site: Option<&str>,
+        cancel_online_lookup: bool,
+    ) -> bool {
+        if cues.is_empty() {
+            return false;
+        }
+        let parsed = parse_youtube_captions_full(cues);
+        if parsed.bubbles.is_empty() {
+            return false;
+        }
+        if cancel_online_lookup {
+            self.lookup_token += 1;
+        }
+        self.is_live_wall_mode = false;
+        self.ext_has_captions = true;
+        if !video_id.starts_with("tts:") {
+            self.set_active_caption_video(video_id);
+        }
+        self.bubbles = parsed.bubbles;
+        self.lines = parsed.lines;
+        self.renderer.clear_word_cache();
+        self.source_badge = match captions_lang {
+            Some("tts") => match source_site {
+                Some(site) if !site.is_empty() => format!("TTS · {site}"),
+                _ => "TTS Đọc Trang".to_string(),
+            },
+            Some(lang) if !lang.is_empty() => format!("YouTube CC ({lang})"),
+            _ => "YouTube CC".to_string(),
+        };
+        self.status_hint.clear();
+        true
     }
 
     pub fn apply_dropped_lrc_file(&mut self, path_str: &str) {
@@ -615,6 +969,19 @@ impl AppState {
         self.showcase_active = false;
         self.is_live_wall_mode = false;
         self.ext_has_captions = false;
+        self.has_online_lyrics = false;
+        self.pending_fallback_cc = None;
+        self.suppress_cc_for_video.clear();
+        self.resolved_title.clear();
+        self.resolved_artist.clear();
+        self.resolved_source = "Tệp .lrc cục bộ".to_string();
+        self.resolved_providers.clear();
+        self.resolved_keywords.clear();
+        self.resolved_iso_lang.clear();
+        self.ai_reason.clear();
+        self.matched_title.clear();
+        self.matched_artist.clear();
+        self.set_preferred_cc_lang("", "");
         self.has_manual_override = true;
         self.is_reference_fallback = false;
         self.current_time_map = LyricTimeMap::default();
@@ -746,6 +1113,22 @@ impl AppState {
             enable_qqmusic: self.cfg.enable_qqmusic,
             enable_netease: self.cfg.enable_netease,
             enable_kugou: self.cfg.enable_kugou,
+            resolved_title: self.resolved_title.clone(),
+            resolved_artist: self.resolved_artist.clone(),
+            resolved_source: self.resolved_source.clone(),
+            resolved_providers: self.resolved_providers.clone(),
+            resolved_keywords: self.resolved_keywords.clone(),
+            ai_reason: self.ai_reason.clone(),
+            matched_title: self.matched_title.clone(),
+            matched_artist: self.matched_artist.clone(),
+            has_query_override: self
+                .cfg
+                .get_track_query_override(&self.current_query_override_key())
+                .is_some(),
+            ai_provider: self.cfg.ai_provider,
+            ai_model: self.cfg.ai_model.clone(),
+            ai_base_url: self.cfg.ai_base_url.clone(),
+            ai_has_api_key: !self.cfg.ai_api_key.trim().is_empty(),
         }
     }
 
@@ -767,7 +1150,93 @@ impl AppState {
                 "clear_anchors" => self.clear_time_anchors(false),
                 "reset_time_map" => self.clear_time_anchors(true),
                 "save_warped_override" => self.save_warped_override(),
+                "trigger_ai_identify" => {
+                    if !self.cfg.ai_config().is_ready() {
+                        self.show_toast("Chưa bật AI hoặc thiếu API key (Cài đặt AI trong Popup)");
+                    } else if !self.track_title.is_empty()
+                        && !self.showcase_active
+                        && !self.last_ext_video_id.starts_with("tts:")
+                    {
+                        let mut ctx = self.current_track_ctx.clone();
+                        if ctx.title.is_empty() {
+                            ctx.title = self.track_title.clone();
+                            ctx.artist = self.track_artist.clone();
+                            ctx.duration = self.clock.duration;
+                        }
+                        ctx.current_position = self.clock.current_time();
+                        ctx.manual_override = None;
+                        self.ext_has_captions = false;
+                        self.has_online_lyrics = false;
+                        self.is_live_wall_mode = false;
+                        self.pending_fallback_cc = None;
+                        if !self.last_ext_video_id.is_empty() {
+                            self.suppress_cc_for_video = self.last_ext_video_id.clone();
+                            self.set_active_caption_video(&self.last_ext_video_id);
+                        }
+                        self.trigger_async_lyrics_lookup(ctx, true, true);
+                        self.show_toast("🤖 AI đang phân tích tên bài & chọn nguồn lời...");
+                    }
+                }
+                "clear_query_override" => {
+                    let key = self.current_query_override_key();
+                    self.cfg.clear_track_query_override(&key);
+                    config_dirty = true;
+                    if !self.track_title.is_empty() && !self.showcase_active {
+                        self.current_track_ctx.manual_override = None;
+                        let ctx = self.current_track_ctx.clone();
+                        self.trigger_async_lyrics_lookup(ctx, true, false);
+                        self.show_toast("Đã xóa tên bài sửa tay · Tự nhận diện lại");
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        if let Some(ref ov_title) = patch.override_query_title {
+            let trimmed_t = ov_title.trim().to_string();
+            let trimmed_a = patch
+                .override_query_artist
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !trimmed_t.is_empty()
+                && !self.showcase_active
+                && !self.last_ext_video_id.starts_with("tts:")
+            {
+                let key = self.current_query_override_key();
+                self.cfg
+                    .set_track_query_override(&key, trimmed_t.clone(), trimmed_a.clone());
+                config_dirty = true;
+                self.ext_has_captions = false;
+                self.has_online_lyrics = false;
+                self.is_live_wall_mode = false;
+                self.pending_fallback_cc = None;
+                if !self.last_ext_video_id.is_empty() {
+                    self.suppress_cc_for_video = self.last_ext_video_id.clone();
+                    self.set_active_caption_video(&self.last_ext_video_id);
+                }
+                let mut ctx = self.current_track_ctx.clone();
+                if ctx.title.is_empty() {
+                    ctx.title = self.track_title.clone();
+                    ctx.artist = self.track_artist.clone();
+                    ctx.duration = self.clock.duration;
+                }
+                ctx.manual_override = Some((trimmed_t.clone(), trimmed_a));
+                self.current_track_ctx = ctx.clone();
+                self.trigger_async_lyrics_lookup(ctx, true, false);
+                self.show_toast(format!("Đang tìm lời theo tên đã sửa: {trimmed_t}"));
+            }
+        }
+
+        let ai_changed = apply_ai_config_patch(&mut self.cfg, &patch);
+        if ai_changed {
+            config_dirty = true;
+            if let Ok(mut guard) = self.shared_ai_config.write() {
+                *guard = self.cfg.ai_config();
+            }
+            if !silent {
+                self.show_toast("Đã lưu cài đặt AI nhận diện bài hát");
             }
         }
 
@@ -1043,11 +1512,20 @@ impl AppState {
             if msg.lookup_token != self.lookup_token || self.showcase_active {
                 continue;
             }
-            if let Some(m) = msg.matched {
-                self.is_live_wall_mode = false;
-                self.has_manual_override = m.provider == "override";
-                self.is_reference_fallback = m.is_reference_fallback;
-                self.reference_orig_duration = m.matched_duration;
+            let outcome = msg.outcome;
+            self.resolved_title = outcome.resolved_title;
+            self.resolved_artist = outcome.resolved_artist;
+            self.resolved_source = outcome.resolved_source;
+            self.resolved_providers = outcome.resolved_providers;
+            self.resolved_keywords = outcome.resolved_keywords;
+            self.resolved_iso_lang = outcome.resolved_iso_lang;
+            self.ai_reason = outcome.ai_reason;
+
+            if !self.resolved_iso_lang.is_empty() && !self.last_ext_video_id.is_empty() {
+                self.set_preferred_cc_lang(&self.last_ext_video_id, &self.resolved_iso_lang);
+            }
+
+            if let Some(m) = outcome.matched {
                 let fmt = if m.is_plain {
                     LyricFormat::Plain
                 } else {
@@ -1055,70 +1533,120 @@ impl AppState {
                 };
                 let synced =
                     parse_any_lyrics(&m.raw_lrc, fmt, m.secondary_lrc.as_deref(), m.duration);
-                self.bubbles = synced.bubbles;
-                self.lines = synced.lines;
-                self.renderer.clear_word_cache();
-                let mut badge = match m.provider.as_str() {
-                    "override" => "LRC Cục Bộ".to_string(),
-                    "amll_ttml" => "AMLL TTML".to_string(),
-                    "netease_yrc" => "NetEase YRC".to_string(),
-                    "kugou_krc" => "Kugou KRC".to_string(),
-                    "qqmusic" => {
-                        if m.secondary_lrc.is_some() {
-                            "QQ Music (+Dịch)".to_string()
-                        } else {
-                            "QQ Music".to_string()
-                        }
+                // Always replace YT CC / Live CC / empty display with real online/AI lyrics!
+                // If already displaying online lyrics, replace if new lyrics are synced or longer/more complete!
+                let should_adopt = !self.has_online_lyrics
+                    || self.ext_has_captions
+                    || self.is_live_wall_mode
+                    || self.bubbles.is_empty()
+                    || !m.is_plain
+                    || synced.lines.len() >= self.lines.len();
+
+                if should_adopt && !synced.bubbles.is_empty() {
+                    self.pending_fallback_cc = None;
+                    self.ext_has_captions = false;
+                    self.is_live_wall_mode = false;
+                    self.has_online_lyrics = true;
+                    // CRITICAL: mark this video as handled so bridge_http returns `needCaptions: false`
+                    // and content.js NEVER re-posts cached YT CC to overwrite these lyrics!
+                    if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
+                        self.set_active_caption_video(&self.last_ext_video_id);
                     }
-                    "cache:amll_ttml" => "Cache (AMLL)".to_string(),
-                    "cache:netease_yrc" => "Cache (NetEase YRC)".to_string(),
-                    "cache:netease" => "Cache (NetEase)".to_string(),
-                    "cache:qqmusic" => "Cache (QQ Music)".to_string(),
-                    "cache:kugou_krc" => "Cache (Kugou KRC)".to_string(),
-                    "cache:kugou" => "Cache (Kugou)".to_string(),
-                    "cache:lrclib_plain" => "Cache (Ước lượng)".to_string(),
-                    p if p.starts_with("cache") => "Cache (LRCLIB)".to_string(),
-                    "netease" => {
-                        if m.secondary_lrc.is_some() {
-                            "NetEase (+Dịch)".to_string()
-                        } else {
-                            "NetEase".to_string()
+                    self.has_manual_override = m.provider == "override";
+                    self.is_reference_fallback = m.is_reference_fallback;
+                    self.reference_orig_duration = m.matched_duration;
+                    self.matched_title = m.matched_title.clone();
+                    self.matched_artist = m.matched_artist.clone();
+                    self.bubbles = synced.bubbles;
+                    self.lines = synced.lines;
+                    self.renderer.clear_word_cache();
+                    let mut badge = match m.provider.as_str() {
+                        "override" => "LRC Cục Bộ".to_string(),
+                        "amll_ttml" => "AMLL TTML".to_string(),
+                        "netease_yrc" => "NetEase YRC".to_string(),
+                        "kugou_krc" => "Kugou KRC".to_string(),
+                        "qqmusic" => {
+                            if m.secondary_lrc.is_some() {
+                                "QQ Music (+Dịch)".to_string()
+                            } else {
+                                "QQ Music".to_string()
+                            }
                         }
-                    }
-                    "kugou" => "Kugou".to_string(),
-                    "lrclib_plain" => "LRCLIB (Ước lượng)".to_string(),
-                    _ => "LRCLIB".to_string(),
-                };
-                if m.is_reference_fallback && !self.has_manual_override {
-                    badge.push_str(" · Lời gốc");
-                    // Auto-estimate tempo ratio for Speed Up / Nightcore / Slowed uploads!
-                    if self.current_version_kind == VersionKind::LinearTempoShift
-                        && self.current_time_map.is_identity()
-                    {
-                        if let Some(auto_rate) = m
-                            .matched_duration
-                            .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, self.clock.duration))
+                        "cache:amll_ttml" => "Cache (AMLL)".to_string(),
+                        "cache:netease_yrc" => "Cache (NetEase YRC)".to_string(),
+                        "cache:netease" => "Cache (NetEase)".to_string(),
+                        "cache:qqmusic" => "Cache (QQ Music)".to_string(),
+                        "cache:kugou_krc" => "Cache (Kugou KRC)".to_string(),
+                        "cache:kugou" => "Cache (Kugou)".to_string(),
+                        "cache:lrclib_plain" => "Cache (Ước lượng)".to_string(),
+                        p if p.starts_with("cache") => "Cache (LRCLIB)".to_string(),
+                        "netease" => {
+                            if m.secondary_lrc.is_some() {
+                                "NetEase (+Dịch)".to_string()
+                            } else {
+                                "NetEase".to_string()
+                            }
+                        }
+                        "kugou" => "Kugou".to_string(),
+                        "lrclib_plain" => "LRCLIB (Ước lượng)".to_string(),
+                        _ => "LRCLIB".to_string(),
+                    };
+                    if m.is_reference_fallback && !self.has_manual_override {
+                        badge.push_str(" · Lời gốc");
+                        if self.current_version_kind == VersionKind::LinearTempoShift
+                            && self.current_time_map.is_identity()
                         {
-                            self.current_time_map.set_lyric_rate(auto_rate);
-                            self.persist_current_time_map();
-                            self.show_toast(format!(
-                                "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",
-                                auto_rate
-                            ));
+                            if let Some(auto_rate) = m
+                                .matched_duration
+                                .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, self.clock.duration))
+                            {
+                                self.current_time_map.set_lyric_rate(auto_rate);
+                                self.persist_current_time_map();
+                                self.show_toast(format!(
+                                    "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",
+                                    auto_rate
+                                ));
+                            }
+                        } else if self.current_time_map.anchors.is_empty()
+                            && (self.current_time_map.lyric_rate - 1.0).abs() < 0.01
+                        {
+                            self.show_toast(
+                                "Đang dùng lời gốc cho Remix · Bấm Ctrl+Alt+T hoặc Popup để neo nhịp",
+                            );
                         }
-                    } else if self.current_time_map.anchors.is_empty()
-                        && (self.current_time_map.lyric_rate - 1.0).abs() < 0.01
-                    {
-                        self.show_toast(
-                            "Đang dùng lời gốc cho Remix · Bấm Ctrl+Alt+T hoặc Popup để neo nhịp",
-                        );
                     }
+                    self.source_badge = badge;
+                    self.status_hint.clear();
                 }
-                self.source_badge = badge;
-                self.status_hint.clear();
+            } else if let Some((fallback_cues, fallback_lang)) = self.pending_fallback_cc.take() {
+                // Only fall back to YT CC if its language matches the song's expected language (never show English CC on a French song!)
+                if cc_lang_matches_expected(fallback_lang.as_deref(), &self.resolved_iso_lang) {
+                    let vid = self.last_ext_video_id.clone();
+                    self.apply_youtube_captions(
+                        &vid,
+                        &fallback_cues,
+                        fallback_lang.as_deref(),
+                        None,
+                        false,
+                    );
+                } else {
+                    self.matched_title.clear();
+                    self.matched_artist.clear();
+                    self.status_hint = format!(
+                        "Chưa tìm thấy lời gốc ({}) · Đã bỏ qua YT CC ({}) sai ngôn ngữ",
+                        self.resolved_iso_lang.to_uppercase(),
+                        fallback_lang.as_deref().unwrap_or("?").to_uppercase()
+                    );
+                }
             } else if !self.ext_has_captions {
-                self.status_hint =
-                    "Chưa tìm thấy lời · Bật CC YouTube hoặc kéo thả file .lrc vào đây".to_string();
+                self.matched_title.clear();
+                self.matched_artist.clear();
+                self.status_hint = if outcome.is_non_music {
+                    "Video nói chuyện / không phải nhạc · Bật CC YouTube để hiện phụ đề".to_string()
+                } else {
+                    "Chưa tìm thấy lời · Bật CC YouTube, sửa tên bài trên Popup, hoặc kéo thả .lrc"
+                        .to_string()
+                };
             }
             self.ensure_pacer();
         }
@@ -1199,15 +1727,40 @@ impl AppState {
             }
 
             let video_changed = !pkt.video_id.is_empty() && pkt.video_id != self.last_ext_video_id;
+            let meta_upgrade = if !video_changed && !self.has_manual_override {
+                classify_ext_meta_upgrade(
+                    &self.track_title,
+                    &self.current_track_ctx,
+                    &pkt,
+                    self.has_online_lyrics,
+                    &self.resolved_source,
+                )
+            } else {
+                ExtMetaUpgrade::None
+            };
+
             if video_changed {
                 self.last_ext_video_id = pkt.video_id.clone();
                 self.set_active_caption_video("");
+                self.set_preferred_cc_lang("", "");
                 self.ext_has_captions = false;
+                self.has_online_lyrics = false;
+                self.suppress_cc_for_video.clear();
+                self.pending_fallback_cc = None;
                 self.last_live_caption.clear();
                 self.is_live_wall_mode = false;
                 self.track_title = pkt.title.clone();
                 self.track_artist = pkt.artist.clone();
                 self.track_sig = track_signature(&pkt.title, &pkt.artist);
+                self.resolved_title.clear();
+                self.resolved_artist.clear();
+                self.resolved_source.clear();
+                self.resolved_providers.clear();
+                self.resolved_keywords.clear();
+                self.resolved_iso_lang.clear();
+                self.ai_reason.clear();
+                self.matched_title.clear();
+                self.matched_artist.clear();
                 self.current_version_kind = if pkt.video_id.starts_with("tts:") {
                     VersionKind::Original
                 } else {
@@ -1235,17 +1788,59 @@ impl AppState {
                 self.clock
                     .reset(pkt.position, pkt.is_playing, pkt.duration, pkt.playback_rate);
 
+                let ov_key = self.current_query_override_key();
+                let ctx = TrackContext {
+                    video_id: pkt.video_id.clone(),
+                    title: pkt.title.clone(),
+                    artist: pkt.artist.clone(),
+                    album: String::new(),
+                    duration: pkt.duration,
+                    current_position: pkt.position,
+                    description: pkt.description.clone(),
+                    keywords: pkt.keywords.clone(),
+                    music_attribution: pkt.music_attribution.clone(),
+                    music_attributions: pkt.music_attributions.clone(),
+                    chapters: pkt
+                        .chapters
+                        .iter()
+                        .map(|c| (c.start_sec, c.raw_text.clone()))
+                        .collect(),
+                    local_tracklist: pkt
+                        .local_tracklist
+                        .iter()
+                        .map(|t| (t.start_sec, t.label.clone()))
+                        .collect(),
+                    video_category: pkt.video_category.clone(),
+                    manual_override: self.cfg.get_track_query_override(&ov_key),
+                    preferred_language: pkt
+                        .preferred_language
+                        .as_deref()
+                        .map(ScriptLang::from_iso_code)
+                        .filter(|&l| l != ScriptLang::MixedOrUnknown),
+                    preferred_iso_lang: pkt.preferred_language.clone(),
+                    preferred_providers: pkt
+                        .preferred_providers
+                        .iter()
+                        .filter_map(|p| ProviderId::from_str_loose(p))
+                        .collect(),
+                    search_keywords: pkt.search_keywords.clone(),
+                };
+                self.current_track_ctx = ctx.clone();
+
+                let will_use_cc_immediately = !self.has_manual_override
+                    && pkt.captions.as_ref().is_some_and(|c| !c.is_empty())
+                    && decide_cc_policy(
+                        pkt.video_id.starts_with("tts:"),
+                        pkt.cc_user_enabled,
+                        pkt.cc_is_asr,
+                        looks_like_music_video(&pkt, &ctx),
+                    ) == CcPolicyDecision::ApplyImmediately;
+
                 if !pkt.video_id.starts_with("tts:")
-                    && (self.has_manual_override || pkt.captions.as_ref().is_none_or(|c| c.is_empty()))
+                    && (self.has_manual_override || !will_use_cc_immediately)
                     && !pkt.title.is_empty()
                 {
-                    self.trigger_async_lyrics_lookup(
-                        pkt.title.clone(),
-                        pkt.artist.clone(),
-                        String::new(),
-                        pkt.duration,
-                        false,
-                    );
+                    self.trigger_async_lyrics_lookup(ctx, false, false);
                 }
             } else {
                 if pkt.duration > 5.0 {
@@ -1255,37 +1850,137 @@ impl AppState {
                 self.clock.set_playing(pkt.is_playing);
                 self.clock
                     .sync_position(pkt.position, None, exited_ad || pkt.force_snap);
+
+                // Merge delayed rich metadata (SPA title refresh / Content ID / description / keywords)
+                if !pkt.title.trim().is_empty() && pkt.title != self.track_title {
+                    self.track_title = pkt.title.clone();
+                    self.track_artist = pkt.artist.clone();
+                    self.track_sig = track_signature(&pkt.title, &pkt.artist);
+                    self.current_track_ctx.title = pkt.title.clone();
+                    self.current_track_ctx.artist = pkt.artist.clone();
+                    self.current_version_kind = classify_version_kind(&detect_version_tags(
+                        &format!("{} {}", pkt.title, pkt.artist),
+                    ));
+                }
+                if pkt.description.as_ref().is_some_and(|d| !d.trim().is_empty()) {
+                    self.current_track_ctx.description = pkt.description.clone();
+                }
+                if !pkt.keywords.is_empty() {
+                    self.current_track_ctx.keywords = pkt.keywords.clone();
+                }
+                if pkt.music_attribution.is_some() {
+                    self.current_track_ctx.music_attribution = pkt.music_attribution.clone();
+                }
+                if !pkt.music_attributions.is_empty() {
+                    self.current_track_ctx.music_attributions = pkt.music_attributions.clone();
+                }
+                if !pkt.chapters.is_empty() {
+                    self.current_track_ctx.chapters = pkt
+                        .chapters
+                        .iter()
+                        .map(|c| (c.start_sec, c.raw_text.clone()))
+                        .collect();
+                }
+                if !pkt.local_tracklist.is_empty() {
+                    self.current_track_ctx.local_tracklist = pkt
+                        .local_tracklist
+                        .iter()
+                        .map(|t| (t.start_sec, t.label.clone()))
+                        .collect();
+                }
+                if pkt.video_category.is_some() {
+                    self.current_track_ctx.video_category = pkt.video_category.clone();
+                }
+                if pkt.duration > 5.0 {
+                    self.current_track_ctx.duration = pkt.duration;
+                }
+                self.current_track_ctx.current_position = pkt.position;
+                if meta_upgrade != ExtMetaUpgrade::None && !self.current_track_ctx.title.is_empty()
+                {
+                    if meta_upgrade == ExtMetaUpgrade::IdentityChanged {
+                        self.has_online_lyrics = false;
+                        self.ext_has_captions = false;
+                        self.pending_fallback_cc = None;
+                        self.resolved_title.clear();
+                        self.resolved_artist.clear();
+                        self.resolved_source.clear();
+                        self.resolved_providers.clear();
+                        self.resolved_keywords.clear();
+                        self.resolved_iso_lang.clear();
+                        self.ai_reason.clear();
+                        self.set_preferred_cc_lang("", "");
+                        self.has_manual_override =
+                            has_manual_override(&self.track_sig, self.clock.duration);
+                    }
+                    let ctx = self.current_track_ctx.clone();
+                    // Bypass cache so an earlier pre-meta NegativeHit never blocks description/ContentID/AI lookup!
+                    self.trigger_async_lyrics_lookup(ctx, true, false);
+                }
             }
 
             if !self.has_manual_override {
                 if let Some(ref cues) = pkt.captions {
                     if !cues.is_empty() {
-                        let parsed = parse_youtube_captions_full(cues);
-                        if !parsed.bubbles.is_empty() {
-                            self.lookup_token += 1;
-                            self.is_live_wall_mode = false;
-                            self.ext_has_captions = true;
-                            if !pkt.video_id.starts_with("tts:") {
-                                self.set_active_caption_video(&pkt.video_id);
+                        let is_tts = pkt.video_id.starts_with("tts:");
+                        let is_music = looks_like_music_video(&pkt, &self.current_track_ctx);
+                        let cc_suppressed = !is_tts
+                            && (self.has_online_lyrics
+                                || self.suppress_cc_for_video == pkt.video_id);
+                        if !cc_suppressed {
+                            let lang_ok = is_tts
+                                || cc_lang_matches_expected(
+                                    pkt.captions_lang.as_deref(),
+                                    &self.resolved_iso_lang,
+                                );
+                            match decide_cc_policy(
+                                is_tts,
+                                pkt.cc_user_enabled,
+                                pkt.cc_is_asr,
+                                is_music,
+                            ) {
+                                CcPolicyDecision::ApplyImmediately if lang_ok => {
+                                    self.pending_fallback_cc = None;
+                                    self.apply_youtube_captions(
+                                        &pkt.video_id,
+                                        cues,
+                                        pkt.captions_lang.as_deref(),
+                                        pkt.source_site.as_deref(),
+                                        true,
+                                    );
+                                }
+                                CcPolicyDecision::BufferAsFallback if lang_ok => {
+                                    // Keep manual CC buffered ONLY as fallback so it NEVER overrides real synced lyrics!
+                                    if self.bubbles.is_empty()
+                                        && self.status_hint.contains("Chưa tìm thấy")
+                                    {
+                                        self.apply_youtube_captions(
+                                            &pkt.video_id,
+                                            cues,
+                                            pkt.captions_lang.as_deref(),
+                                            pkt.source_site.as_deref(),
+                                            false,
+                                        );
+                                    } else {
+                                        self.pending_fallback_cc =
+                                            Some((cues.clone(), pkt.captions_lang.clone()));
+                                    }
+                                }
+                                _ => {}
                             }
-                            self.bubbles = parsed.bubbles;
-                            self.lines = parsed.lines;
-                            self.renderer.clear_word_cache();
-                            self.source_badge = match pkt.captions_lang.as_deref() {
-                                Some("tts") => match pkt.source_site.as_deref() {
-                                    Some(site) if !site.is_empty() => format!("TTS · {site}"),
-                                    _ => "TTS Đọc Trang".to_string(),
-                                },
-                                Some(lang) if !lang.is_empty() => format!("YouTube CC ({lang})"),
-                                _ => "YouTube CC".to_string(),
-                            };
-                            self.status_hint.clear();
                         }
                     }
                 }
             }
 
-            if !self.ext_has_captions && !self.has_manual_override {
+            // Live DOM CC fallback ONLY when we have NO online lyrics, NO manual override,
+            // NOT suppressed by user refetch/AI, and NOT a music video!
+            let allow_live_dom_cc = !self.has_online_lyrics
+                && !self.ext_has_captions
+                && !self.has_manual_override
+                && self.suppress_cc_for_video != pkt.video_id
+                && (!looks_like_music_video(&pkt, &self.current_track_ctx)
+                    || self.status_hint.contains("Chưa tìm thấy"));
+            if allow_live_dom_cc {
                 if let Some(ref live_txt) = pkt.live_caption_text {
                     let clean = live_txt.trim();
                     if !clean.is_empty() && clean != self.last_live_caption {
@@ -1431,18 +2126,26 @@ impl AppState {
                     .filter(|s| s.is_playing && !s.is_stopped)
                 {
                     let smtc_sig = track_signature(&smtc_snap.title, &smtc_snap.artist);
-                    let same_browser_tracklist = was_yt_tracklist
+                    let from_browser = is_browser_smtc_app(&smtc_snap.source_app_id);
+                    let same_browser_tracklist =
+                        was_yt_tracklist && !self.bubbles.is_empty() && from_browser;
+                    let same_browser_online_lyrics = !was_tts
+                        && self.has_online_lyrics
                         && !self.bubbles.is_empty()
-                        && matches!(
-                            friendly_app_label(&smtc_snap.source_app_id).as_str(),
-                            "Google Chrome" | "Microsoft Edge" | "Firefox"
-                        );
+                        && from_browser
+                        && (smtc_sig == self.track_sig
+                            || token_similarity(&smtc_snap.title, &self.track_title) >= 0.60
+                            || (!self.resolved_title.is_empty()
+                                && token_similarity(&smtc_snap.title, &self.resolved_title)
+                                    >= 0.60));
                     if same_browser_tracklist {
                         // Throttled background YouTube mix tab: preserve active tracklist song & keep flowing!
                         self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
-                    } else if !was_tts && smtc_sig == self.track_sig && !self.bubbles.is_empty() {
-                        // Same song still playing in throttled browser tab -> keep lyrics & sync from SMTC!
+                    } else if same_browser_online_lyrics
+                        || (!was_tts && smtc_sig == self.track_sig && !self.bubbles.is_empty())
+                    {
+                        // Same song still playing in throttled browser tab -> keep AI/ContentID lyrics & sync from SMTC!
                         self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
                         self.clock.sync_position(
@@ -1876,15 +2579,24 @@ impl AppState {
                     && !self.last_ext_video_id.starts_with("tts:")
                 {
                     let dur = self.clock.duration;
-                    clear_cached_entry(&self.track_sig, dur, self.cfg.provider_config());
+                    let mut ctx = self.current_track_ctx.clone();
+                    if ctx.title.is_empty() {
+                        ctx.title = self.track_title.clone();
+                        ctx.artist = self.track_artist.clone();
+                        ctx.duration = dur;
+                    }
+                    let ov_key = self.current_query_override_key();
+                    ctx.manual_override = self.cfg.get_track_query_override(&ov_key);
+                    clear_cached_entry_for_ctx(&ctx, dur, self.cfg.provider_config());
                     self.ext_has_captions = false;
-                    // Mark current YouTube video as handled so content.js doesn't immediately overwrite online lyrics
+                    self.has_online_lyrics = false;
+                    self.is_live_wall_mode = false;
+                    self.pending_fallback_cc = None;
                     if !self.last_ext_video_id.is_empty() {
+                        self.suppress_cc_for_video = self.last_ext_video_id.clone();
                         self.set_active_caption_video(&self.last_ext_video_id);
                     }
-                    let title = self.track_title.clone();
-                    let artist = self.track_artist.clone();
-                    self.trigger_async_lyrics_lookup(title, artist, String::new(), dur, true);
+                    self.trigger_async_lyrics_lookup(ctx, true, false);
                     self.show_toast("Đang tìm lại lời (AMLL / LRCLIB / QQ / NetEase / Kugou)...");
                 }
             }
@@ -1893,20 +2605,25 @@ impl AppState {
                     let dur = self.clock.duration;
                     clear_manual_override(&self.track_sig, dur);
                     self.has_manual_override = false;
-                    let title = self.track_title.clone();
-                    let artist = self.track_artist.clone();
-                    self.trigger_async_lyrics_lookup(title, artist, String::new(), dur, true);
+                    let mut ctx = self.current_track_ctx.clone();
+                    if ctx.title.is_empty() {
+                        ctx.title = self.track_title.clone();
+                        ctx.artist = self.track_artist.clone();
+                        ctx.duration = dur;
+                    }
+                    self.trigger_async_lyrics_lookup(ctx, true, false);
                     self.show_toast("Đã xóa file .lrc tùy chỉnh của bài này");
                 }
             }
             CMD_CLEAR_CACHE => {
-                let dir = cache_dir();
-                if let Ok(entries) = fs::read_dir(dir) {
-                    for e in entries.flatten() {
-                        let _ = fs::remove_file(e.path());
+                for dir in [cache_dir(), resolve_cache_dir()] {
+                    if let Ok(entries) = fs::read_dir(dir) {
+                        for e in entries.flatten() {
+                            let _ = fs::remove_file(e.path());
+                        }
                     }
                 }
-                self.show_toast("Đã xóa bộ nhớ đệm lời bài hát");
+                self.show_toast("Đã xóa toàn bộ bộ nhớ đệm lời & nhận diện (AI/Catalog)");
             }
             CMD_OPEN_DATA_DIR => {
                 let dir = app_data_dir();
@@ -2010,5 +2727,137 @@ mod tests {
             false,
             "youtube|song"
         ));
+    }
+
+    #[test]
+    fn test_cc_policy_blocks_background_asr_and_buffers_manual_on_music() {
+        // TTS always applies immediately
+        assert_eq!(
+            decide_cc_policy(true, false, false, false),
+            CcPolicyDecision::ApplyImmediately
+        );
+        // Music video: EVEN IF YouTube player had CC toggle left ON, buffer manual CC as fallback
+        // so real online/AI synced lyrics ALWAYS win!
+        assert_eq!(
+            decide_cc_policy(false, true, false, true),
+            CcPolicyDecision::BufferAsFallback
+        );
+        // Music video ASR -> IGNORE completely!
+        assert_eq!(
+            decide_cc_policy(false, true, true, true),
+            CcPolicyDecision::Ignore
+        );
+        assert_eq!(
+            decide_cc_policy(false, false, true, true),
+            CcPolicyDecision::Ignore
+        );
+        // Non-music talk/tutorial -> apply immediately
+        assert_eq!(
+            decide_cc_policy(false, false, false, false),
+            CcPolicyDecision::ApplyImmediately
+        );
+        // Language mismatch check: French song must REJECT English YT CC fallback!
+        assert!(!cc_lang_matches_expected(Some("en"), "fr"));
+        assert!(!cc_lang_matches_expected(Some("en-US"), "fr"));
+        assert!(cc_lang_matches_expected(Some("fr"), "fr"));
+        assert!(cc_lang_matches_expected(Some("fr-FR"), "fr"));
+        assert!(cc_lang_matches_expected(Some("en"), ""));
+    }
+
+    #[test]
+    fn test_spa_stale_title_update_retriggers_even_when_cached_lyrics_loaded() {
+        let prev_ctx = TrackContext {
+            video_id: "newVid123".into(),
+            title: "Old Stale Song".into(),
+            ..Default::default()
+        };
+        let pkt_title_fixed = ExtensionMediaPacket {
+            video_id: "newVid123".into(),
+            title: "Real New Song - Artist".into(),
+            artist: "Channel".into(),
+            position: 2.0,
+            duration: 210.0,
+            playback_rate: 1.0,
+            is_playing: true,
+            is_stopped: false,
+            is_ad: false,
+            force_snap: false,
+            captions: None,
+            captions_lang: None,
+            live_caption_text: None,
+            tab_id: None,
+            source_site: None,
+            description: None,
+            keywords: Vec::new(),
+            music_attribution: None,
+            music_attributions: Vec::new(),
+            chapters: Vec::new(),
+            local_tracklist: Vec::new(),
+            video_category: None,
+            cc_user_enabled: false,
+            cc_is_asr: false,
+            preferred_language: None,
+            preferred_providers: Vec::new(),
+            search_keywords: Vec::new(),
+        };
+        // Even if the stale title already hit disk cache (`has_online_lyrics == true`), real title MUST retrigger!
+        assert_eq!(
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_title_fixed, true, "Cache"),
+            ExtMetaUpgrade::IdentityChanged
+        );
+
+        let mut pkt_cid = pkt_title_fixed.clone();
+        pkt_cid.title = "Old Stale Song".into();
+        pkt_cid.music_attribution = Some(crate::providers::metadata::MusicAttribution {
+            track: "你的答案".into(),
+            artist: "阿冗".into(),
+            album: String::new(),
+        });
+        assert_eq!(
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_cid, true, "Tiêu đề"),
+            ExtMetaUpgrade::IdentityChanged
+        );
+
+        let mut pkt_desc = pkt_title_fixed;
+        pkt_desc.title = "Old Stale Song".into();
+        pkt_desc.description = Some("Bài hát: 你的答案\nNguyên xướng: 阿冗".into());
+        assert_eq!(
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_desc, false, "Tiêu đề"),
+            ExtMetaUpgrade::RichMetaAdded
+        );
+    }
+
+    #[test]
+    fn test_ai_config_patch_clears_old_key_on_vendor_or_host_change() {
+        let mut cfg = AppConfig {
+            ai_provider: AiProvider::OpenAiCompatible,
+            ai_base_url: "https://api.openai.com/v1".into(),
+            ai_api_key: "sk-openai-secret".into(),
+            ai_model: "gpt-4o-mini".into(),
+            ..Default::default()
+        };
+
+        // Changing model on the SAME host keeps the saved API key
+        let same_host_patch = RemoteControlPatch {
+            ai_provider: Some(AiProvider::OpenAiCompatible),
+            ai_base_url: Some("https://api.openai.com/v1".into()),
+            ai_model: Some("gpt-4.1-mini".into()),
+            ..Default::default()
+        };
+        assert!(apply_ai_config_patch(&mut cfg, &same_host_patch));
+        assert_eq!(cfg.ai_api_key, "sk-openai-secret");
+
+        // Switching OpenAI -> Groq WITHOUT supplying a new key MUST wipe the old OpenAI key!
+        let switch_to_groq = RemoteControlPatch {
+            ai_provider: Some(AiProvider::OpenAiCompatible),
+            ai_base_url: Some("https://api.groq.com/openai/v1".into()),
+            ai_model: Some("llama-3.3-70b-versatile".into()),
+            ..Default::default()
+        };
+        assert!(apply_ai_config_patch(&mut cfg, &switch_to_groq));
+        assert!(
+            cfg.ai_api_key.is_empty(),
+            "Switching vendor host must clear previous vendor's API key"
+        );
     }
 }

@@ -1,10 +1,12 @@
-use crate::config::{DisplayMode, ThemeId};
+use crate::config::{AiConfig, AiProvider, DisplayMode, ThemeId};
 use crate::logger;
 use crate::lrc::YoutubeCaptionCue;
+use crate::lyrics::LyricsFetcher;
+use crate::providers::metadata::MusicAttribution;
 use crate::providers::VersionKind;
 use crate::window::WakeSender;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -14,8 +16,10 @@ pub const BRIDGE_PORT: u16 = 18973;
 const MAX_CONCURRENT_CONNS: usize = 8;
 const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MB max payload for /update
 const MAX_CONTROL_BODY_BYTES: usize = 16 * 1024; // 16 KB max payload for /control
+const MAX_AI_TRACKLIST_BODY_BYTES: usize = 48 * 1024; // 48 KB max payload for /ai-tracklist (long 1h descriptions)
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+const AI_REQUEST_DEADLINE: Duration = Duration::from_secs(16);
 const READ_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -58,6 +62,125 @@ pub struct ExtensionMediaPacket {
     pub tab_id: Option<i64>,
     #[serde(default)]
     pub source_site: Option<String>,
+    /// Rich YouTube metadata (sent once per video/meta refresh, omitted on heartbeats)
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub music_attribution: Option<MusicAttribution>,
+    #[serde(default)]
+    pub music_attributions: Vec<MusicAttribution>,
+    #[serde(default)]
+    pub chapters: Vec<AiTracklistChapter>,
+    #[serde(default)]
+    pub local_tracklist: Vec<LocalTracklistEntry>,
+    #[serde(default)]
+    pub video_category: Option<String>,
+    /// True when the user explicitly turned on YouTube CC (hooked timedtext/DOM); false for proactive background fetch
+    #[serde(default)]
+    pub cc_user_enabled: bool,
+    /// True when the caption track is YouTube auto-generated speech recognition (`kind === "asr"`)
+    #[serde(default)]
+    pub cc_is_asr: bool,
+    /// Optional language / provider / keyword hints carried from an AI-extracted compilation tracklist item
+    #[serde(default)]
+    pub preferred_language: Option<String>,
+    #[serde(default)]
+    pub preferred_providers: Vec<String>,
+    #[serde(default)]
+    pub search_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTracklistEntry {
+    #[serde(default)]
+    pub start_sec: Option<f64>,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTracklistChapter {
+    #[serde(default)]
+    pub start_sec: f64,
+    #[serde(default)]
+    pub raw_text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTracklistRequest {
+    #[serde(default)]
+    pub video_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub current_position: f64,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub chapters: Vec<AiTracklistChapter>,
+    #[serde(default)]
+    pub local_tracklist: Vec<LocalTracklistEntry>,
+    #[serde(default)]
+    pub music_attributions: Vec<MusicAttribution>,
+    #[serde(default)]
+    pub bypass_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTracklistItem {
+    pub start_sec: Option<f64>,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub search_keywords: Vec<String>,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTracklistResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub is_compilation: bool,
+    #[serde(default)]
+    pub tracks: Vec<AiTracklistItem>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelsRequest {
+    pub provider: AiProvider,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelsResponse {
+    pub ok: bool,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +239,19 @@ pub struct AppRemoteState {
     pub enable_qqmusic: bool,
     pub enable_netease: bool,
     pub enable_kugou: bool,
+    pub resolved_title: String,
+    pub resolved_artist: String,
+    pub resolved_source: String,
+    pub resolved_providers: Vec<String>,
+    pub resolved_keywords: Vec<String>,
+    pub ai_reason: String,
+    pub matched_title: String,
+    pub matched_artist: String,
+    pub has_query_override: bool,
+    pub ai_provider: AiProvider,
+    pub ai_model: String,
+    pub ai_base_url: String,
+    pub ai_has_api_key: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -154,6 +290,14 @@ pub struct RemoteControlPatch {
     pub enable_qqmusic: Option<bool>,
     pub enable_netease: Option<bool>,
     pub enable_kugou: Option<bool>,
+    /// Manual quick-fix song override from popup (persisted per track/video)
+    pub override_query_title: Option<String>,
+    pub override_query_artist: Option<String>,
+    /// Optional AI song identification & provider routing settings
+    pub ai_provider: Option<AiProvider>,
+    pub ai_api_key: Option<String>,
+    pub ai_model: Option<String>,
+    pub ai_base_url: Option<String>,
 }
 
 pub struct BridgeControlRequest {
@@ -167,6 +311,8 @@ pub enum RequestValidation {
     GetState,
     Update { content_length: usize },
     Control { content_length: usize },
+    AiTracklist { content_length: usize },
+    AiModels { content_length: usize },
     ExtensionPreflight,
     Reject { status: u16, reason: &'static str },
 }
@@ -190,6 +336,23 @@ fn extract_allowed_origin(header_str: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Ensures saved API keys are NEVER reused across different OpenAI-compatible vendor endpoints
+/// (e.g. switching from OpenAI to Groq or DeepSeek without entering a new key).
+pub(crate) fn should_reuse_saved_ai_key(saved: &AiConfig, req: &AiModelsRequest) -> bool {
+    if saved.provider != req.provider || saved.api_key.trim().is_empty() {
+        return false;
+    }
+    match req.provider {
+        AiProvider::Disabled => false,
+        AiProvider::Gemini => true,
+        AiProvider::OpenAiCompatible => {
+            let s_url = saved.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+            let r_url = req.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+            !s_url.is_empty() && s_url == r_url
+        }
+    }
 }
 
 /// Validates HTTP request line + headers strictly:
@@ -279,7 +442,37 @@ pub fn validate_http_headers(header_str: &str) -> RequestValidation {
             }
             RequestValidation::Control { content_length }
         }
-        ("OPTIONS", "/state" | "/control" | "/update" | "/health") => {
+        ("POST", "/ai-tracklist") => {
+            if content_length > MAX_AI_TRACKLIST_BODY_BYTES {
+                return RequestValidation::Reject {
+                    status: 413,
+                    reason: "Payload Too Large",
+                };
+            }
+            if !is_json {
+                return RequestValidation::Reject {
+                    status: 415,
+                    reason: "Unsupported Media Type",
+                };
+            }
+            RequestValidation::AiTracklist { content_length }
+        }
+        ("POST", "/ai-models") => {
+            if content_length > MAX_CONTROL_BODY_BYTES {
+                return RequestValidation::Reject {
+                    status: 413,
+                    reason: "Payload Too Large",
+                };
+            }
+            if !is_json {
+                return RequestValidation::Reject {
+                    status: 415,
+                    reason: "Unsupported Media Type",
+                };
+            }
+            RequestValidation::AiModels { content_length }
+        }
+        ("OPTIONS", "/state" | "/control" | "/update" | "/health" | "/ai-tracklist" | "/ai-models") => {
             if origin.is_some_and(is_allowed_origin) {
                 RequestValidation::ExtensionPreflight
             } else {
@@ -383,6 +576,9 @@ pub async fn run_http_bridge(
     tx: WakeSender<ExtensionMediaPacket>,
     control_tx: WakeSender<BridgeControlRequest>,
     active_caption_video: Arc<Mutex<String>>,
+    preferred_cc_lang: Arc<Mutex<(String, String)>>,
+    fetcher: Arc<LyricsFetcher>,
+    ai_config: Arc<RwLock<AiConfig>>,
     on_bind_failed: Option<WakeSender<String>>,
 ) {
     let addr = format!("127.0.0.1:{BRIDGE_PORT}");
@@ -421,8 +617,14 @@ pub async fn run_http_bridge(
         let tx_clone = tx.clone();
         let control_clone = control_tx.clone();
         let cap_vid_clone = active_caption_video.clone();
+        let pref_cc_clone = preferred_cc_lang.clone();
+        let fetcher_clone = fetcher.clone();
+        let ai_cfg_clone = ai_config.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let mut ai_tracklist_job: Option<(AiTracklistRequest, Option<String>)> = None;
+            let mut ai_models_job: Option<(AiModelsRequest, Option<String>)> = None;
+
             let _ = tokio::time::timeout(REQUEST_DEADLINE, async {
                 let mut buf = Vec::with_capacity(4096);
                 let mut chunk = [0u8; 4096];
@@ -486,7 +688,9 @@ pub async fn run_http_bridge(
                                             return;
                                         }
                                         RequestValidation::Update { .. }
-                                        | RequestValidation::Control { .. } => {
+                                        | RequestValidation::Control { .. }
+                                        | RequestValidation::AiTracklist { .. }
+                                        | RequestValidation::AiModels { .. } => {
                                             validation = Some(val);
                                         }
                                     }
@@ -509,6 +713,12 @@ pub async fn run_http_bridge(
                                         (content_length, MAX_BODY_BYTES)
                                     }
                                     RequestValidation::Control { content_length } => {
+                                        (content_length, MAX_CONTROL_BODY_BYTES)
+                                    }
+                                    RequestValidation::AiTracklist { content_length } => {
+                                        (content_length, MAX_AI_TRACKLIST_BODY_BYTES)
+                                    }
+                                    RequestValidation::AiModels { content_length } => {
                                         (content_length, MAX_CONTROL_BODY_BYTES)
                                     }
                                     _ => continue,
@@ -562,17 +772,33 @@ pub async fn run_http_bridge(
                                     .lock()
                                     .map(|cur| *cur != packet.video_id)
                                     .unwrap_or(false);
+                            let pref_lang = pref_cc_clone.lock().ok().and_then(|guard| {
+                                if !guard.1.is_empty() && guard.0 == packet.video_id {
+                                    Some(guard.1.clone())
+                                } else {
+                                    None
+                                }
+                            });
                             let _ = tx_clone.send(packet);
-                            let resp_body = if need_captions {
-                                r#"{"ok":true,"needCaptions":true}"#
-                            } else {
-                                r#"{"ok":true,"needCaptions":false}"#
+                            let resp_body = match pref_lang {
+                                Some(lang) => format!(
+                                    r#"{{"ok":true,"needCaptions":{},"preferredCcLang":"{}"}}"#,
+                                    if need_captions { "true" } else { "false" },
+                                    lang
+                                ),
+                                None => {
+                                    if need_captions {
+                                        r#"{"ok":true,"needCaptions":true}"#.to_string()
+                                    } else {
+                                        r#"{"ok":true,"needCaptions":false}"#.to_string()
+                                    }
+                                }
                             };
                             write_response(
                                 &mut stream,
                                 200,
                                 "OK",
-                                resp_body,
+                                &resp_body,
                                 allowed_origin.as_deref(),
                             )
                             .await;
@@ -619,10 +845,115 @@ pub async fn run_http_bridge(
                             .await;
                         }
                     }
+                    RequestValidation::AiTracklist { content_length } => {
+                        if buf.len() < hend + content_length {
+                            write_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                r#"{"ok":false,"error":"incomplete_body"}"#,
+                                allowed_origin.as_deref(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let body = &buf[hend..hend + content_length];
+                        if let Ok(req) = serde_json::from_slice::<AiTracklistRequest>(body) {
+                            ai_tracklist_job = Some((req, allowed_origin.clone()));
+                        } else {
+                            write_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                r#"{"ok":false,"error":"invalid_json"}"#,
+                                allowed_origin.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                    RequestValidation::AiModels { content_length } => {
+                        if buf.len() < hend + content_length {
+                            write_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                r#"{"ok":false,"error":"incomplete_body"}"#,
+                                allowed_origin.as_deref(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let body = &buf[hend..hend + content_length];
+                        if let Ok(req) = serde_json::from_slice::<AiModelsRequest>(body) {
+                            ai_models_job = Some((req, allowed_origin.clone()));
+                        } else {
+                            write_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                r#"{"ok":false,"error":"invalid_json"}"#,
+                                allowed_origin.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
                     _ => {}
                 }
             })
             .await;
+
+            // Execute slow AI tracklist extraction outside the 5s HTTP read deadline (16s total cap)
+            if let Some((req, allowed_origin)) = ai_tracklist_job {
+                let ai_cfg = ai_cfg_clone
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let resp = match tokio::time::timeout(
+                    AI_REQUEST_DEADLINE,
+                    fetcher_clone.extract_compilation_tracklist_with_ai(&req, &ai_cfg),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => AiTracklistResponse {
+                        ok: false,
+                        cached: false,
+                        is_compilation: false,
+                        tracks: Vec::new(),
+                        error: Some("AI phản hồi quá thời gian chờ (16s)".to_string()),
+                    },
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    write_response(&mut stream, 200, "OK", &json, allowed_origin.as_deref()).await;
+                }
+            }
+
+            if let Some((mut req, allowed_origin)) = ai_models_job {
+                // Only reuse saved API key when BOTH provider AND endpoint base_url match!
+                if req.api_key.trim().is_empty() {
+                    if let Ok(saved) = ai_cfg_clone.read() {
+                        if should_reuse_saved_ai_key(&saved, &req) {
+                            req.api_key = saved.api_key.clone();
+                        }
+                    }
+                }
+                let resp = match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    fetcher_clone.list_ai_models(&req),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => AiModelsResponse {
+                        ok: false,
+                        models: Vec::new(),
+                        error: Some("Hết thời gian chờ tải danh sách model (10s)".to_string()),
+                    },
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    write_response(&mut stream, 200, "OK", &json, allowed_origin.as_deref()).await;
+                }
+            }
         });
     }
 }
@@ -716,6 +1047,12 @@ mod tests {
             RequestValidation::ExtensionPreflight
         );
 
+        let ai_tl_ok = "POST /ai-tracklist HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://abcdef\r\nContent-Type: application/json\r\nContent-Length: 512";
+        assert_eq!(
+            validate_http_headers(ai_tl_ok),
+            RequestValidation::AiTracklist { content_length: 512 }
+        );
+
         let evil_preflight =
             "OPTIONS /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: https://evil.example";
         assert_eq!(
@@ -725,5 +1062,38 @@ mod tests {
                 reason: "Forbidden Origin"
             }
         );
+    }
+
+    #[test]
+    fn test_ai_models_key_not_reused_across_different_base_url() {
+        let saved_openai = AiConfig {
+            provider: AiProvider::OpenAiCompatible,
+            api_key: "sk-openai-only".into(),
+            model: "gpt-4o-mini".into(),
+            base_url: "https://api.openai.com/v1".into(),
+        };
+        let req_same = AiModelsRequest {
+            provider: AiProvider::OpenAiCompatible,
+            api_key: String::new(),
+            base_url: "https://api.openai.com/v1/".into(),
+        };
+        assert!(should_reuse_saved_ai_key(&saved_openai, &req_same));
+
+        let req_groq = AiModelsRequest {
+            provider: AiProvider::OpenAiCompatible,
+            api_key: String::new(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+        };
+        assert!(
+            !should_reuse_saved_ai_key(&saved_openai, &req_groq),
+            "Must NEVER send saved OpenAI key to Groq endpoint!"
+        );
+
+        let req_gemini = AiModelsRequest {
+            provider: AiProvider::Gemini,
+            api_key: String::new(),
+            base_url: String::new(),
+        };
+        assert!(!should_reuse_saved_ai_key(&saved_openai, &req_gemini));
     }
 }

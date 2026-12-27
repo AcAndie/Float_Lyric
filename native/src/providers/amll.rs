@@ -6,6 +6,7 @@ use crate::config::app_data_dir;
 use crate::lrc::{parse_ttml_time, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
+use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
 use crate::providers::{
     is_version_mismatch, strip_vietnamese_diacritics, token_similarity, version_tag_penalty,
 };
@@ -150,12 +151,12 @@ fn score_amll_entry(
     entry: &AmllIndexEntry,
     hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
-) -> Option<f64> {
+) -> Option<(f64, f64, f64)> {
     let mut best_score = 0.0f64;
     let mut best_title_sim = 0.0f64;
     let mut best_artist_sim = 0.0f64;
 
-    for (ht, ha) in hyps.iter().take(3) {
+    for (ht, ha) in hyps.iter().take(5) {
         let t_sim = token_similarity(ht, &entry.music_name);
         if t_sim < 0.65 {
             continue;
@@ -190,7 +191,7 @@ fn score_amll_entry(
         560.0
     };
     if best_score >= floor {
-        Some(best_score)
+        Some((best_score, best_title_sim, best_artist_sim))
     } else {
         None
     }
@@ -201,7 +202,7 @@ fn score_amll_entry(
 fn extract_prefilter_anchors(hyps: &[(String, String)]) -> (Vec<String>, Vec<String>) {
     let mut raw_anchors: Vec<String> = Vec::new();
     let mut folded_anchors: Vec<String> = Vec::new();
-    for (ht, _) in hyps.iter().take(4) {
+    for (ht, _) in hyps.iter().take(5) {
         for tok in ht.split_whitespace() {
             let lower = tok
                 .trim_matches(|c: char| !c.is_alphanumeric())
@@ -229,13 +230,22 @@ fn has_accented_latin(s: &str) -> bool {
 }
 
 /// Zero-persistent-RAM streaming search over `amll_index.jsonl` via `BufReader`.
+#[cfg(test)]
 pub fn stream_find_best_amll_in_reader<R: BufRead>(
     reader: R,
     hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
 ) -> Option<AmllIndexEntry> {
+    stream_find_best_amll_scored(reader, hyps, query_tags).map(|(e, _, _)| e)
+}
+
+fn stream_find_best_amll_scored<R: BufRead>(
+    reader: R,
+    hyps: &[(String, String)],
+    query_tags: &HashSet<&'static str>,
+) -> Option<(AmllIndexEntry, f64, f64)> {
     let (raw_anchors, folded_anchors) = extract_prefilter_anchors(hyps);
-    let mut best: Option<(AmllIndexEntry, f64)> = None;
+    let mut best: Option<(AmllIndexEntry, f64, f64, f64)> = None;
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else {
@@ -266,14 +276,14 @@ pub fn stream_find_best_amll_in_reader<R: BufRead>(
         let Some(entry) = parse_amll_index_line(&line) else {
             continue;
         };
-        if let Some(sc) = score_amll_entry(&entry, hyps, query_tags) {
-            if best.as_ref().is_none_or(|(_, bs)| sc > *bs) {
-                best = Some((entry, sc));
+        if let Some((sc, t_sim, a_sim)) = score_amll_entry(&entry, hyps, query_tags) {
+            if best.as_ref().is_none_or(|(_, bs, _, _)| sc > *bs) {
+                best = Some((entry, sc, t_sim, a_sim));
             }
         }
     }
 
-    best.map(|(e, _)| e)
+    best.map(|(e, _, ts, asim)| (e, ts, asim))
 }
 
 /// Estimates the lyric span/duration from the last `<p>` element in a TTML XML document.
@@ -302,10 +312,10 @@ fn stream_find_best_amll_on_disk(
     path: &Path,
     hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
-) -> Option<AmllIndexEntry> {
+) -> Option<(AmllIndexEntry, f64, f64)> {
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(32 * 1024, file);
-    stream_find_best_amll_in_reader(reader, hyps, query_tags)
+    stream_find_best_amll_scored(reader, hyps, query_tags)
 }
 
 impl AmllProvider {
@@ -353,12 +363,16 @@ impl AmllProvider {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn search(
         &self,
         client: reqwest::Client,
         hyps: Vec<(String, String)>,
         query_tags: HashSet<&'static str>,
         duration: f64,
+        artist_trusted: bool,
+        expected_lang: ScriptLang,
+        expected_iso_lang: String,
     ) -> (bool, Option<MatchedLyrics>) {
         // Kick off background refresh if stale/missing without blocking current track!
         self.trigger_background_refresh_if_needed(|| client.clone());
@@ -377,7 +391,7 @@ impl AmllProvider {
         .ok()
         .flatten();
 
-        let Some(entry) = matched_entry else {
+        let Some((entry, t_sim, a_sim)) = matched_entry else {
             return (true, None);
         };
 
@@ -399,6 +413,26 @@ impl AmllProvider {
         let ttml_dur = estimate_ttml_duration(&ttml);
         let cand_label = format!("{} {}", entry.music_name, entry.album);
         let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
+        let target_dur = if duration > 5.0 { Some(duration) } else { None };
+        let a_sim_opt = if entry.artists.is_empty() {
+            None
+        } else {
+            Some(a_sim)
+        };
+        let Some(final_score) = score_lyric_candidate(
+            t_sim,
+            a_sim_opt,
+            artist_trusted,
+            ttml_dur,
+            target_dur,
+            &cand_label,
+            &ttml,
+            &query_tags,
+            expected_lang,
+            &expected_iso_lang,
+        ) else {
+            return (true, None);
+        };
 
         (
             true,
@@ -411,6 +445,12 @@ impl AmllProvider {
                 secondary_lrc: None,
                 is_reference_fallback: version_mismatch,
                 matched_duration: ttml_dur,
+                matched_title: entry.music_name,
+                matched_artist: entry.artists,
+                match_score: final_score,
+                title_sim: t_sim,
+                artist_sim: a_sim,
+                ..Default::default()
             }),
         )
     }

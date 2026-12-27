@@ -664,9 +664,17 @@ function registerContextMenus() {
   }
 }
 
-async function reattachYouTubeTab(tabId) {
+async function reattachYouTubeTab(tabId, forceReconnect = false) {
   if (typeof tabId !== 'number') return false;
   try {
+    if (!forceReconnect) {
+      const alive = await chrome.tabs
+        .sendMessage(tabId, { type: 'FL_YT_PING_ALIVE' })
+        .catch(() => null);
+      if (alive && alive.ok) {
+        return true;
+      }
+    }
     await chrome.scripting
       .executeScript({
         target: { tabId },
@@ -680,7 +688,7 @@ async function reattachYouTubeTab(tabId) {
         files: ['content.js'],
       })
       .catch(() => {});
-    // Also nudge already-attached content.js to immediately push state & refresh metadata
+    // Only nudge full reconnect when newly injected or explicitly forced
     chrome.tabs.sendMessage(tabId, { type: 'FL_YT_PING_RECONNECT' }).catch(() => {});
     return true;
   } catch {
@@ -980,16 +988,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (res.ok) {
         backoffUntil = 0;
         let bridgeNeedCaptions = false;
+        let preferredCcLang = '';
         try {
           const data = await res.json();
           bridgeNeedCaptions = Boolean(data && data.needCaptions);
+          if (data && typeof data.preferredCcLang === 'string') {
+            preferredCcLang = data.preferredCcLang;
+          }
         } catch {
           // Ignore non-JSON or older bridge builds
         }
         if (payload.videoId && !payload.isAd) {
           lastBridgeVideoId = payload.videoId;
         }
-        sendResponse({ ok: true, needCaptions: needCaptions || bridgeNeedCaptions });
+        sendResponse({
+          ok: true,
+          needCaptions: needCaptions || bridgeNeedCaptions,
+          preferredCcLang: preferredCcLang || undefined,
+        });
       } else {
         lastBridgeVideoId = '';
         backoffUntil = Date.now() + BACKOFF_MS;

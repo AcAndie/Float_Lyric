@@ -1,9 +1,7 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{
-    choose_secondary_lrc, is_version_mismatch, token_similarity, version_tag_penalty,
-    BROWSER_USER_AGENT,
-};
+use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
+use crate::providers::{choose_secondary_lrc, is_version_mismatch, token_similarity, BROWSER_USER_AGENT};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -19,12 +17,16 @@ struct NeSearchResult {
 struct NeSong {
     id: u64,
     name: String,
-    #[serde(default)]
+    #[serde(default, alias = "dt")]
     duration: f64,
-    #[serde(default)]
+    #[serde(default, alias = "ar")]
     artists: Vec<NeArtist>,
-    #[serde(default)]
+    #[serde(default, alias = "al")]
     album: Option<NeAlbum>,
+    #[serde(default, alias = "alia")]
+    alias: Vec<String>,
+    #[serde(default)]
+    tns: Vec<String>,
 }
 #[derive(Deserialize)]
 struct NeArtist {
@@ -47,85 +49,78 @@ struct NeLrcObj {
     lyric: Option<String>,
 }
 
-/// Searches NetEase Cloud Music and fetches word-level **YRC** (`/api/song/lyric/v1` with `yv=1`)
-/// plus filtered bilingual `tlyric` / `romalrc`, falling back gracefully to standard LRC.
-pub async fn search(
-    client: reqwest::Client,
-    title: String,
-    artist: String,
-    target_dur: Option<f64>,
-    query_tags: HashSet<&'static str>,
-) -> (bool, Option<MatchedLyrics>) {
-    let query = if artist.is_empty() {
-        title.clone()
-    } else {
-        format!("{title} {artist}")
-    };
+fn best_netease_title_sim(query_title: &str, song: &NeSong) -> f64 {
+    let mut best = token_similarity(query_title, &song.name);
+    for alt in song.alias.iter().chain(song.tns.iter()) {
+        if !alt.trim().is_empty() {
+            best = best.max(token_similarity(query_title, alt));
+        }
+    }
+    best
+}
 
-    let Ok(search_res) = client
+async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Vec<NeSong>) {
+    // 1. Primary web search endpoint
+    let mut any_http_ok = false;
+    if let Ok(search_res) = client
         .post("https://music.163.com/api/search/get/web")
         .header("Referer", "https://music.163.com/")
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("Accept", "application/json, text/plain, */*")
+        .header("Cookie", "os=pc; appver=2.9.7")
         .form(&[
-            ("s", query.as_str()),
+            ("s", query),
             ("type", "1"),
-            ("limit", "8"),
+            ("limit", "10"),
             ("offset", "0"),
         ])
         .send()
         .await
-    else {
-        return (false, None);
-    };
-
-    if !search_res.status().is_success() {
-        return (true, None);
-    }
-    let Ok(parsed) = search_res.json::<NeSearchResp>().await else {
-        return (true, None);
-    };
-    let Some(songs) = parsed.result.and_then(|r| r.songs) else {
-        return (true, None);
-    };
-
-    let Some(best_song) = songs
-        .into_iter()
-        .filter(|s| token_similarity(&title, &s.name) >= 0.42)
-        .max_by(|a, b| {
-            let sc = |s: &NeSong| -> f64 {
-                let a_names = s
-                    .artists
-                    .iter()
-                    .map(|x| x.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
-                let mut score = token_similarity(&title, &s.name) * 600.0;
-                if !artist.is_empty() {
-                    score += token_similarity(&artist, &a_names) * 320.0;
-                }
-                if let Some(td) = target_dur {
-                    let d_sec = s.duration / 1000.0;
-                    if d_sec > 5.0 {
-                        score -= ((d_sec - td).abs() * 10.0).min(240.0);
+    {
+        if search_res.status().is_success() {
+            any_http_ok = true;
+            if let Ok(parsed) = search_res.json::<NeSearchResp>().await {
+                if let Some(songs) = parsed.result.and_then(|r| r.songs) {
+                    if !songs.is_empty() {
+                        return (true, songs);
                     }
                 }
-                score -= version_tag_penalty(&format!("{} {album_name}", s.name), &query_tags);
-                score
-            };
-            sc(a)
-                .partial_cmp(&sc(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    else {
-        return (true, None);
-    };
+            }
+        }
+    }
 
-    // Try v1 endpoint first (returns YRC word-level + tlyric + romalrc); fallback to legacy endpoint
+    // 2. Fallback cloudsearch endpoint (resilient when `/api/search/get/web` rate-limits or returns empty!)
+    if let Ok(search_res) = client
+        .post("https://music.163.com/api/cloudsearch/pc")
+        .header("Referer", "https://music.163.com/")
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Cookie", "os=pc; appver=2.9.7")
+        .form(&[
+            ("s", query),
+            ("type", "1"),
+            ("limit", "10"),
+            ("offset", "0"),
+        ])
+        .send()
+        .await
+    {
+        if search_res.status().is_success() {
+            any_http_ok = true;
+            if let Ok(parsed) = search_res.json::<NeSearchResp>().await {
+                if let Some(songs) = parsed.result.and_then(|r| r.songs) {
+                    return (true, songs);
+                }
+            }
+        }
+    }
+
+    (any_http_ok, Vec::new())
+}
+
+async fn fetch_netease_lyric_resp(client: &reqwest::Client, song_id: u64) -> Option<NeLyricResp> {
     let v1_url = format!(
-        "https://music.163.com/api/song/lyric/v1?id={}&cp=false&tv=1&lv=1&rv=1&kv=1&yv=1&ytv=1&yrv=1",
-        best_song.id
+        "https://music.163.com/api/song/lyric/v1?id={song_id}&cp=false&tv=1&lv=1&rv=1&kv=1&yv=1&ytv=1&yrv=1"
     );
     let mut lrc_json: Option<NeLyricResp> = None;
     if let Ok(res) = client
@@ -154,8 +149,7 @@ pub async fn search(
 
     if !has_content {
         let legacy_url = format!(
-            "https://music.163.com/api/song/lyric?id={}&lv=1&kv=1&tv=-1&rv=1",
-            best_song.id
+            "https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1&rv=1"
         );
         if let Ok(res) = client
             .get(&legacy_url)
@@ -170,64 +164,171 @@ pub async fn search(
             }
         }
     }
+    lrc_json
+}
 
-    let Some(resp) = lrc_json else {
-        return (true, None);
-    };
+/// Searches NetEase Cloud Music (with `/api/cloudsearch/pc` fallback + top-3 candidate probing),
+/// fetches word-level **YRC** + filtered bilingual `tlyric` / `romalrc`, and validates lyric language!
+/// When `query_override` is provided (e.g. an AI `search_keyword` like `"Idol YOASOBI"`), the API is
+/// queried with `query_override` while candidates are still scored against canonical `(title, artist)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn search(
+    client: reqwest::Client,
+    title: String,
+    artist: String,
+    query_override: Option<String>,
+    target_dur: Option<f64>,
+    query_tags: HashSet<&'static str>,
+    artist_trusted: bool,
+    expected_lang: ScriptLang,
+    expected_iso_lang: String,
+) -> (bool, Option<MatchedLyrics>) {
+    let query = query_override
+        .filter(|q| !q.trim().is_empty())
+        .unwrap_or_else(|| {
+            if artist.is_empty() {
+                title.clone()
+            } else {
+                format!("{title} {artist}")
+            }
+        });
 
-    let tlyric = resp.tlyric.and_then(|t| t.lyric).filter(|s| has_lrc_timestamps(s));
-    let romalrc = resp.romalrc.and_then(|r| r.lyric).filter(|s| has_lrc_timestamps(s));
-    let raw_song_dur = best_song.duration / 1000.0;
-    let matched_dur = if raw_song_dur > 5.0 {
-        Some(raw_song_dur)
-    } else {
-        None
-    };
-    let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
-    let album_name = best_song
-        .album
-        .as_ref()
-        .map(|al| al.name.as_str())
-        .unwrap_or("");
-    let version_mismatch = is_version_mismatch(&format!("{} {album_name}", best_song.name), &query_tags);
-
-    // Prefer YRC word-level karaoke when available!
-    if let Some(yrc_raw) = resp.yrc.and_then(|y| y.lyric) {
-        if detect_lyric_format(&yrc_raw) == LyricFormat::Yrc {
-            let secondary_lrc = choose_secondary_lrc(&yrc_raw, tlyric, romalrc);
-            return (
-                true,
-                Some(MatchedLyrics {
-                    raw_lrc: yrc_raw,
-                    duration: song_dur,
-                    provider: "netease_yrc".to_string(),
-                    is_plain: false,
-                    format: LyricFormat::Yrc,
-                    secondary_lrc,
-                    is_reference_fallback: version_mismatch,
-                    matched_duration: matched_dur,
-                }),
-            );
-        }
+    let (ok, songs) = fetch_netease_songs(&client, &query).await;
+    if !ok || songs.is_empty() {
+        return (ok, None);
     }
 
-    // Standard synced LRC + optional bilingual translation/romanization
-    if let Some(raw_lrc) = resp.lrc.and_then(|l| l.lyric) {
-        if has_lrc_timestamps(&raw_lrc) {
-            let secondary_lrc = choose_secondary_lrc(&raw_lrc, tlyric, romalrc);
-            return (
-                true,
-                Some(MatchedLyrics {
-                    raw_lrc,
-                    duration: song_dur,
-                    provider: "netease".to_string(),
-                    is_plain: false,
-                    format: LyricFormat::Lrc,
-                    secondary_lrc,
-                    is_reference_fallback: version_mismatch,
-                    matched_duration: matched_dur,
-                }),
-            );
+    // Score and rank top 3 matching candidates (never abandon on #1 if #1 has no lyrics or wrong language!)
+    let mut ranked: Vec<(NeSong, f64, f64, Option<f64>, String)> = songs
+        .into_iter()
+        .filter_map(|s| {
+            let t_sim = best_netease_title_sim(&title, &s);
+            let a_names = s
+                .artists
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let a_sim = if artist.is_empty() {
+                None
+            } else {
+                Some(token_similarity(&artist, &a_names))
+            };
+            let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
+            let cand_label = format!("{} {album_name}", s.name);
+            let d_sec = s.duration / 1000.0;
+            let cand_dur = if d_sec > 5.0 { Some(d_sec) } else { None };
+            let pre_score = score_lyric_candidate(
+                t_sim,
+                a_sim,
+                artist_trusted,
+                cand_dur,
+                target_dur,
+                &cand_label,
+                "",
+                &query_tags,
+                expected_lang,
+                &expected_iso_lang,
+            )?;
+            Some((s, pre_score, t_sim, a_sim, a_names))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (song, _pre, t_sim, a_sim, a_names) in ranked.into_iter().take(3) {
+        let Some(resp) = fetch_netease_lyric_resp(&client, song.id).await else {
+            continue;
+        };
+        let tlyric = resp.tlyric.and_then(|t| t.lyric).filter(|s| has_lrc_timestamps(s));
+        let romalrc = resp.romalrc.and_then(|r| r.lyric).filter(|s| has_lrc_timestamps(s));
+        let raw_song_dur = song.duration / 1000.0;
+        let matched_dur = if raw_song_dur > 5.0 {
+            Some(raw_song_dur)
+        } else {
+            None
+        };
+        let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
+        let album_name = song.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
+        let cand_label = format!("{} {album_name}", song.name);
+        let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
+
+        // Prefer YRC word-level karaoke when available AND passes language guard
+        if let Some(yrc_raw) = resp.yrc.and_then(|y| y.lyric) {
+            if detect_lyric_format(&yrc_raw) == LyricFormat::Yrc {
+                if let Some(final_score) = score_lyric_candidate(
+                    t_sim,
+                    a_sim,
+                    artist_trusted,
+                    matched_dur,
+                    target_dur,
+                    &cand_label,
+                    &yrc_raw,
+                    &query_tags,
+                    expected_lang,
+                    &expected_iso_lang,
+                ) {
+                    let secondary_lrc = choose_secondary_lrc(&yrc_raw, tlyric, romalrc);
+                    return (
+                        true,
+                        Some(MatchedLyrics {
+                            raw_lrc: yrc_raw,
+                            duration: song_dur,
+                            provider: "netease_yrc".to_string(),
+                            is_plain: false,
+                            format: LyricFormat::Yrc,
+                            secondary_lrc,
+                            is_reference_fallback: version_mismatch,
+                            matched_duration: matched_dur,
+                            matched_title: song.name,
+                            matched_artist: a_names,
+                            match_score: final_score,
+                            title_sim: t_sim,
+                            artist_sim: a_sim.unwrap_or(0.0),
+                            ..Default::default()
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Standard synced LRC + language validation
+        if let Some(raw_lrc) = resp.lrc.and_then(|l| l.lyric) {
+            if has_lrc_timestamps(&raw_lrc) {
+                if let Some(final_score) = score_lyric_candidate(
+                    t_sim,
+                    a_sim,
+                    artist_trusted,
+                    matched_dur,
+                    target_dur,
+                    &cand_label,
+                    &raw_lrc,
+                    &query_tags,
+                    expected_lang,
+                    &expected_iso_lang,
+                ) {
+                    let secondary_lrc = choose_secondary_lrc(&raw_lrc, tlyric, romalrc);
+                    return (
+                        true,
+                        Some(MatchedLyrics {
+                            raw_lrc,
+                            duration: song_dur,
+                            provider: "netease".to_string(),
+                            is_plain: false,
+                            format: LyricFormat::Lrc,
+                            secondary_lrc,
+                            is_reference_fallback: version_mismatch,
+                            matched_duration: matched_dur,
+                            matched_title: song.name,
+                            matched_artist: a_names,
+                            match_score: final_score,
+                            title_sim: t_sim,
+                            artist_sim: a_sim.unwrap_or(0.0),
+                            ..Default::default()
+                        }),
+                    );
+                }
+            }
         }
     }
 

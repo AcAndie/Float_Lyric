@@ -1,8 +1,10 @@
 pub mod amll;
 pub mod kugou;
 pub mod lrclib;
+pub mod metadata;
 pub mod netease;
 pub mod qqmusic;
+pub mod resolver;
 
 use crate::lrc::is_cjk_char;
 use serde::{Deserialize, Serialize};
@@ -59,7 +61,9 @@ pub struct SearchPlan {
     pub base_hyps: Vec<(String, String)>,
     /// Version-preserving hypotheses (e.g. `"Cắt Đôi Nỗi Sầu Vinahouse Remix"`) tried FIRST for remixes
     pub remix_hyps: Vec<(String, String)>,
+    #[allow(dead_code)]
     pub query_tags: HashSet<&'static str>,
+    #[allow(dead_code)]
     pub version_kind: VersionKind,
 }
 
@@ -209,9 +213,20 @@ pub fn token_similarity(a: &str, b: &str) -> f64 {
         return 0.0;
     }
     let jaccard = overlap / union;
+    let dice = (2.0 * overlap) / ((sa.len() + sb.len()) as f64);
+    let min_len = sa.len().min(sb.len()) as f64;
+    let max_len = sa.len().max(sb.len()) as f64;
+    let containment = overlap / min_len;
+
     if overlap >= 2.0 {
-        let dice = (2.0 * overlap) / ((sa.len() + sb.len()) as f64);
-        0.5 * (jaccard + dice)
+        let base = 0.5 * (jaccard + dice);
+        // Safe containment boost when a clean title is fully contained in a slightly longer subtitle
+        // (e.g. "Nơi Này Có Anh" inside "Nơi Này Có Anh (Single Version)"), guarded by length ratio
+        if containment >= 0.99 && max_len <= min_len * 2.5 {
+            base.max(0.55 * dice + 0.45 * containment)
+        } else {
+            base
+        }
     } else {
         jaccard
     }
@@ -446,11 +461,113 @@ fn find_ascii_case_insensitive(
     None
 }
 
+fn strip_leading_notification_count(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('(') {
+        if let Some(close) = rest.find(')') {
+            let inside = &rest[..close];
+            if !inside.is_empty() && inside.len() <= 4 && inside.bytes().all(|b| b.is_ascii_digit())
+            {
+                return rest[close + 1..].trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+fn strip_hashtags_and_decorative_symbols(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if word.starts_with('#') && word.len() > 1 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            // Strip decorative music/fire emojis while keeping all real scripts & punctuation
+            let u = ch as u32;
+            let is_emoji = (0x1F300..=0x1FAFF).contains(&u)
+                || (0x2600..=0x27BF).contains(&u)
+                || matches!(ch, '►' | '▶' | '▪' | '▫' | '●' | '•' | '★' | '☆');
+            if is_emoji {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts quoted/book-bracketed song titles common in J-Pop/C-Pop/V-Pop uploads:
+/// e.g. `YOASOBI「アイドル」 Official MV` -> `("アイドル", "YOASOBI")`,
+/// `周杰伦《晴天》MV` -> `("晴天", "周杰伦")`,
+/// `Sơn Tùng M-TP "Lạc Trôi"` -> `("Lạc Trôi", "Sơn Tùng M-TP")`.
+fn extract_quoted_title_pair(raw: &str) -> Option<(String, String)> {
+    for (open, close) in [('「', '」'), ('『', '』'), ('《', '》')] {
+        if let Some(start) = raw.find(open) {
+            let after_open = start + open.len_utf8();
+            if let Some(rel_end) = raw[after_open..].find(close) {
+                let inner = raw[after_open..after_open + rel_end].trim();
+                let before = raw[..start].trim();
+                let after = raw[after_open + rel_end + close.len_utf8()..].trim();
+                let clean_inner = clean_single_text(inner);
+                if clean_inner.chars().count() >= 2 && !metadata::is_pure_noise_segment(&clean_inner)
+                {
+                    let clean_before = clean_single_text(before);
+                    let clean_after = clean_single_text(after);
+                    let outer = if !clean_before.is_empty() && !metadata::is_pure_noise_segment(&clean_before) {
+                        clean_before
+                    } else if !clean_after.is_empty() && !metadata::is_pure_noise_segment(&clean_after) {
+                        clean_after
+                    } else {
+                        String::new()
+                    };
+                    return Some((clean_inner, outer));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts non-noise alternate-script segments from inside `(...)` or `[...]`
+/// (e.g. `Idol (アイドル)` -> `アイドル`, `Đáp Án Của Bạn (你的答案)` -> `你的答案`).
+fn extract_alt_script_brackets(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let outer_has_cjk = metadata::has_cjk_or_kana_or_hangul(&strip_bracketed_segments(
+        &strip_bracketed_segments(raw, '(', ')'),
+        '[',
+        ']',
+    ));
+    for seg in extract_bracket_segments(raw) {
+        if seg.chars().count() < 2 || seg.chars().count() > 64 {
+            continue;
+        }
+        if !detect_version_tags(&seg).is_empty() || metadata::is_pure_noise_segment(&seg) {
+            continue;
+        }
+        let seg_has_cjk = metadata::has_cjk_or_kana_or_hangul(&seg);
+        if seg_has_cjk && !outer_has_cjk {
+            let cleaned = clean_single_text(&seg);
+            if !cleaned.is_empty() && !out.contains(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+    }
+    out
+}
+
 pub fn clean_single_text(raw: &str) -> String {
-    let mut s = strip_bracketed_segments(raw, '[', ']');
+    let trimmed = strip_leading_notification_count(raw);
+    let mut s = strip_hashtags_and_decorative_symbols(trimmed);
+    s = strip_bracketed_segments(&s, '[', ']');
     s = strip_bracketed_segments(&s, '【', '】');
-    s = strip_bracketed_segments(&s, '「', '」');
     s = strip_bracketed_segments(&s, '(', ')');
+    // Unwrap CJK/quote title brackets rather than deleting their contents!
+    s = s
+        .replace(['「', '」', '『', '』', '《', '》', '"', '“', '”'], " ");
 
     for (noise, word_end) in [
         ("official music video", true),
@@ -466,6 +583,10 @@ pub fn clean_single_text(raw: &str) -> String {
         (" mv", true),
         (" lyrics", true),
         (" lyric", true),
+        (" vietsub", true),
+        (" engsub", true),
+        (" pinyin", true),
+        (" karaoke", true),
         (" 4k", true),
         (" hd", true),
         (" hq", true),
@@ -475,13 +596,89 @@ pub fn clean_single_text(raw: &str) -> String {
         }
     }
 
-    for ft in [" feat.", " feat ", " ft.", " ft "] {
+    for ft in [" feat.", " feat ", " ft.", " ft ", " prod.", " prod "] {
         if let Some(pos) = find_ascii_case_insensitive(&s, ft, false) {
             s.truncate(pos);
         }
     }
 
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | '|' | '｜' | '/' | ':' | '·' | ','))
+        .trim()
+        .to_string()
+}
+
+/// Detects generic YouTube lyric/re-upload/compilation channels whose channel name should NOT be
+/// treated as the real song artist (e.g. `7clouds`, `Unique Vibes`, `Nhạc Chill`, `Vietsub`).
+pub fn is_likely_reup_channel(raw_artist: &str) -> bool {
+    let folded = strip_vietnamese_diacritics(raw_artist);
+    let norm = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() {
+        return true;
+    }
+    let exact_reup = [
+        "youtube",
+        "youtube music",
+        "soundcloud",
+        "unknown",
+        "chrome",
+        "edge",
+        "spotify",
+        "7clouds",
+        "unique vibes",
+        "syrebralvibes",
+        "cassiopeia",
+        "latin hype",
+        "latinhype",
+        "vibe music",
+        "cloudx music",
+        "royal bass",
+        "1 9 6 7",
+        "1967",
+        "lofi girl",
+        "chilledcow",
+        "the vibe guide",
+        "chill tracks",
+        "proximity",
+        "trap nation",
+        "chill nation",
+        "nightblue music",
+        "mrsuicidesheep",
+        "xkitsune",
+    ];
+    if exact_reup.contains(&norm.as_str()) {
+        return true;
+    }
+
+    let padded = format!(" {norm} ");
+    let reup_phrases = [
+        " lyrics ",
+        " lyric ",
+        " vietsub ",
+        " engsub ",
+        " nhac tre ",
+        " nhac hoa ",
+        " nhac trung ",
+        " nhac chill ",
+        " nhac buon ",
+        " nhac hay ",
+        " kenh nhac ",
+        " loi bai hat ",
+        " douyin ",
+        " tiktok ",
+        " lofi ",
+        " chill ",
+        " nonstop ",
+        " vinahouse ",
+        " karaoke ",
+        " top music ",
+        " vibe ",
+        " vibes ",
+        " daily music ",
+        " sub team ",
+    ];
+    reup_phrases.iter().any(|p| padded.contains(p))
 }
 
 pub fn clean_artist_text(raw_artist: &str) -> String {
@@ -505,25 +702,43 @@ pub fn clean_artist_text(raw_artist: &str) -> String {
         }
     }
     let cleaned = artist.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = cleaned.to_lowercase();
-    if matches!(
-        lower.as_str(),
-        "youtube" | "youtube music" | "soundcloud" | "unknown" | "chrome" | "edge" | "spotify"
-    ) {
+    if is_likely_reup_channel(&cleaned) {
         String::new()
     } else {
         cleaned
     }
 }
 
-/// Generates ordered `(title, artist)` query hypotheses handling BOTH Western ("Artist - Title"),
-/// Vietnamese YouTube ("Tên Bài - Ca Sĩ"), and pipe ("Tên Bài | Ca Sĩ") formats.
+/// Splits a string on a list of multi-char delimiters, dropping pure-noise chunks (like `Official MV`, `4K`, `Vietsub`).
+fn split_meaningful_segments(raw: &str, delimiters: &[&str]) -> Vec<String> {
+    let mut parts: Vec<String> = vec![raw.to_string()];
+    for &delim in delimiters {
+        let mut next = Vec::new();
+        for p in parts {
+            for piece in p.split(delim) {
+                next.push(piece.to_string());
+            }
+        }
+        parts = next;
+    }
+    parts
+        .into_iter()
+        .map(|p| clean_single_text(&p))
+        .filter(|p| !p.is_empty() && !metadata::is_pure_noise_segment(p))
+        .collect()
+}
+
+/// Generates ordered `(title, artist)` query hypotheses handling:
+/// - Western (`Artist - Title`) & Vietnamese (`Tên Bài - Ca Sĩ`)
+/// - Vietnamese MV pipes (`Sơn Tùng M-TP | CHÚNG TA CỦA HIỆN TẠI | OFFICIAL MV`)
+/// - Japanese/Chinese book brackets (`YOASOBI「アイドル」`, `周杰伦《晴天》`)
+/// - Slash format (`夜に駆ける / YOASOBI`), multi-dash titles, embedded alt-script brackets, and re-up channels!
 pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(String, String)> {
     let mut hyps: Vec<(String, String)> = Vec::new();
     let mut push_unique = |t: String, a: String| {
         let tt = t.trim().to_string();
         let aa = a.trim().to_string();
-        if tt.is_empty() {
+        if tt.is_empty() || metadata::is_pure_noise_segment(&tt) {
             return;
         }
         let key = format!(
@@ -542,27 +757,50 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         }
     };
 
+    let raw_trimmed = strip_leading_notification_count(raw_title);
     let clean_channel = clean_artist_text(raw_artist);
+    let alt_script_titles = extract_alt_script_brackets(raw_trimmed);
 
-    let mut pipe_parts = raw_title.split(['|', '｜']);
-    let main_part = pipe_parts.next().unwrap_or(raw_title);
-    let pipe_tail = pipe_parts.next().map(clean_single_text).unwrap_or_default();
-
-    let cleaned_main = clean_single_text(main_part);
-
-    let mut dash_pair: Option<(String, String)> = None;
-    for sep in [" - ", " – ", " — "] {
-        if let Some((l, r)) = cleaned_main.split_once(sep) {
-            let left = clean_single_text(l);
-            let right = clean_single_text(r);
-            if !left.is_empty() && !right.is_empty() {
-                dash_pair = Some((left, right));
-                break;
-            }
-        }
+    // 1. Japanese / Chinese book-bracket format: `YOASOBI「アイドル」 Official MV` / `周杰伦《晴天》`
+    if let Some((quoted_title, outer_artist)) = extract_quoted_title_pair(raw_trimmed) {
+        let chosen_artist = if !outer_artist.is_empty() {
+            outer_artist
+        } else {
+            clean_channel.clone()
+        };
+        push_unique(quoted_title.clone(), chosen_artist);
+        push_unique(quoted_title, String::new());
     }
 
-    if let Some((left, right)) = dash_pair {
+    // 2. Pipe-separated segments (`Artist | TITLE | OFFICIAL MV` or `Title | Artist`)
+    let raw_pipe_parts: Vec<&str> = raw_trimmed.split(['|', '｜']).collect();
+    let meaningful_pipes: Vec<String> = raw_pipe_parts
+        .iter()
+        .map(|p| clean_single_text(p))
+        .filter(|p| !p.is_empty() && !metadata::is_pure_noise_segment(p))
+        .collect();
+
+    let mut handled_pair = false;
+
+    // Check if the FIRST meaningful pipe segment itself has a dash pair (e.g. `Artist - Title | 4K`)
+    let primary_segment = meaningful_pipes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| clean_single_text(raw_trimmed));
+
+    let dash_parts = split_meaningful_segments(
+        raw_pipe_parts
+            .iter()
+            .find(|p| !clean_single_text(p).is_empty() && !metadata::is_pure_noise_segment(&clean_single_text(p)))
+            .copied()
+            .unwrap_or(raw_trimmed),
+        &[" - ", " – ", " — "],
+    );
+
+    if dash_parts.len() >= 2 {
+        handled_pair = true;
+        let left = dash_parts[0].clone();
+        let right = dash_parts[1].clone();
         let sim_left = if clean_channel.is_empty() {
             0.0
         } else {
@@ -575,28 +813,112 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         };
 
         if sim_left > sim_right + 0.05 {
+            // Left matches channel -> `Artist - Title`
             push_unique(right.clone(), left.clone());
+            for alt in &alt_script_titles {
+                push_unique(alt.clone(), left.clone());
+            }
+            push_unique(left.clone(), right.clone());
+        } else if sim_right > sim_left + 0.05 {
+            // Right matches channel -> `Title - Artist`
+            push_unique(left.clone(), right.clone());
+            for alt in &alt_script_titles {
+                push_unique(alt.clone(), right.clone());
+            }
+            push_unique(right.clone(), left.clone());
+        } else {
+            // Channel didn't match either side (e.g. re-up channel `7clouds` / `Nhạc Chill`).
+            // Emit BOTH orientations cleanly and let Catalog/Provider scoring verify!
+            // Heuristic: if left has CJK/Vietnamese-only markers vs pure ASCII, still keep left-first
+            // for Vietnamese default while ensuring right-first is immediately second hypothesis.
+            push_unique(left.clone(), right.clone());
+            push_unique(right.clone(), left.clone());
+            for alt in &alt_script_titles {
+                push_unique(alt.clone(), right.clone());
+                push_unique(alt.clone(), left.clone());
+            }
+        }
+        push_unique(left, String::new());
+        push_unique(right, String::new());
+    } else if meaningful_pipes.len() >= 2 {
+        // Pipe pair: e.g. `Sơn Tùng M-TP | CHÚNG TA CỦA HIỆN TẠI | OFFICIAL MV` OR `LẦN CUỐI | Ngọt`
+        handled_pair = true;
+        let left = meaningful_pipes[0].clone();
+        let right = meaningful_pipes[1].clone();
+        let sim_left = if clean_channel.is_empty() {
+            0.0
+        } else {
+            token_similarity(&clean_channel, &left)
+        };
+        let sim_right = if clean_channel.is_empty() {
+            0.0
+        } else {
+            token_similarity(&clean_channel, &right)
+        };
+
+        if sim_left > sim_right + 0.05 {
+            // `Artist | SONG TITLE` (extremely common in V-Pop MVs!)
+            push_unique(right.clone(), left.clone());
+            for alt in &alt_script_titles {
+                push_unique(alt.clone(), left.clone());
+            }
             push_unique(left.clone(), right.clone());
         } else {
+            // `SONG TITLE | Artist` (e.g. `LẦN CUỐI | Ngọt`)
             push_unique(left.clone(), right.clone());
+            for alt in &alt_script_titles {
+                push_unique(alt.clone(), right.clone());
+            }
             push_unique(right.clone(), left.clone());
         }
         push_unique(left, String::new());
         push_unique(right, String::new());
     } else {
+        // Check slash format: `夜に駆ける / YOASOBI` or `Artist / Title`
+        let slash_parts = split_meaningful_segments(raw_trimmed, &[" / ", " ／ "]);
+        if slash_parts.len() >= 2 {
+            handled_pair = true;
+            let left = slash_parts[0].clone();
+            let right = slash_parts[1].clone();
+            let sim_left = if clean_channel.is_empty() {
+                0.0
+            } else {
+                token_similarity(&clean_channel, &left)
+            };
+            let sim_right = if clean_channel.is_empty() {
+                0.0
+            } else {
+                token_similarity(&clean_channel, &right)
+            };
+            if sim_left > sim_right + 0.05 {
+                push_unique(right.clone(), left.clone());
+                push_unique(left.clone(), right.clone());
+            } else {
+                push_unique(left.clone(), right.clone());
+                push_unique(right.clone(), left.clone());
+            }
+            push_unique(left, String::new());
+            push_unique(right, String::new());
+        }
+    }
+
+    if !handled_pair {
+        for alt in &alt_script_titles {
+            if !clean_channel.is_empty() {
+                push_unique(alt.clone(), clean_channel.clone());
+            }
+            push_unique(alt.clone(), String::new());
+        }
         if !clean_channel.is_empty() {
-            push_unique(cleaned_main.clone(), clean_channel.clone());
+            push_unique(primary_segment.clone(), clean_channel.clone());
         }
-        if !pipe_tail.is_empty() && pipe_tail.split_whitespace().count() <= 4 {
-            push_unique(cleaned_main.clone(), pipe_tail);
-        }
-        push_unique(cleaned_main, String::new());
+        push_unique(primary_segment, String::new());
     }
 
     drop(push_unique);
 
     if hyps.is_empty() {
-        let fallback = raw_title.trim().to_string();
+        let fallback = raw_trimmed.trim().to_string();
         if !fallback.is_empty() {
             hyps.push((fallback, clean_channel));
         }
@@ -724,5 +1046,5 @@ pub fn track_offset_key(sig: &str, duration: f64) -> String {
 }
 
 pub fn track_cache_key(sig: &str, duration: f64, pcfg: ProviderConfig) -> String {
-    format!("{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
+    format!("v2|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
 }

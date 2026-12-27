@@ -12,6 +12,74 @@ use windows::Win32::System::Registry::{
 };
 
 const MAX_TRACK_OFFSETS: usize = 500;
+const MAX_QUERY_OVERRIDES: usize = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    #[default]
+    Disabled,
+    Gemini,
+    OpenAiCompatible,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiConfig {
+    pub provider: AiProvider,
+    pub api_key: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiProvider::Disabled,
+            api_key: String::new(),
+            model: "gemini-2.5-flash-lite".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+        }
+    }
+}
+
+pub fn is_local_ai_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://[::1]")
+}
+
+impl AiConfig {
+    pub fn is_ready(&self) -> bool {
+        match self.provider {
+            AiProvider::Disabled => false,
+            AiProvider::Gemini => !self.api_key.trim().is_empty(),
+            AiProvider::OpenAiCompatible => {
+                !self.base_url.trim().is_empty()
+                    && (!self.api_key.trim().is_empty() || is_local_ai_url(&self.base_url))
+            }
+        }
+    }
+
+    pub fn effective_model(&self) -> String {
+        let trimmed = self.model.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        match self.provider {
+            AiProvider::Gemini => "gemini-2.5-flash-lite".to_string(),
+            AiProvider::OpenAiCompatible => {
+                if is_local_ai_url(&self.base_url) {
+                    "qwen2.5:3b".to_string()
+                } else {
+                    "gpt-4o-mini".to_string()
+                }
+            }
+            AiProvider::Disabled => String::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +197,14 @@ pub struct AppConfig {
     pub smtc_pinned_app: Option<String>,
     /// SMTC SourceAppUserModelIds ignored by user
     pub smtc_blocked_apps: Vec<String>,
+    /// Optional AI song identification & provider router settings (Disabled by default)
+    pub ai_provider: AiProvider,
+    pub ai_api_key: String,
+    pub ai_model: String,
+    pub ai_base_url: String,
+    /// Persistent user-corrected `(title, artist)` query overrides keyed by raw track/video key
+    pub track_query_overrides: HashMap<String, (String, String)>,
+    pub track_query_override_order: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -167,6 +243,12 @@ impl Default for AppConfig {
             track_time_map_order: Vec::new(),
             smtc_pinned_app: None,
             smtc_blocked_apps: Vec::new(),
+            ai_provider: AiProvider::Disabled,
+            ai_api_key: String::new(),
+            ai_model: "gemini-2.5-flash-lite".to_string(),
+            ai_base_url: "https://api.openai.com/v1".to_string(),
+            track_query_overrides: HashMap::new(),
+            track_query_override_order: Vec::new(),
         }
     }
 }
@@ -202,6 +284,52 @@ impl AppConfig {
             enable_qqmusic: self.enable_qqmusic,
             enable_kugou: self.enable_kugou,
         }
+    }
+
+    pub fn ai_config(&self) -> AiConfig {
+        AiConfig {
+            provider: self.ai_provider,
+            api_key: self.ai_api_key.clone(),
+            model: self.ai_model.clone(),
+            base_url: self.ai_base_url.clone(),
+        }
+    }
+
+    pub fn get_track_query_override(&self, key: &str) -> Option<(String, String)> {
+        if key.is_empty() {
+            return None;
+        }
+        self.track_query_overrides.get(key).cloned()
+    }
+
+    pub fn set_track_query_override(&mut self, key: &str, title: String, artist: String) {
+        let k = key.trim();
+        let t = title.trim().to_string();
+        let a = artist.trim().to_string();
+        if k.is_empty() || t.is_empty() {
+            return;
+        }
+        self.track_query_override_order.retain(|x| x != k);
+        self.track_query_overrides.insert(k.to_string(), (t, a));
+        self.track_query_override_order.push(k.to_string());
+        while self.track_query_overrides.len() > MAX_QUERY_OVERRIDES {
+            if let Some(oldest) = self.track_query_override_order.first().cloned() {
+                self.track_query_override_order.remove(0);
+                self.track_query_overrides.remove(&oldest);
+            } else if let Some(first_k) = self.track_query_overrides.keys().next().cloned() {
+                self.track_query_overrides.remove(&first_k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn clear_track_query_override(&mut self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        self.track_query_overrides.remove(key);
+        self.track_query_override_order.retain(|x| x != key);
     }
 
     pub fn get_track_offset(&self, sig: &str, duration: f64) -> i32 {
@@ -310,6 +438,12 @@ pub fn overrides_dir() -> PathBuf {
     dir
 }
 
+pub fn resolve_cache_dir() -> PathBuf {
+    let dir = app_data_dir().join("resolve_cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn load_config() -> AppConfig {
     let path = app_data_dir().join("native_config.json");
     if let Ok(raw) = fs::read_to_string(path) {
@@ -320,6 +454,10 @@ pub fn load_config() -> AppConfig {
             }
             if cfg.track_time_map_order.is_empty() && !cfg.track_time_maps.is_empty() {
                 cfg.track_time_map_order = cfg.track_time_maps.keys().cloned().collect();
+            }
+            if cfg.track_query_override_order.is_empty() && !cfg.track_query_overrides.is_empty() {
+                cfg.track_query_override_order =
+                    cfg.track_query_overrides.keys().cloned().collect();
             }
             return cfg;
         }

@@ -1,7 +1,8 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{is_version_mismatch, token_similarity, version_tag_penalty};
+use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
+use crate::providers::{is_version_mismatch, token_similarity};
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -49,20 +50,29 @@ pub fn decrypt_kugou_krc_bytes(krc_bytes: &[u8]) -> Option<String> {
     Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
-/// Searches Kugou Music over HTTPS, prioritizing word-level **KRC** (`krc1` + XOR + zlib
-/// with embedded `[language:]` translations), and falling back cleanly to line-level LRC.
+/// Searches Kugou Music over HTTPS (probing top 3 scored candidates + language validation),
+/// prioritizing word-level **KRC** and falling back cleanly to line-level LRC.
+#[allow(clippy::too_many_arguments)]
 pub async fn search(
     client: reqwest::Client,
     title: String,
     artist: String,
+    query_override: Option<String>,
     target_dur: Option<f64>,
     query_tags: HashSet<&'static str>,
+    artist_trusted: bool,
+    expected_lang: ScriptLang,
+    expected_iso_lang: String,
 ) -> (bool, Option<MatchedLyrics>) {
-    let keyword = if artist.is_empty() {
-        title.clone()
-    } else {
-        format!("{artist} - {title}")
-    };
+    let keyword = query_override
+        .filter(|q| !q.trim().is_empty())
+        .unwrap_or_else(|| {
+            if artist.is_empty() {
+                title.clone()
+            } else {
+                format!("{artist} - {title}")
+            }
+        });
     let dur_ms = (target_dur.unwrap_or(180.0) * 1000.0).round() as i64;
 
     let search_res = match client
@@ -90,134 +100,176 @@ pub async fn search(
     let Ok(parsed) = search_res.json::<KgSearchResp>().await else {
         return (true, None);
     };
-    let Some(best) = parsed
+
+    let mut ranked: Vec<(KgCandidate, f64, f64, Option<f64>)> = parsed
         .candidates
         .into_iter()
-        .filter(|c| {
-            !c.id.is_empty()
-                && !c.accesskey.is_empty()
-                && token_similarity(&title, &c.song) >= 0.42
-        })
-        .max_by(|a, b| {
-            let sc = |c: &KgCandidate| -> f64 {
-                let mut score = token_similarity(&title, &c.song) * 600.0;
-                if !artist.is_empty() {
-                    score += token_similarity(&artist, &c.singer) * 320.0;
-                }
-                if let Some(td) = target_dur {
-                    let d_sec = c.duration / 1000.0;
-                    if d_sec > 5.0 {
-                        score -= ((d_sec - td).abs() * 10.0).min(240.0);
-                    }
-                }
-                score -= version_tag_penalty(&c.song, &query_tags);
-                score
+        .filter(|c| !c.id.is_empty() && !c.accesskey.is_empty())
+        .filter_map(|c| {
+            let t_sim = token_similarity(&title, &c.song);
+            let a_sim = if artist.is_empty() {
+                None
+            } else {
+                Some(token_similarity(&artist, &c.singer))
             };
-            sc(a)
-                .partial_cmp(&sc(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let d_sec = c.duration / 1000.0;
+            let cand_dur = if d_sec > 5.0 { Some(d_sec) } else { None };
+            let pre_score = score_lyric_candidate(
+                t_sim,
+                a_sim,
+                artist_trusted,
+                cand_dur,
+                target_dur,
+                &c.song,
+                "",
+                &query_tags,
+                expected_lang,
+                &expected_iso_lang,
+            )?;
+            Some((c, pre_score, t_sim, a_sim))
         })
-    else {
-        return (true, None);
-    };
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let raw_dur = best.duration / 1000.0;
-    let matched_dur = if raw_dur > 5.0 { Some(raw_dur) } else { None };
-    let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
-    let version_mismatch = is_version_mismatch(&best.song, &query_tags);
+    for (best, _pre, t_sim, a_sim) in ranked.into_iter().take(3) {
+        let raw_dur = best.duration / 1000.0;
+        let matched_dur = if raw_dur > 5.0 { Some(raw_dur) } else { None };
+        let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
+        let version_mismatch = is_version_mismatch(&best.song, &query_tags);
 
-    // 1. Try word-level KRC (`fmt=krc`, decrypted via XOR + miniz_oxide zlib)
-    if let Ok(dl_res) = client
-        .get("https://lyrics.kugou.com/download")
-        .query(&[
-            ("ver", "1"),
-            ("client", "pc"),
-            ("id", best.id.as_str()),
-            ("accesskey", best.accesskey.as_str()),
-            ("fmt", "krc"),
-            ("charset", "utf8"),
-        ])
-        .send()
-        .await
-    {
-        if dl_res.status().is_success() {
-            if let Ok(dl_json) = dl_res.json::<KgDownloadResp>().await {
-                if let Some(b64) = dl_json.content {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                    {
-                        if let Some(krc_text) = decrypt_kugou_krc_bytes(&bytes) {
-                            if detect_lyric_format(&krc_text) == LyricFormat::Krc {
-                                return (
-                                    true,
-                                    Some(MatchedLyrics {
-                                        raw_lrc: krc_text,
-                                        duration: song_dur,
-                                        provider: "kugou_krc".to_string(),
-                                        is_plain: false,
-                                        format: LyricFormat::Krc,
-                                        secondary_lrc: None,
-                                        is_reference_fallback: version_mismatch,
-                                        matched_duration: matched_dur,
-                                    }),
-                                );
+        // 1. Try word-level KRC (`fmt=krc`, decrypted via XOR + miniz_oxide zlib)
+        if let Ok(dl_res) = client
+            .get("https://lyrics.kugou.com/download")
+            .query(&[
+                ("ver", "1"),
+                ("client", "pc"),
+                ("id", best.id.as_str()),
+                ("accesskey", best.accesskey.as_str()),
+                ("fmt", "krc"),
+                ("charset", "utf8"),
+            ])
+            .send()
+            .await
+        {
+            if dl_res.status().is_success() {
+                if let Ok(dl_json) = dl_res.json::<KgDownloadResp>().await {
+                    if let Some(b64) = dl_json.content {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                        {
+                            if let Some(krc_text) = decrypt_kugou_krc_bytes(&bytes) {
+                                if detect_lyric_format(&krc_text) == LyricFormat::Krc {
+                                    if let Some(final_score) = score_lyric_candidate(
+                                        t_sim,
+                                        a_sim,
+                                        artist_trusted,
+                                        matched_dur,
+                                        target_dur,
+                                        &best.song,
+                                        &krc_text,
+                                        &query_tags,
+                                        expected_lang,
+                                        &expected_iso_lang,
+                                    ) {
+                                        return (
+                                            true,
+                                            Some(MatchedLyrics {
+                                                raw_lrc: krc_text,
+                                                duration: song_dur,
+                                                provider: "kugou_krc".to_string(),
+                                                is_plain: false,
+                                                format: LyricFormat::Krc,
+                                                secondary_lrc: None,
+                                                is_reference_fallback: version_mismatch,
+                                                matched_duration: matched_dur,
+                                                matched_title: best.song,
+                                                matched_artist: best.singer,
+                                                match_score: final_score,
+                                                title_sim: t_sim,
+                                                artist_sim: a_sim.unwrap_or(0.0),
+                                                ..Default::default()
+                                            }),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+
+        // 2. Graceful fallback to line-level LRC (`fmt=lrc`)
+        let Ok(dl_res) = client
+            .get("https://lyrics.kugou.com/download")
+            .query(&[
+                ("ver", "1"),
+                ("client", "pc"),
+                ("id", best.id.as_str()),
+                ("accesskey", best.accesskey.as_str()),
+                ("fmt", "lrc"),
+                ("charset", "utf8"),
+            ])
+            .send()
+            .await
+        else {
+            continue;
+        };
+
+        if !dl_res.status().is_success() {
+            continue;
+        }
+        let Ok(dl_json) = dl_res.json::<KgDownloadResp>().await else {
+            continue;
+        };
+        let Some(b64) = dl_json.content else {
+            continue;
+        };
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+            continue;
+        };
+        let Ok(raw_utf8) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let raw_lrc = raw_utf8.trim_start_matches('\u{feff}').to_string();
+        if !has_lrc_timestamps(&raw_lrc) {
+            continue;
+        }
+
+        if let Some(final_score) = score_lyric_candidate(
+            t_sim,
+            a_sim,
+            artist_trusted,
+            matched_dur,
+            target_dur,
+            &best.song,
+            &raw_lrc,
+            &query_tags,
+            expected_lang,
+            &expected_iso_lang,
+        ) {
+            return (
+                true,
+                Some(MatchedLyrics {
+                    raw_lrc,
+                    duration: song_dur,
+                    provider: "kugou".to_string(),
+                    is_plain: false,
+                    format: LyricFormat::Lrc,
+                    secondary_lrc: None,
+                    is_reference_fallback: version_mismatch,
+                    matched_duration: matched_dur,
+                    matched_title: best.song,
+                    matched_artist: best.singer,
+                    match_score: final_score,
+                    title_sim: t_sim,
+                    artist_sim: a_sim.unwrap_or(0.0),
+                    ..Default::default()
+                }),
+            );
+        }
     }
 
-    // 2. Graceful fallback to line-level LRC (`fmt=lrc`)
-    let Ok(dl_res) = client
-        .get("https://lyrics.kugou.com/download")
-        .query(&[
-            ("ver", "1"),
-            ("client", "pc"),
-            ("id", best.id.as_str()),
-            ("accesskey", best.accesskey.as_str()),
-            ("fmt", "lrc"),
-            ("charset", "utf8"),
-        ])
-        .send()
-        .await
-    else {
-        return (true, None);
-    };
-
-    if !dl_res.status().is_success() {
-        return (true, None);
-    }
-    let Ok(dl_json) = dl_res.json::<KgDownloadResp>().await else {
-        return (true, None);
-    };
-    let Some(b64) = dl_json.content else {
-        return (true, None);
-    };
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-        return (true, None);
-    };
-    let Ok(raw_utf8) = String::from_utf8(bytes) else {
-        return (true, None);
-    };
-    let raw_lrc = raw_utf8.trim_start_matches('\u{feff}').to_string();
-    if !has_lrc_timestamps(&raw_lrc) {
-        return (true, None);
-    }
-
-    (
-        true,
-        Some(MatchedLyrics {
-            raw_lrc,
-            duration: song_dur,
-            provider: "kugou".to_string(),
-            is_plain: false,
-            format: LyricFormat::Lrc,
-            secondary_lrc: None,
-            is_reference_fallback: version_mismatch,
-            matched_duration: matched_dur,
-        }),
-    )
+    (true, None)
 }
 
 #[cfg(test)]

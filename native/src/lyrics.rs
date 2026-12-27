@@ -1,10 +1,17 @@
-use crate::config::{cache_dir, fnv1a_hex, overrides_dir};
+use crate::bridge_http::{
+    AiModelsRequest, AiModelsResponse, AiTracklistRequest, AiTracklistResponse,
+};
+use crate::config::{cache_dir, fnv1a_hex, overrides_dir, AiConfig};
 use crate::lrc::{detect_lyric_format, LyricFormat};
 use crate::providers::amll::AmllProvider;
 use crate::providers::lrclib::{self, LrclibItem};
+use crate::providers::metadata::{
+    count_meaningful_lyric_lines, ProviderId, ResolvedTrack, ScriptLang, TrackContext,
+};
+use crate::providers::resolver;
 use crate::providers::{
-    generate_search_plan, is_version_mismatch, kugou, netease, qqmusic, track_cache_key,
-    track_offset_key, ProviderConfig, VersionKind,
+    is_version_mismatch, kugou, netease, qqmusic, track_cache_key, track_offset_key,
+    ProviderConfig, VersionKind,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,14 +21,14 @@ use tokio::task::JoinSet;
 
 pub use crate::providers::track_signature;
 
-const NEGATIVE_CACHE_TTL_SECS: i64 = 24 * 3600; // 24 hours
-const REFERENCE_FALLBACK_CACHE_TTL_SECS: i64 = 3 * 24 * 3600; // 3 days (check sooner if a real Remix LRC appears!)
+const NEGATIVE_CACHE_TTL_SECS: i64 = 30 * 60; // 30 minutes (short so transient failures recover quickly)
+const REFERENCE_FALLBACK_CACHE_TTL_SECS: i64 = 3 * 24 * 3600; // 3 days
 const PLAIN_CACHE_TTL_SECS: i64 = 7 * 24 * 3600; // 7 days
 const SYNCED_CACHE_TTL_SECS: i64 = 90 * 24 * 3600; // 90 days
-const PROGRESSIVE_GRACE_MS: u64 = 850;
-const TIER2_OVERALL_DEADLINE_MS: u64 = 4500;
+const PROGRESSIVE_GRACE_MS: u64 = 900;
+const TIER2_OVERALL_DEADLINE_MS: u64 = 4800;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchedLyrics {
     pub raw_lrc: String,
@@ -43,6 +50,46 @@ pub struct MatchedLyrics {
     /// Actual duration reported by the lyrics source itself (distinct from the playing media duration).
     #[serde(default)]
     pub matched_duration: Option<f64>,
+    /// Actual song title & artist returned by the matched lyrics source (displayed in Popup for transparency)
+    #[serde(default)]
+    pub matched_title: String,
+    #[serde(default)]
+    pub matched_artist: String,
+    /// Unified confidence score across providers (0..1150+)
+    #[serde(default)]
+    pub match_score: f64,
+    #[serde(default)]
+    pub title_sim: f64,
+    #[serde(default)]
+    pub artist_sim: f64,
+    /// Canonical identity resolved before/during lookup
+    #[serde(default)]
+    pub resolved_title: String,
+    #[serde(default)]
+    pub resolved_artist: String,
+    #[serde(default)]
+    pub resolved_source: String,
+    #[serde(default)]
+    pub resolved_providers: Vec<String>,
+    #[serde(default)]
+    pub resolved_keywords: Vec<String>,
+    #[serde(default)]
+    pub resolved_iso_lang: String,
+    #[serde(default)]
+    pub ai_reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MatchOutcome {
+    pub matched: Option<MatchedLyrics>,
+    pub resolved_title: String,
+    pub resolved_artist: String,
+    pub resolved_source: String,
+    pub resolved_providers: Vec<String>,
+    pub resolved_keywords: Vec<String>,
+    pub resolved_iso_lang: String,
+    pub ai_reason: String,
+    pub is_non_music: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,11 +99,13 @@ struct DiskCacheEntry {
     cached_at_unix: i64,
     #[serde(default)]
     not_found: bool,
+    #[serde(default)]
+    ai_tried: bool,
     matched: Option<MatchedLyrics>,
 }
 
 enum CacheLookup {
-    Hit(MatchedLyrics),
+    Hit(Box<MatchedLyrics>),
     NegativeHit,
     Miss,
 }
@@ -86,9 +135,11 @@ fn load_override_by_key(key: &str) -> Option<MatchedLyrics> {
         provider: "override".to_string(),
         is_plain: fmt == LyricFormat::Plain,
         format: fmt,
-        secondary_lrc: None,
-        is_reference_fallback: false,
-        matched_duration: None,
+        match_score: 2000.0,
+        title_sim: 1.0,
+        artist_sim: 1.0,
+        resolved_source: "Tệp .lrc cục bộ".to_string(),
+        ..Default::default()
     })
 }
 
@@ -133,9 +184,30 @@ pub fn clear_cached_entry(sig: &str, duration: f64, pcfg: ProviderConfig) {
     let _ = fs::remove_file(cache_dir().join(format!("{}.json", fnv1a_hex(sig))));
 }
 
-fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64) -> CacheLookup {
+/// Clears all disk cache variants for a track context: base signature, manual query override (`ov:`),
+/// and YouTube Content ID (`cid:`), so Refetch never falls back onto a stale variant key.
+pub fn clear_cached_entry_for_ctx(ctx: &TrackContext, duration: f64, pcfg: ProviderConfig) {
+    let base_sig = track_signature(&ctx.title, &ctx.artist);
+    if !base_sig.is_empty() {
+        clear_cached_entry(&base_sig, duration, pcfg);
+    }
+    if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
+        let ov_sig = format!("{base_sig}|ov:{}", track_signature(ov_t, ov_a));
+        clear_cached_entry(&ov_sig, duration, pcfg);
+    }
+    if let Some(ref ma) = ctx.music_attribution {
+        let cid_sig = format!("{base_sig}|cid:{}", track_signature(&ma.track, &ma.artist));
+        clear_cached_entry(&cid_sig, duration, pcfg);
+    }
+}
+
+fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64, ai_ready: bool) -> CacheLookup {
     let age = (now_secs - entry.cached_at_unix).max(0);
     if entry.not_found {
+        // If user newly enabled AI after an earlier non-AI negative cache hit, re-try with AI!
+        if ai_ready && !entry.ai_tried {
+            return CacheLookup::Miss;
+        }
         return if age < NEGATIVE_CACHE_TTL_SECS {
             CacheLookup::NegativeHit
         } else {
@@ -161,10 +233,10 @@ fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64) -> CacheLookup {
     if !item.provider.starts_with("cache") {
         item.provider = format!("cache:{}", item.provider);
     }
-    CacheLookup::Hit(item)
+    CacheLookup::Hit(Box::new(item))
 }
 
-fn load_cached(cache_key: &str) -> CacheLookup {
+fn load_cached(cache_key: &str, ai_ready: bool) -> CacheLookup {
     let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let Ok(raw) = fs::read_to_string(&path) else {
         return CacheLookup::Miss;
@@ -173,7 +245,7 @@ fn load_cached(cache_key: &str) -> CacheLookup {
 
     if let Ok(entry) = serde_json::from_str::<DiskCacheEntry>(&raw) {
         if entry.not_found || entry.matched.is_some() {
-            return evaluate_cache_entry(entry, now);
+            return evaluate_cache_entry(entry, now, ai_ready);
         }
     }
 
@@ -185,6 +257,7 @@ fn save_cached(cache_key: &str, matched: &MatchedLyrics) {
     let entry = DiskCacheEntry {
         cached_at_unix: now_unix_secs(),
         not_found: false,
+        ai_tried: false,
         matched: Some(matched.clone()),
     };
     if let Ok(json) = serde_json::to_string(&entry) {
@@ -192,11 +265,12 @@ fn save_cached(cache_key: &str, matched: &MatchedLyrics) {
     }
 }
 
-fn save_negative_cache(cache_key: &str) {
+fn save_negative_cache(cache_key: &str, ai_tried: bool) {
     let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let entry = DiskCacheEntry {
         cached_at_unix: now_unix_secs(),
         not_found: true,
+        ai_tried,
         matched: None,
     };
     if let Ok(json) = serde_json::to_string(&entry) {
@@ -229,6 +303,32 @@ fn is_word_level_format(fmt: LyricFormat) -> bool {
     matches!(fmt, LyricFormat::Ttml | LyricFormat::Yrc | LyricFormat::Krc)
 }
 
+fn provider_id_for_name(provider: &str) -> Option<ProviderId> {
+    let stripped = provider.strip_prefix("cache:").unwrap_or(provider);
+    ProviderId::from_str_loose(stripped)
+}
+
+fn provider_routing_bonus(provider: &str, priority: &[ProviderId]) -> f64 {
+    let Some(pid) = provider_id_for_name(provider) else {
+        return 0.0;
+    };
+    match priority.iter().position(|&p| p == pid) {
+        Some(0) => 90.0,
+        Some(1) => 45.0,
+        Some(2) => 15.0,
+        _ => 0.0,
+    }
+}
+
+fn format_quality_bonus(fmt: LyricFormat) -> f64 {
+    match fmt {
+        LyricFormat::Ttml => 140.0,
+        LyricFormat::Yrc => 120.0,
+        LyricFormat::Krc => 100.0,
+        LyricFormat::Lrc | LyricFormat::Plain => 0.0,
+    }
+}
+
 /// Checks if a secondary translation track has a compatible duration with the primary synced track
 /// so we never attach a 3:40 studio translation onto a 4:40 official MV with a 60s cinematic intro!
 fn compatible_secondary(
@@ -255,9 +355,16 @@ struct ProviderPool<'a> {
     query_tags: &'a std::collections::HashSet<&'static str>,
     target_dur: Option<f64>,
     duration: f64,
+    artist_trusted: bool,
+    expected_lang: ScriptLang,
+    expected_iso_lang: &'a str,
+    provider_priority: &'a [ProviderId],
     allow_reference_fallback: bool,
 }
 
+/// Unified Cross-Provider Arbiter:
+/// Ranks ALL eligible synced candidates using `effective_score = match_score + format_bonus + provider_routing_bonus + completeness_tiebreak`
+/// (with duration-mismatch guard for AMLL), so a high-confidence complete LRCLIB/QQ match ALWAYS beats a weak or truncated YRC/KRC!
 fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
     let ProviderPool {
         amll_res,
@@ -270,23 +377,41 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
         query_tags,
         target_dur,
         duration,
+        artist_trusted,
+        expected_lang,
+        expected_iso_lang,
+        provider_priority,
         allow_reference_fallback,
     } = pool;
-    let eligible = |m: &MatchedLyrics| -> bool { allow_reference_fallback || !m.is_reference_fallback };
+    let eligible =
+        |m: &MatchedLyrics| -> bool { allow_reference_fallback || !m.is_reference_fallback };
 
-    // Determine best duration-matched LRCLIB search candidate first (needed for AMLL duration arbitration)
     let best_lrclib_search = all_lrclib_candidates
         .iter()
         .filter_map(|it| {
-            lrclib::score_lrclib_item(it, all_hyps, query_tags, target_dur, true).map(|sc| {
+            lrclib::score_lrclib_item_detailed(
+                it,
+                all_hyps,
+                query_tags,
+                target_dur,
+                artist_trusted,
+                expected_lang,
+                expected_iso_lang,
+                true,
+            )
+            .map(|detail| {
                 let cand_label = format!("{} {}", it.track_name, it.album_name);
                 let is_ref = is_version_mismatch(&cand_label, query_tags);
-                (it, sc, is_ref)
+                (it, detail, is_ref)
             })
         })
         .filter(|(_, _, is_ref)| allow_reference_fallback || !is_ref)
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .and_then(|(best, _, is_ref)| {
+        .max_by(|a, b| {
+            a.1.score
+                .partial_cmp(&b.1.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .and_then(|(best, detail, is_ref)| {
             best.synced_lyrics.as_ref().map(|lrc| {
                 let md = if best.duration > 5.0 {
                     Some(best.duration)
@@ -302,6 +427,12 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
                     secondary_lrc: None,
                     is_reference_fallback: is_ref,
                     matched_duration: md,
+                    matched_title: best.track_name.clone(),
+                    matched_artist: best.artist_name.clone(),
+                    match_score: detail.score,
+                    title_sim: detail.title_sim,
+                    artist_sim: detail.artist_sim,
+                    ..Default::default()
                 }
             })
         });
@@ -319,61 +450,138 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
             .as_ref()
             .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0));
 
-    // Priority 1: True Word-Level Karaoke (AMLL TTML > NetEase YRC > Kugou KRC)
-    // Guard AMLL against severe duration mismatch (>18s, e.g. 5:00 MV vs 3:25 album TTML)
-    // when another provider has a tight duration match!
-    if let Some(ref amll_hit) = amll_res {
-        if eligible(amll_hit) {
-            let amll_dur_ok =
-                !has_tight_duration_lrc || duration_within(amll_hit.matched_duration, target_dur, 18.0);
-            if amll_dur_ok {
-                return Some(amll_hit.clone());
+    let ne_ref = ne_res.clone();
+    let qq_ref = qq_res.clone();
+
+    let mut candidates: Vec<MatchedLyrics> = Vec::new();
+    for opt in [amll_res, ex_res, best_lrclib_search, ne_res, qq_res, kg_res] {
+        if let Some(m) = opt.filter(eligible) {
+            candidates.push(m);
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let effective_score = |m: &MatchedLyrics| -> f64 {
+        let line_bonus = (count_meaningful_lyric_lines(&m.raw_lrc).min(45) as f64) * 1.5;
+        let mut sc = m.match_score
+            + format_quality_bonus(m.format)
+            + provider_routing_bonus(&m.provider, provider_priority)
+            + line_bonus;
+        // Guard AMLL against severe duration mismatch (>18s, e.g. 5:00 MV vs 3:25 album TTML)
+        // when another provider has a tight duration match!
+        if m.format == LyricFormat::Ttml
+            && has_tight_duration_lrc
+            && !duration_within(m.matched_duration, target_dur, 18.0)
+        {
+            sc -= 360.0;
+        }
+        // Slight preference for non-fallback over reference fallback when both are eligible
+        if m.is_reference_fallback {
+            sc -= 200.0;
+        }
+        sc
+    };
+
+    let mut winner = candidates
+        .into_iter()
+        .max_by(|a, b| {
+            effective_score(a)
+                .partial_cmp(&effective_score(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+
+    // Attach duration-checked bilingual secondary track to LRCLIB winners when available
+    if winner.secondary_lrc.is_none()
+        && (winner.provider == "lrclib_exact" || winner.provider == "lrclib_cleaned")
+    {
+        winner.secondary_lrc = compatible_secondary(ne_ref.as_ref(), winner.matched_duration)
+            .or_else(|| compatible_secondary(qq_ref.as_ref(), winner.matched_duration));
+    }
+
+    Some(winner)
+}
+
+fn annotate_resolved(mut m: MatchedLyrics, resolved: &ResolvedTrack) -> MatchedLyrics {
+    m.resolved_title = resolved.canonical_title.clone();
+    m.resolved_artist = resolved.canonical_artist.clone();
+    m.resolved_source = resolved.resolve_source.clone();
+    m.resolved_providers = resolved
+        .provider_priority
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    m.resolved_keywords = resolved.search_keywords.clone();
+    m.resolved_iso_lang = resolved.expected_iso_lang.clone();
+    m.ai_reason = resolved.ai_reason.clone();
+    m
+}
+
+/// Returns true ONLY when AI determined the video is non-music OR exclusively recommended YouTube CC.
+/// If `is_music == true` and AI returned e.g. `["youtube_cc", "lrclib"]`, online music providers still run!
+fn should_abort_online_search_for_youtube_cc(resolved: &ResolvedTrack) -> bool {
+    if resolved.is_non_music {
+        return true;
+    }
+    !resolved.provider_priority.is_empty()
+        && resolved
+            .provider_priority
+            .iter()
+            .all(|&p| p == ProviderId::YoutubeCc)
+}
+
+/// Builds a `ProviderConfig` restricted to a specific ordered subset of providers chosen by AI
+/// (respecting user's enabled toggles in `base`), plus its complement for Wave 2 safety fallback.
+fn split_ai_provider_waves(
+    base: ProviderConfig,
+    priority: &[ProviderId],
+) -> (ProviderConfig, ProviderConfig) {
+    let mut wave1 = ProviderConfig {
+        enable_amll: false,
+        enable_lrclib: false,
+        enable_netease: false,
+        enable_qqmusic: false,
+        enable_kugou: false,
+    };
+    let mut picked = 0usize;
+    for &pid in priority {
+        if picked >= 2 {
+            break;
+        }
+        match pid {
+            ProviderId::Amll if base.enable_amll => {
+                wave1.enable_amll = true;
+                picked += 1;
             }
+            ProviderId::Lrclib if base.enable_lrclib => {
+                wave1.enable_lrclib = true;
+                picked += 1;
+            }
+            ProviderId::Netease if base.enable_netease => {
+                wave1.enable_netease = true;
+                picked += 1;
+            }
+            ProviderId::QqMusic if base.enable_qqmusic => {
+                wave1.enable_qqmusic = true;
+                picked += 1;
+            }
+            ProviderId::Kugou if base.enable_kugou => {
+                wave1.enable_kugou = true;
+                picked += 1;
+            }
+            _ => {}
         }
     }
-    if let Some(ref ne) = ne_res {
-        if eligible(ne) && ne.format == LyricFormat::Yrc {
-            return Some(ne.clone());
-        }
-    }
-    if let Some(ref kg) = kg_res {
-        if eligible(kg) && kg.format == LyricFormat::Krc {
-            return Some(kg.clone());
-        }
-    }
-
-    // Priority 2: LRCLIB Exact & Scored Search (with duration-checked bilingual bonus)
-    if let Some(mut exact_hit) = ex_res.filter(eligible) {
-        if exact_hit.secondary_lrc.is_none() {
-            exact_hit.secondary_lrc = compatible_secondary(ne_res.as_ref(), exact_hit.matched_duration)
-                .or_else(|| compatible_secondary(qq_res.as_ref(), exact_hit.matched_duration));
-        }
-        return Some(exact_hit);
-    }
-
-    if let Some(mut cleaned_hit) = best_lrclib_search {
-        if cleaned_hit.secondary_lrc.is_none() {
-            cleaned_hit.secondary_lrc =
-                compatible_secondary(ne_res.as_ref(), cleaned_hit.matched_duration)
-                    .or_else(|| compatible_secondary(qq_res.as_ref(), cleaned_hit.matched_duration));
-        }
-        return Some(cleaned_hit);
-    }
-
-    // Priority 3: Line-level QQ Music / NetEase / Kugou, then deferred AMLL if nothing else matched
-    if let Some(qq) = qq_res.filter(eligible) {
-        return Some(qq);
-    }
-    if let Some(ne) = ne_res.filter(eligible) {
-        return Some(ne);
-    }
-    if let Some(kg) = kg_res.filter(eligible) {
-        return Some(kg);
-    }
-    if let Some(amll_hit) = amll_res.filter(eligible) {
-        return Some(amll_hit);
-    }
-    None
+    let wave2 = ProviderConfig {
+        enable_amll: base.enable_amll && !wave1.enable_amll,
+        enable_lrclib: base.enable_lrclib && !wave1.enable_lrclib,
+        enable_netease: base.enable_netease && !wave1.enable_netease,
+        enable_qqmusic: base.enable_qqmusic && !wave1.enable_qqmusic,
+        enable_kugou: base.enable_kugou && !wave1.enable_kugou,
+    };
+    (wave1, wave2)
 }
 
 impl LyricsFetcher {
@@ -407,61 +615,102 @@ impl LyricsFetcher {
         }
     }
 
-    /// Progressive-Race Multi-Provider Matcher (eliminates 7–14s tail-latency blocking!):
-    /// 0. User dropped/saved manual override (.lrc / .ttml / .yrc / .krc)
-    /// 1. Local disk cache keyed by `(sig, duration_bucket, provider_bitmask)`
-    /// 2. Progressive parallel fan-out via `JoinSet`:
-    ///    - Remix-aware: searches version-preserving hypotheses alongside base hypotheses
-    ///    - Immediate win on duration-verified Word-Level match (AMLL TTML / NetEase YRC / Kugou KRC)
-    ///    - 850ms grace window after first strong Line-Level match so a hung server never blocks lyrics!
-    ///    - 4.5s overall deadline on Tier 2
-    /// 3. Reversed-hypothesis fallback for Asian tracks if nothing synced found yet
-    /// 4. Reference-original fallback (for Remixes / Speed Up / Slowed with no dedicated Remix LRC)
-    /// 5. LRCLIB Plain Lyrics fallback
-    pub async fn match_track(
+    pub async fn extract_compilation_tracklist_with_ai(
         &self,
-        title: &str,
-        artist: &str,
-        album: &str,
-        duration: f64,
-        bypass_cache: bool,
-        pcfg: ProviderConfig,
-    ) -> Option<MatchedLyrics> {
-        let sig = track_signature(title, artist);
-        let cache_key = track_cache_key(&sig, duration, pcfg);
+        req: &AiTracklistRequest,
+        ai_cfg: &AiConfig,
+    ) -> AiTracklistResponse {
+        let client = self.http_client();
+        resolver::extract_tracklist_with_ai(&client, req, ai_cfg).await
+    }
 
-        // Tier 0: Permanent user manual override
-        if let Some(ov) = load_manual_override(&sig, duration) {
-            return Some(ov);
+    pub async fn list_ai_models(&self, req: &AiModelsRequest) -> AiModelsResponse {
+        let client = self.http_client();
+        resolver::list_ai_models(&client, req).await
+    }
+
+    /// Executes an AI-directed plan faithfully in 2 waves:
+    /// - Wave 1: queries ONLY the exact top 1-2 platforms AI picked, using AI's title/artist AND exact `search_keywords`!
+    /// - Wave 2: only runs on the remaining enabled platforms if Wave 1 didn't yield a strong synced match.
+    async fn run_planned_search(
+        &self,
+        client: &reqwest::Client,
+        resolved: &ResolvedTrack,
+        duration: f64,
+        pcfg: ProviderConfig,
+    ) -> (bool, Option<MatchedLyrics>) {
+        if !resolved.ai_directed || resolved.provider_priority.is_empty() {
+            return self.run_provider_race(client, resolved, duration, pcfg).await;
         }
 
-        // Tier 1: Local disk cache (duration + provider aware)
-        if !bypass_cache {
-            match load_cached(&cache_key) {
-                CacheLookup::Hit(cached) => return Some(cached),
-                CacheLookup::NegativeHit => return None,
-                CacheLookup::Miss => {}
+        let (wave1_cfg, wave2_cfg) = split_ai_provider_waves(pcfg, &resolved.provider_priority);
+        if wave1_cfg.bitmask() == 0 {
+            return self.run_provider_race(client, resolved, duration, pcfg).await;
+        }
+
+        let (ok1, hit1) = self
+            .run_provider_race(client, resolved, duration, wave1_cfg)
+            .await;
+        if let Some(ref m1) = hit1 {
+            if !m1.is_plain && m1.match_score >= 620.0 {
+                return (ok1, hit1);
             }
         }
 
-        let target_dur = if duration > 5.0 { Some(duration) } else { None };
-        let plan = generate_search_plan(title, artist);
-        let query_tags = plan.query_tags.clone();
-        let is_remix_query = plan.version_kind != VersionKind::Original;
+        if wave2_cfg.bitmask() == 0 {
+            return (ok1, hit1);
+        }
+
+        let (ok2, hit2) = self
+            .run_provider_race(client, resolved, duration, wave2_cfg)
+            .await;
+        let winner = match (hit1, hit2) {
+            (Some(a), Some(b)) => {
+                if (a.is_plain && !b.is_plain) || (a.is_plain == b.is_plain && b.match_score > a.match_score) {
+                    Some(b)
+                } else {
+                    Some(a)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        (ok1 || ok2, winner)
+    }
+
+    async fn run_provider_race(
+        &self,
+        client: &reqwest::Client,
+        resolved: &ResolvedTrack,
+        duration: f64,
+        pcfg: ProviderConfig,
+    ) -> (bool, Option<MatchedLyrics>) {
+        let target_dur = resolved
+            .canonical_duration
+            .filter(|&d| d > 5.0)
+            .or(if duration > 5.0 { Some(duration) } else { None });
+        let query_tags = resolved.query_tags.clone();
+        let is_remix_query = resolved.version_kind != VersionKind::Original;
+        let artist_trusted = resolved.artist_trusted;
+        let expected_lang = resolved.expected_lang;
+        let expected_iso_lang = resolved.expected_iso_lang.clone();
 
         // Combine version-preserving hypotheses first (if remix) followed by base hypotheses
         let mut all_hyps: Vec<(String, String)> = Vec::new();
-        for h in &plan.remix_hyps {
+        for h in &resolved.remix_hyps {
             all_hyps.push(h.clone());
         }
-        for h in &plan.base_hyps {
+        for h in &resolved.base_hyps {
             if !all_hyps.contains(h) {
                 all_hyps.push(h.clone());
             }
         }
+        if all_hyps.is_empty() {
+            return (false, None);
+        }
 
         let mut any_network_ok = false;
-        let client = self.http_client();
         let mut set: JoinSet<ProviderOutcome> = JoinSet::new();
 
         // Tier 2: Spawn ALL enabled providers into a single Progressive JoinSet
@@ -470,8 +719,11 @@ impl LyricsFetcher {
             let c = client.clone();
             let h = all_hyps.clone();
             let tags = query_tags.clone();
+            let iso = expected_iso_lang.clone();
             set.spawn(async move {
-                let (ok, res) = amll.search(c, h, tags, duration).await;
+                let (ok, res) = amll
+                    .search(c, h, tags, duration, artist_trusted, expected_lang, iso)
+                    .await;
                 ProviderOutcome::Amll(ok, res)
             });
         }
@@ -481,54 +733,144 @@ impl LyricsFetcher {
                 let c = client.clone();
                 let tt = t.clone();
                 let aa = a.clone();
-                let alb = album.to_string();
+                let alb = resolved.canonical_album.clone();
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 set.spawn(async move {
-                    let (ok, res) =
-                        lrclib::fetch_exact(c, tt, aa, alb, duration, target_dur, tags).await;
+                    let (ok, res) = lrclib::fetch_exact(
+                        c,
+                        tt,
+                        aa,
+                        alb,
+                        duration,
+                        target_dur,
+                        tags,
+                        artist_trusted,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::LrclibExact(ok, res)
                 });
             }
-            // For remixes, search both remix_hyps[0] and base_hyps[0..2] in parallel
+
+            // Structured search + free-text `?q=` search (critical when artist differs slightly or came from YouTube!)
             let mut search_targets: Vec<(String, String)> = Vec::new();
-            if let Some(rh) = plan.remix_hyps.first() {
+            if let Some(rh) = resolved.remix_hyps.first() {
                 search_targets.push(rh.clone());
             }
-            for bh in plan.base_hyps.iter().take(if is_remix_query { 2 } else { 3 }) {
+            for bh in resolved
+                .base_hyps
+                .iter()
+                .take(if is_remix_query { 2 } else { 3 })
+            {
                 if !search_targets.contains(bh) {
                     search_targets.push(bh.clone());
                 }
             }
-            for hyp in search_targets {
+            for (idx, hyp) in search_targets.into_iter().enumerate() {
                 let c = client.clone();
+                let hyp_clone = hyp.clone();
                 set.spawn(async move {
-                    let (ok, items) = lrclib::fetch_search(c, Some(hyp)).await;
+                    let (ok, items) = lrclib::fetch_search(c, Some(hyp_clone), false).await;
+                    ProviderOutcome::LrclibSearch(ok, items)
+                });
+                // Also fire free-text `?q=` for the top hypothesis when artist is present
+                if idx == 0 && !hyp.1.is_empty() {
+                    let c2 = client.clone();
+                    set.spawn(async move {
+                        let (ok, items) = lrclib::fetch_search(c2, Some(hyp), true).await;
+                        ProviderOutcome::LrclibSearch(ok, items)
+                    });
+                }
+            }
+            // Execute explicit AI-supplied search_keywords directly on LRCLIB `?q=`!
+            for kw in resolved.search_keywords.iter().take(2) {
+                let c_kw = client.clone();
+                let kw_str = kw.clone();
+                set.spawn(async move {
+                    let (ok, items) =
+                        lrclib::fetch_search(c_kw, Some((kw_str, String::new())), true).await;
                     ProviderOutcome::LrclibSearch(ok, items)
                 });
             }
         }
 
         // Primary search targets for NetEase / QQ / Kugou:
-        // - Original track: `base_hyps[0]`
-        // - Remix track: BOTH `remix_hyps[0]` (try to find true Remix LRC) AND `base_hyps[0]` (reference fallback)
-        let mut asian_targets: Vec<(String, String)> = Vec::new();
-        if let Some(rh) = plan.remix_hyps.first() {
-            asian_targets.push(rh.clone());
+        // Each tuple is `(score_title, score_artist, api_query_override)`.
+        // Keeping canonical `(title, artist)` separate from `api_query_override` prevents AI
+        // `search_keywords` like `"Idol YOASOBI"` from diluting `token_similarity("Idol YOASOBI", "Idol")`!
+        let mut asian_targets: Vec<(String, String, Option<String>)> = Vec::new();
+        if let Some((rt, ra)) = resolved.remix_hyps.first() {
+            asian_targets.push((rt.clone(), ra.clone(), None));
         }
-        if let Some(bh) = plan.base_hyps.first() {
-            if !asian_targets.contains(bh) {
-                asian_targets.push(bh.clone());
+        if let Some((bt0, ba0)) = resolved.base_hyps.first() {
+            if !asian_targets
+                .iter()
+                .any(|(t, a, q)| q.is_none() && t == bt0 && a == ba0)
+            {
+                asian_targets.push((bt0.clone(), ba0.clone(), None));
+            }
+        }
+        if !artist_trusted {
+            if let Some((bt1, ba1)) = resolved.base_hyps.get(1) {
+                if !asian_targets
+                    .iter()
+                    .any(|(t, a, q)| q.is_none() && t == bt1 && a == ba1)
+                {
+                    asian_targets.push((bt1.clone(), ba1.clone(), None));
+                }
+            }
+        }
+        if resolved.ai_directed {
+            let (canon_t, canon_a) = resolved
+                .base_hyps
+                .first()
+                .cloned()
+                .unwrap_or_else(|| {
+                    (
+                        resolved.canonical_title.clone(),
+                        resolved.canonical_artist.clone(),
+                    )
+                });
+            for kw in resolved.search_keywords.iter().take(2) {
+                let already_covered = asian_targets.iter().any(|(t, a, q)| {
+                    let effective_q = q.as_deref().map(str::to_string).unwrap_or_else(|| {
+                        if a.is_empty() {
+                            t.clone()
+                        } else {
+                            format!("{t} {a}")
+                        }
+                    });
+                    effective_q.eq_ignore_ascii_case(kw)
+                });
+                if !already_covered {
+                    asian_targets.push((canon_t.clone(), canon_a.clone(), Some(kw.clone())));
+                }
             }
         }
 
-        for (ht, ha) in asian_targets {
+        for (ht, ha, q_override) in asian_targets {
             if pcfg.enable_netease {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
+                let qo = q_override.clone();
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 set.spawn(async move {
-                    let (ok, res) = netease::search(c, t, a, target_dur, tags).await;
+                    let (ok, res) = netease::search(
+                        c,
+                        t,
+                        a,
+                        qo,
+                        target_dur,
+                        tags,
+                        artist_trusted,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::Netease(ok, res)
                 });
             }
@@ -536,9 +878,22 @@ impl LyricsFetcher {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
+                let qo = q_override.clone();
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 set.spawn(async move {
-                    let (ok, res) = qqmusic::search(c, t, a, target_dur, tags).await;
+                    let (ok, res) = qqmusic::search(
+                        c,
+                        t,
+                        a,
+                        qo,
+                        target_dur,
+                        tags,
+                        artist_trusted,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::QqMusic(ok, res)
                 });
             }
@@ -546,9 +901,22 @@ impl LyricsFetcher {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
+                let qo = q_override;
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 set.spawn(async move {
-                    let (ok, res) = kugou::search(c, t, a, target_dur, tags).await;
+                    let (ok, res) = kugou::search(
+                        c,
+                        t,
+                        a,
+                        qo,
+                        target_dur,
+                        tags,
+                        artist_trusted,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::Kugou(ok, res)
                 });
             }
@@ -568,16 +936,34 @@ impl LyricsFetcher {
             let replace = match slot {
                 None => true,
                 Some(cur) => {
-                    // Always prefer exact version match over reference fallback, and word-level over line-level
+                    let cur_eff = cur.match_score + format_quality_bonus(cur.format);
+                    let cand_eff = cand.match_score + format_quality_bonus(cand.format);
                     (cur.is_reference_fallback && !cand.is_reference_fallback)
                         || (cur.is_reference_fallback == cand.is_reference_fallback
-                            && !is_word_level_format(cur.format)
-                            && is_word_level_format(cand.format))
+                            && cand_eff > cur_eff)
                 }
             };
             if replace {
                 *slot = Some(cand);
             }
+        };
+
+        let is_high_confidence_instant_win = |m: &MatchedLyrics| -> bool {
+            if m.is_reference_fallback || !is_word_level_format(m.format) {
+                return false;
+            }
+            let artist_ok = !artist_trusted
+                || resolved.canonical_artist.is_empty()
+                || m.artist_sim >= 0.55;
+            let dur_limit = if m.format == LyricFormat::Ttml {
+                12.0
+            } else {
+                6.0
+            };
+            m.title_sim >= 0.85
+                && artist_ok
+                && m.match_score >= 820.0
+                && duration_within(m.matched_duration, target_dur, dur_limit)
         };
 
         let overall_deadline =
@@ -623,42 +1009,47 @@ impl LyricsFetcher {
                 }
             }
 
-            // Immediate Win check: duration-verified Word-Level exact match -> return immediately!
-            let amll_instant_win = amll_res.as_ref().is_some_and(|m| {
-                !m.is_reference_fallback && duration_within(m.matched_duration, target_dur, 15.0)
-            });
-            let yrc_instant_win = ne_res.as_ref().is_some_and(|m| {
-                !m.is_reference_fallback
-                    && m.format == LyricFormat::Yrc
-                    && duration_within(m.matched_duration, target_dur, 6.0)
-            });
-            let krc_instant_win = kg_res.as_ref().is_some_and(|m| {
-                !m.is_reference_fallback
-                    && m.format == LyricFormat::Krc
-                    && duration_within(m.matched_duration, target_dur, 6.0)
-            });
-            if amll_instant_win || yrc_instant_win || krc_instant_win {
+            if amll_res.as_ref().is_some_and(is_high_confidence_instant_win)
+                || ne_res.as_ref().is_some_and(is_high_confidence_instant_win)
+                || kg_res.as_ref().is_some_and(is_high_confidence_instant_win)
+            {
                 break;
             }
 
-            // Grace Window trigger: once we have a strong synced non-fallback candidate,
-            // wait at most 850ms for fast word-level sources so a hung server never blocks for 7s!
             if grace_deadline.is_none() {
-                let has_strong_synced = ex_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
-                    || qq_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
-                    || ne_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
-                    || kg_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                let has_strong_synced = ex_res
+                    .as_ref()
+                    .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
+                    || qq_res
+                        .as_ref()
+                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
+                    || ne_res
+                        .as_ref()
+                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
+                    || kg_res
+                        .as_ref()
+                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
                     || all_lrclib_candidates.iter().any(|it| {
-                        lrclib::score_lrclib_item(it, &all_hyps, &query_tags, target_dur, true)
-                            .is_some()
+                        lrclib::score_lrclib_item_detailed(
+                            it,
+                            &all_hyps,
+                            &query_tags,
+                            target_dur,
+                            artist_trusted,
+                            expected_lang,
+                            &expected_iso_lang,
+                            true,
+                        )
+                        .is_some_and(|d| d.score >= 760.0)
                             && !is_version_mismatch(
                                 &format!("{} {}", it.track_name, it.album_name),
                                 &query_tags,
                             )
                     });
                 if has_strong_synced {
-                    grace_deadline =
-                        Some(tokio::time::Instant::now() + Duration::from_millis(PROGRESSIVE_GRACE_MS));
+                    grace_deadline = Some(
+                        tokio::time::Instant::now() + Duration::from_millis(PROGRESSIVE_GRACE_MS),
+                    );
                 }
             }
         }
@@ -676,22 +1067,42 @@ impl LyricsFetcher {
             query_tags: &query_tags,
             target_dur,
             duration,
+            artist_trusted,
+            expected_lang,
+            expected_iso_lang: &expected_iso_lang,
+            provider_priority: &resolved.provider_priority,
             allow_reference_fallback: false,
         }) {
-            save_cached(&cache_key, &best_exact);
-            return Some(best_exact);
+            return (any_network_ok, Some(best_exact));
         }
 
-        // Tier 3: Second-hypothesis fallback (handles reversed "Title - Artist" on Asian tracks)
-        if let Some((ht, ha)) = plan.base_hyps.get(1) {
+        // Tier 3: Additional hypothesis fallback (when artist_trusted skipped base_hyps[1] or native alt title is at index 2)
+        let t3_hyp = if artist_trusted {
+            resolved.base_hyps.get(1)
+        } else {
+            resolved.base_hyps.get(2)
+        };
+        if let Some((ht, ha)) = t3_hyp {
             let mut t3_set: JoinSet<ProviderOutcome> = JoinSet::new();
             if pcfg.enable_netease {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 t3_set.spawn(async move {
-                    let (ok, res) = netease::search(c, t, a, target_dur, tags).await;
+                    let (ok, res) = netease::search(
+                        c,
+                        t,
+                        a,
+                        None,
+                        target_dur,
+                        tags,
+                        false,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::Netease(ok, res)
                 });
             }
@@ -700,8 +1111,20 @@ impl LyricsFetcher {
                 let t = ht.clone();
                 let a = ha.clone();
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 t3_set.spawn(async move {
-                    let (ok, res) = qqmusic::search(c, t, a, target_dur, tags).await;
+                    let (ok, res) = qqmusic::search(
+                        c,
+                        t,
+                        a,
+                        None,
+                        target_dur,
+                        tags,
+                        false,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::QqMusic(ok, res)
                 });
             }
@@ -710,8 +1133,20 @@ impl LyricsFetcher {
                 let t = ht.clone();
                 let a = ha.clone();
                 let tags = query_tags.clone();
+                let iso = expected_iso_lang.clone();
                 t3_set.spawn(async move {
-                    let (ok, res) = kugou::search(c, t, a, target_dur, tags).await;
+                    let (ok, res) = kugou::search(
+                        c,
+                        t,
+                        a,
+                        None,
+                        target_dur,
+                        tags,
+                        false,
+                        expected_lang,
+                        iso,
+                    )
+                    .await;
                     ProviderOutcome::Kugou(ok, res)
                 });
             }
@@ -733,9 +1168,15 @@ impl LyricsFetcher {
                     Ok(Some(Ok(_))) | Ok(Some(Err(_))) => continue,
                     Ok(None) | Err(_) => break,
                 }
-                if ne_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
-                    || qq_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
-                    || kg_res.as_ref().is_some_and(|m| !m.is_reference_fallback)
+                if ne_res
+                    .as_ref()
+                    .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
+                    || qq_res
+                        .as_ref()
+                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
+                    || kg_res
+                        .as_ref()
+                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
                 {
                     break;
                 }
@@ -753,16 +1194,17 @@ impl LyricsFetcher {
                 query_tags: &query_tags,
                 target_dur,
                 duration,
+                artist_trusted: false,
+                expected_lang,
+                expected_iso_lang: &expected_iso_lang,
+                provider_priority: &resolved.provider_priority,
                 allow_reference_fallback: false,
             }) {
-                save_cached(&cache_key, &best_t3);
-                return Some(best_t3);
+                return (any_network_ok, Some(best_t3));
             }
         }
 
-        // Pass 2 (Remix Reference Fallback): No dedicated Remix LRC found — return the best Original
-        // lyrics explicitly flagged `is_reference_fallback = true` so Phase 2 Tempo-Warp & Tap-Sync
-        // can align it cleanly to the Remix/SpeedUp/Slowed track!
+        // Pass 2 (Remix Reference Fallback)
         if is_remix_query {
             if let Some(mut ref_hit) = pick_best_from_pool(ProviderPool {
                 amll_res,
@@ -775,22 +1217,38 @@ impl LyricsFetcher {
                 query_tags: &query_tags,
                 target_dur,
                 duration,
+                artist_trusted,
+                expected_lang,
+                expected_iso_lang: &expected_iso_lang,
+                provider_priority: &resolved.provider_priority,
                 allow_reference_fallback: true,
             }) {
                 ref_hit.is_reference_fallback = true;
-                save_cached(&cache_key, &ref_hit);
-                return Some(ref_hit);
+                return (any_network_ok, Some(ref_hit));
             }
         }
 
-        // Tier 4: Last-resort LRCLIB plainLyrics fallback (cached with 7-day TTL)
-        if let Some((best_plain, _)) = all_lrclib_candidates
+        // Tier 4: Last-resort LRCLIB plainLyrics fallback
+        if let Some((best_plain, detail)) = all_lrclib_candidates
             .iter()
             .filter_map(|it| {
-                lrclib::score_lrclib_item(it, &all_hyps, &query_tags, target_dur, false)
-                    .map(|sc| (it, sc))
+                lrclib::score_lrclib_item_detailed(
+                    it,
+                    &all_hyps,
+                    &query_tags,
+                    target_dur,
+                    artist_trusted,
+                    expected_lang,
+                    &expected_iso_lang,
+                    false,
+                )
+                .map(|d| (it, d))
             })
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| {
+                a.1.score
+                    .partial_cmp(&b.1.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         {
             if let Some(ref plain) = best_plain.plain_lyrics {
                 if !plain.trim().is_empty() {
@@ -799,36 +1257,266 @@ impl LyricsFetcher {
                     } else {
                         None
                     };
-                    let matched = MatchedLyrics {
-                        raw_lrc: plain.clone(),
-                        duration: md.unwrap_or(duration),
-                        provider: "lrclib_plain".to_string(),
-                        is_plain: true,
-                        format: LyricFormat::Plain,
-                        secondary_lrc: None,
-                        is_reference_fallback: is_remix_query,
-                        matched_duration: md,
-                    };
-                    save_cached(&cache_key, &matched);
-                    return Some(matched);
+                    return (
+                        any_network_ok,
+                        Some(MatchedLyrics {
+                            raw_lrc: plain.clone(),
+                            duration: md.unwrap_or(duration),
+                            provider: "lrclib_plain".to_string(),
+                            is_plain: true,
+                            format: LyricFormat::Plain,
+                            secondary_lrc: None,
+                            is_reference_fallback: is_remix_query,
+                            matched_duration: md,
+                            matched_title: best_plain.track_name.clone(),
+                            matched_artist: best_plain.artist_name.clone(),
+                            match_score: detail.score,
+                            title_sim: detail.title_sim,
+                            artist_sim: detail.artist_sim,
+                            ..Default::default()
+                        }),
+                    );
                 }
             }
         }
 
-        if any_network_ok {
-            save_negative_cache(&cache_key);
+        (any_network_ok, None)
+    }
+
+    /// Full 3-Stage Track Identification + Progressive Multi-Provider Lyrics Matcher:
+    /// 0. User dropped/saved manual override (.lrc / .ttml / .yrc / .krc)
+    /// 1. Disk cache (`v2|` keyed by sig, duration bucket, provider mask, and manual query override)
+    /// 2. Stage A+B canonical resolution (Content ID / Description / Keywords / Parser + iTunes & Deezer)
+    /// 3. Progressive multi-provider race (AMLL / LRCLIB / QQ / NetEase / Kugou) with unified score & language guard
+    /// 4. Stage C optional AI fallback / provider router (Gemini / OpenAI-compatible / Ollama) when enabled
+    pub async fn match_track_with_context(
+        &self,
+        ctx: TrackContext,
+        bypass_cache: bool,
+        force_ai: bool,
+        pcfg: ProviderConfig,
+        ai_cfg: AiConfig,
+    ) -> MatchOutcome {
+        let base_sig = track_signature(&ctx.title, &ctx.artist);
+        let cache_sig = if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
+            format!("{base_sig}|ov:{}", track_signature(ov_t, ov_a))
+        } else if let Some(ref ma) = ctx.music_attribution {
+            format!("{base_sig}|cid:{}", track_signature(&ma.track, &ma.artist))
+        } else {
+            base_sig.clone()
+        };
+        let cache_key = track_cache_key(&cache_sig, ctx.duration, pcfg);
+
+        // Tier 0: Permanent user manual .lrc/.ttml override
+        if let Some(ov) = load_manual_override(&base_sig, ctx.duration) {
+            return MatchOutcome {
+                resolved_title: ctx.title,
+                resolved_artist: ctx.artist,
+                resolved_source: "Tệp .lrc cục bộ".to_string(),
+                resolved_providers: Vec::new(),
+                resolved_keywords: Vec::new(),
+                resolved_iso_lang: String::new(),
+                ai_reason: String::new(),
+                is_non_music: false,
+                matched: Some(ov),
+            };
         }
 
-        None
+        // Tier 1: Local disk cache (skip when bypass_cache or force_ai)
+        let ai_ready = ai_cfg.is_ready();
+        if !bypass_cache && !force_ai {
+            match load_cached(&cache_key, ai_ready) {
+                CacheLookup::Hit(cached_box) => {
+                    let cached = *cached_box;
+                    return MatchOutcome {
+                        resolved_title: if cached.resolved_title.is_empty() {
+                            ctx.title
+                        } else {
+                            cached.resolved_title.clone()
+                        },
+                        resolved_artist: if cached.resolved_artist.is_empty() {
+                            ctx.artist
+                        } else {
+                            cached.resolved_artist.clone()
+                        },
+                        resolved_source: if cached.resolved_source.is_empty() {
+                            "Cache".to_string()
+                        } else {
+                            cached.resolved_source.clone()
+                        },
+                        resolved_providers: cached.resolved_providers.clone(),
+                        resolved_keywords: cached.resolved_keywords.clone(),
+                        resolved_iso_lang: cached.resolved_iso_lang.clone(),
+                        ai_reason: cached.ai_reason.clone(),
+                        is_non_music: false,
+                        matched: Some(cached),
+                    };
+                }
+                CacheLookup::NegativeHit => {
+                    let local = resolver::resolve_local(&ctx);
+                    return MatchOutcome {
+                        resolved_title: local.canonical_title,
+                        resolved_artist: local.canonical_artist,
+                        resolved_source: local.resolve_source,
+                        resolved_providers: local
+                            .provider_priority
+                            .iter()
+                            .map(|p| p.as_str().to_string())
+                            .collect(),
+                        resolved_keywords: local.search_keywords,
+                        resolved_iso_lang: local.expected_iso_lang,
+                        ai_reason: String::new(),
+                        is_non_music: false,
+                        matched: None,
+                    };
+                }
+                CacheLookup::Miss => {}
+            }
+        }
+
+        let client = self.http_client();
+        let mut resolved =
+            resolver::resolve_local_and_catalog(&client, &ctx, bypass_cache).await;
+
+        let mut ai_ran = false;
+        if force_ai && ai_ready {
+            ai_ran = true;
+            if let Some(ai_res) =
+                resolver::resolve_with_ai(&client, &ctx, &ai_cfg, &resolved, true).await
+            {
+                resolved = ai_res;
+                if should_abort_online_search_for_youtube_cc(&resolved) {
+                    return MatchOutcome {
+                        resolved_title: resolved.canonical_title,
+                        resolved_artist: resolved.canonical_artist,
+                        resolved_source: resolved.resolve_source,
+                        resolved_providers: vec!["youtube_cc".to_string()],
+                        resolved_keywords: resolved.search_keywords,
+                        resolved_iso_lang: resolved.expected_iso_lang,
+                        ai_reason: resolved.ai_reason,
+                        is_non_music: true,
+                        matched: None,
+                    };
+                }
+            }
+        }
+
+        let (mut any_network_ok, mut best_match) = self
+            .run_planned_search(&client, &resolved, ctx.duration, pcfg)
+            .await;
+
+        // Stage C Automatic AI Fallback:
+        // Trigger ONLY when AI is enabled & ready, hasn't run yet, and Stage A+B failed to get a strong synced match!
+        let needs_ai_rescue = !ai_ran
+            && ai_ready
+            && ctx.manual_override.is_none()
+            && match best_match {
+                None => true,
+                Some(ref m) => m.is_plain || m.match_score < 680.0,
+            };
+
+        if needs_ai_rescue {
+            ai_ran = true;
+            if let Some(ai_resolved) =
+                resolver::resolve_with_ai(&client, &ctx, &ai_cfg, &resolved, bypass_cache).await
+            {
+                if should_abort_online_search_for_youtube_cc(&ai_resolved) {
+                    return MatchOutcome {
+                        resolved_title: ai_resolved.canonical_title,
+                        resolved_artist: ai_resolved.canonical_artist,
+                        resolved_source: ai_resolved.resolve_source,
+                        resolved_providers: vec!["youtube_cc".to_string()],
+                        resolved_keywords: ai_resolved.search_keywords,
+                        resolved_iso_lang: ai_resolved.expected_iso_lang,
+                        ai_reason: ai_resolved.ai_reason,
+                        is_non_music: true,
+                        matched: None,
+                    };
+                }
+                let changed_identity = !ai_resolved
+                    .canonical_title
+                    .eq_ignore_ascii_case(&resolved.canonical_title)
+                    || !ai_resolved
+                        .canonical_artist
+                        .eq_ignore_ascii_case(&resolved.canonical_artist)
+                    || ai_resolved.expected_lang != resolved.expected_lang
+                    || ai_resolved.provider_priority != resolved.provider_priority
+                    || !ai_resolved.search_keywords.is_empty();
+
+                resolved = ai_resolved;
+                if changed_identity {
+                    let (ok2, m2) = self
+                        .run_planned_search(&client, &resolved, ctx.duration, pcfg)
+                        .await;
+                    any_network_ok |= ok2;
+                    if let Some(cand2) = m2 {
+                        let keep_cand2 = match best_match {
+                            None => true,
+                            Some(ref prev) => {
+                                (prev.is_plain && !cand2.is_plain)
+                                    || (prev.is_plain == cand2.is_plain
+                                        && cand2.match_score >= prev.match_score - 30.0)
+                            }
+                        };
+                        if keep_cand2 {
+                            best_match = Some(cand2);
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved_providers: Vec<String> = resolved
+            .provider_priority
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+
+        if let Some(m) = best_match {
+            let annotated = annotate_resolved(m, &resolved);
+            save_cached(&cache_key, &annotated);
+            return MatchOutcome {
+                resolved_title: resolved.canonical_title,
+                resolved_artist: resolved.canonical_artist,
+                resolved_source: resolved.resolve_source,
+                resolved_providers,
+                resolved_keywords: resolved.search_keywords,
+                resolved_iso_lang: resolved.expected_iso_lang,
+                ai_reason: resolved.ai_reason,
+                is_non_music: false,
+                matched: Some(annotated),
+            };
+        }
+
+        if any_network_ok {
+            save_negative_cache(&cache_key, ai_ran);
+        }
+
+        MatchOutcome {
+            resolved_title: resolved.canonical_title,
+            resolved_artist: resolved.canonical_artist,
+            resolved_source: resolved.resolve_source,
+            resolved_providers,
+            resolved_keywords: resolved.search_keywords,
+            resolved_iso_lang: resolved.expected_iso_lang,
+            ai_reason: resolved.ai_reason,
+            is_non_music: false,
+            matched: None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::metadata::{
+        detect_script_lang, extract_description_credits, extract_keyword_clues,
+        lyric_language_penalty, MusicAttribution,
+    };
     use crate::providers::{
         choose_secondary_lrc, clean_artist_text, clean_single_text, detect_version_tags,
-        generate_query_hypotheses, token_similarity, version_tag_penalty,
+        generate_query_hypotheses, generate_search_plan, is_likely_reup_channel,
+        token_similarity, version_tag_penalty,
     };
 
     #[test]
@@ -853,6 +1541,332 @@ mod tests {
         let pipe_hyps = generate_query_hypotheses("LẦN CUỐI (đi bên em xót xa) | Ngọt", "Ngọt");
         assert_eq!(pipe_hyps[0].0, "LẦN CUỐI");
         assert_eq!(pipe_hyps[0].1, "Ngọt");
+    }
+
+    #[test]
+    fn test_vpop_artist_pipe_song_official_mv_and_cjk_brackets_and_slash() {
+        // V-Pop MV format `Artist | SONG TITLE (5+ words) | OFFICIAL MUSIC VIDEO`
+        let vpop = generate_query_hypotheses(
+            "Sơn Tùng M-TP | CHÚNG TA CỦA HIỆN TẠI | OFFICIAL MUSIC VIDEO",
+            "Sơn Tùng M-TP Official",
+        );
+        assert_eq!(vpop[0].0, "CHÚNG TA CỦA HIỆN TẠI");
+        assert_eq!(vpop[0].1, "Sơn Tùng M-TP");
+
+        // Japanese book brackets `YOASOBI「アイドル」 Official Music Video` must NOT delete アイドル!
+        let jpop = generate_query_hypotheses(
+            "YOASOBI「アイドル」 Official Music Video",
+            "Ayase / YOASOBI",
+        );
+        assert_eq!(jpop[0].0, "アイドル");
+        assert_eq!(jpop[0].1, "YOASOBI");
+
+        // Slash format `夜に駆ける / YOASOBI`
+        let slash = generate_query_hypotheses("夜に駆ける / YOASOBI", "Ayase / YOASOBI");
+        assert_eq!(slash[0].0, "夜に駆ける");
+        assert_eq!(slash[0].1, "YOASOBI");
+
+        // Leading browser notification badge `(3) ` and hashtags `#shorts`
+        let notif = generate_query_hypotheses(
+            "(3) Nơi Này Có Anh - Sơn Tùng M-TP [Official MV] #shorts",
+            "Sơn Tùng M-TP Official",
+        );
+        assert_eq!(notif[0].0, "Nơi Này Có Anh");
+        assert_eq!(notif[0].1, "Sơn Tùng M-TP");
+
+        // Re-up channel `7clouds` must be filtered out and both orientations emitted
+        assert!(is_likely_reup_channel("7clouds"));
+        assert!(is_likely_reup_channel("Nhạc Chill Buồn"));
+        let reup = generate_query_hypotheses(
+            "Billie Eilish - Birds of a Feather (Lyrics)",
+            "7clouds",
+        );
+        assert!(reup.iter().any(|(t, a)| t == "Birds of a Feather" && a == "Billie Eilish"));
+        assert!(!reup.iter().any(|(_, a)| a.eq_ignore_ascii_case("7clouds")));
+    }
+
+    #[test]
+    fn test_description_credits_and_keywords_extract_native_cjk_on_vietsub() {
+        let desc = "\
+[Vietsub + Pinyin] Đáp Án Của Bạn - A Nhũng
+Tên bài hát: 你的答案 (Đáp Án Của Bạn)
+Nguyên xướng: 阿冗 (A Nhũng)
+Cảm ơn mọi người đã xem!";
+        let credits = extract_description_credits(desc);
+        assert!(!credits.is_empty());
+        assert_eq!(credits[0].0, "你的答案");
+        assert_eq!(credits[0].1, "阿冗");
+
+        // Topic auto-generated description
+        let topic = "Provided to YouTube by DistroKid\n\nCắt Đôi Nỗi Sầu · Tăng Duy Tân · Drum7\n\nSingle";
+        let topic_credits = extract_description_credits(topic);
+        assert_eq!(topic_credits[0].0, "Cắt Đôi Nỗi Sầu");
+        assert_eq!(topic_credits[0].1, "Tăng Duy Tân");
+
+        // YouTube keywords with native tags hidden behind Vietnamese title
+        let kws = vec![
+            "nhạc trung buồn".into(),
+            "vietsub".into(),
+            "你的答案".into(),
+            "阿冗".into(),
+            "tiktok 2026".into(),
+        ];
+        let clues = extract_keyword_clues(&kws, "[Vietsub] Đáp Án Của Bạn");
+        assert_eq!(clues[0], "你的答案");
+        assert_eq!(clues[1], "阿冗");
+
+        // Local resolver prioritizes Content ID & Description native script
+        let ctx = TrackContext {
+            title: "[Vietsub] Đáp Án Của Bạn - Nhạc Hoa Buồn".into(),
+            artist: "Kênh Nhạc Chill".into(),
+            description: Some(desc.into()),
+            keywords: kws,
+            duration: 219.0,
+            ..Default::default()
+        };
+        let resolved = resolver::resolve_local(&ctx);
+        assert_eq!(resolved.canonical_title, "你的答案");
+        assert_eq!(resolved.canonical_artist, "阿冗");
+        assert_eq!(resolved.expected_lang, ScriptLang::Chinese);
+        assert_eq!(resolved.resolve_source, "Mô tả video");
+
+        // Content ID beats raw clickbait title
+        let ctx_cid = TrackContext {
+            title: "Bài hát hot nhất TikTok nghe là khóc".into(),
+            artist: "Nhạc Hay Mỗi Ngày".into(),
+            music_attribution: Some(MusicAttribution {
+                track: "Idol".into(),
+                artist: "YOASOBI".into(),
+                album: "THE BOOK 3".into(),
+            }),
+            ..Default::default()
+        };
+        let res_cid = resolver::resolve_local(&ctx_cid);
+        assert_eq!(res_cid.canonical_title, "Idol");
+        assert_eq!(res_cid.canonical_artist, "YOASOBI");
+        assert_eq!(res_cid.resolve_source, "YouTube Music ID");
+        assert!(res_cid.artist_trusted);
+    }
+
+    #[test]
+    fn test_script_detection_and_language_mismatch_guard() {
+        assert_eq!(detect_script_lang("Nơi Này Có Anh"), ScriptLang::Vietnamese);
+        assert_eq!(detect_script_lang("Birds of a Feather"), ScriptLang::EnglishLatin);
+        assert_eq!(detect_script_lang("你的答案"), ScriptLang::Chinese);
+        assert_eq!(detect_script_lang("夜に駆ける"), ScriptLang::Japanese);
+        assert_eq!(detect_script_lang("눈, 코, 입"), ScriptLang::Korean);
+
+        let empty_tags = std::collections::HashSet::new();
+        // Chinese lyrics returned for a Vietnamese song MUST receive massive rejection penalty!
+        let cn_body = "[00:05.00] 也许世界就这样\n[00:10.00] 我也还在路上";
+        let pen_vn_vs_cn = lyric_language_penalty(
+            cn_body,
+            "Nơi Này Có Anh (中文版)",
+            ScriptLang::Vietnamese,
+            "vi",
+            &empty_tags,
+        );
+        assert!(pen_vn_vs_cn >= 900.0);
+
+        // Vietnamese lyrics on Vietnamese song -> 0 penalty
+        let vn_body = "[00:05.00] Em là ai từ đâu bước đến nơi đây dịu dàng pha sắc nắng";
+        assert_eq!(
+            lyric_language_penalty(
+                vn_body,
+                "Nơi Này Có Anh",
+                ScriptLang::Vietnamese,
+                "vi",
+                &empty_tags
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn test_unified_score_prevents_weak_yrc_from_beating_exact_lrclib() {
+        let weak_yrc = MatchedLyrics {
+            raw_lrc: "[1000,2000](1000,500,0)Wrong".into(),
+            duration: 210.0,
+            provider: "netease_yrc".into(),
+            format: LyricFormat::Yrc,
+            matched_duration: Some(210.0),
+            matched_title: "Wrong Song".into(),
+            matched_artist: "Other".into(),
+            match_score: 520.0,
+            title_sim: 0.56,
+            artist_sim: 0.10,
+            ..Default::default()
+        };
+        let exact_lrclib = MatchedLyrics {
+            raw_lrc: "[00:05.00] Exact right lyrics".into(),
+            duration: 210.0,
+            provider: "lrclib_exact".into(),
+            format: LyricFormat::Lrc,
+            matched_duration: Some(210.0),
+            matched_title: "Birds of a Feather".into(),
+            matched_artist: "Billie Eilish".into(),
+            match_score: 1120.0,
+            title_sim: 1.0,
+            artist_sim: 1.0,
+            ..Default::default()
+        };
+
+        let picked = pick_best_from_pool(ProviderPool {
+            amll_res: None,
+            ex_res: Some(exact_lrclib),
+            all_lrclib_candidates: &[],
+            ne_res: Some(weak_yrc),
+            qq_res: None,
+            kg_res: None,
+            all_hyps: &[("Birds of a Feather".into(), "Billie Eilish".into())],
+            query_tags: &std::collections::HashSet::new(),
+            target_dur: Some(210.0),
+            duration: 210.0,
+            artist_trusted: true,
+            expected_lang: ScriptLang::EnglishLatin,
+            expected_iso_lang: "en",
+            provider_priority: &[ProviderId::Lrclib, ProviderId::Amll],
+            allow_reference_fallback: false,
+        })
+        .expect("should pick exact lrclib over weak yrc");
+
+        assert_eq!(picked.provider, "lrclib_exact");
+    }
+
+    #[test]
+    fn test_ai_provider_routing_and_ai_config_readiness() {
+        // Equal-quality candidates: AI provider priority steers selection cleanly!
+        let lrclib_hit = MatchedLyrics {
+            raw_lrc: "[00:05.00] 也许世界就这样".into(),
+            duration: 219.0,
+            provider: "lrclib_cleaned".into(),
+            format: LyricFormat::Lrc,
+            matched_duration: Some(219.0),
+            matched_title: "你的答案".into(),
+            matched_artist: "阿冗".into(),
+            match_score: 1080.0,
+            title_sim: 1.0,
+            artist_sim: 1.0,
+            ..Default::default()
+        };
+        let qq_hit = MatchedLyrics {
+            raw_lrc: "[00:05.00] 也许世界就这样".into(),
+            duration: 219.0,
+            provider: "qqmusic".into(),
+            format: LyricFormat::Lrc,
+            matched_duration: Some(219.0),
+            matched_title: "你的答案".into(),
+            matched_artist: "阿冗".into(),
+            match_score: 1060.0,
+            title_sim: 1.0,
+            artist_sim: 1.0,
+            ..Default::default()
+        };
+
+        let picked = pick_best_from_pool(ProviderPool {
+            amll_res: None,
+            ex_res: Some(lrclib_hit),
+            all_lrclib_candidates: &[],
+            ne_res: None,
+            qq_res: Some(qq_hit),
+            kg_res: None,
+            all_hyps: &[("你的答案".into(), "阿冗".into())],
+            query_tags: &std::collections::HashSet::new(),
+            target_dur: Some(219.0),
+            duration: 219.0,
+            artist_trusted: true,
+            expected_lang: ScriptLang::Chinese,
+            expected_iso_lang: "zh",
+            provider_priority: &[ProviderId::QqMusic, ProviderId::Netease],
+            allow_reference_fallback: false,
+        })
+        .expect("AI provider routing should prefer QQ Music when scores are close");
+        assert_eq!(picked.provider, "qqmusic");
+
+        // Local Ollama endpoint works without API key; cloud Gemini requires API key
+        let mut ollama_cfg = AiConfig {
+            provider: crate::config::AiProvider::OpenAiCompatible,
+            api_key: String::new(),
+            model: "qwen2.5:3b".into(),
+            base_url: "http://localhost:11434/v1".into(),
+        };
+        assert!(ollama_cfg.is_ready());
+        ollama_cfg.base_url = "https://api.openai.com/v1".into();
+        assert!(!ollama_cfg.is_ready());
+
+        let mut gemini_cfg = AiConfig {
+            provider: crate::config::AiProvider::Gemini,
+            api_key: String::new(),
+            ..Default::default()
+        };
+        assert!(!gemini_cfg.is_ready());
+        gemini_cfg.api_key = "test-key".into();
+        assert!(gemini_cfg.is_ready());
+    }
+
+    #[test]
+    fn test_catalog_and_ai_json_parsers() {
+        let itunes = r#"{"resultCount":1,"results":[{"trackName":"BIRDS OF A FEATHER","artistName":"Billie Eilish","collectionName":"HIT ME HARD AND SOFT","trackTimeMillis":210373}]}"#;
+        let it_cands = resolver::parse_itunes_candidates(itunes);
+        assert_eq!(it_cands.len(), 1);
+        assert_eq!(it_cands[0].0, "BIRDS OF A FEATHER");
+        assert_eq!(it_cands[0].1, "Billie Eilish");
+
+        let deezer = r#"{"data":[{"title":"Cắt Đôi Nỗi Sầu","duration":184,"artist":{"name":"Tăng Duy Tân"},"album":{"title":"Single"}}]}"#;
+        let dz_cands = resolver::parse_deezer_candidates(deezer);
+        assert_eq!(dz_cands[0].0, "Cắt Đôi Nỗi Sầu");
+        assert_eq!(dz_cands[0].1, "Tăng Duy Tân");
+
+        // AI single-track JSON wrapped in markdown fence (including search_keywords & Vietnamese reason)
+        let ai_fenced = "```json\n{\"is_music\":true,\"title\":\"你的答案\",\"artist\":\"阿冗\",\"alt_titles\":[\"Đáp Án Của Bạn\"],\"search_keywords\":[\"你的答案 阿冗\",\"Đáp Án Của Bạn\"],\"language\":\"zh\",\"version\":\"original\",\"providers\":[\"netease\",\"qqmusic\",\"kugou\"],\"reason\":\"Nhạc Hoa gốc ghi trong mô tả, ưu tiên NetEase/QQ\"}\n```";
+        let id = resolver::parse_ai_song_identity(ai_fenced).expect("parse AI song JSON");
+        assert!(id.is_music);
+        assert_eq!(id.title, "你的答案");
+        assert_eq!(id.artist, "阿冗");
+        assert_eq!(id.search_keywords[0], "你的答案 阿冗");
+        assert_eq!(id.providers[0], "netease");
+        assert!(id.reason.contains("NetEase"));
+
+        // Verify AI prompt includes YouTube ID, URL, playback position, Content ID, chapters, and local tracklist
+        let prompt_ctx = TrackContext {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "1 Hour Mix".into(),
+            duration: 3600.0,
+            current_position: 1112.0,
+            chapters: vec![(0.0, "Song 1".into()), (1000.0, "Song 2".into())],
+            local_tracklist: vec![(Some(0.0), "Song 1 - Artist A".into())],
+            music_attributions: vec![MusicAttribution {
+                track: "Never Gonna Give You Up".into(),
+                artist: "Rick Astley".into(),
+                album: String::new(),
+            }],
+            ..Default::default()
+        };
+        let prompt_txt = resolver::build_ai_song_user_prompt(&prompt_ctx);
+        assert!(prompt_txt.contains("dQw4w9WgXcQ"));
+        assert!(prompt_txt.contains("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(prompt_txt.contains("18:32"));
+        assert!(prompt_txt.contains("LocalExtractedTracklist"));
+        assert!(prompt_txt.contains("YouTubeContentID_Music"));
+
+        // Verify AI-directed 2-wave provider split obeys AI's top 2 platforms
+        let (w1, w2) = split_ai_provider_waves(
+            ProviderConfig::default(),
+            &[ProviderId::Netease, ProviderId::QqMusic, ProviderId::Lrclib],
+        );
+        assert!(w1.enable_netease && w1.enable_qqmusic);
+        assert!(!w1.enable_lrclib && !w1.enable_amll && !w1.enable_kugou);
+        assert!(w2.enable_lrclib && w2.enable_amll && w2.enable_kugou && !w2.enable_netease);
+
+        // AI 1-hour compilation tracklist JSON
+        let ai_tl = r#"{"isCompilation":true,"tracks":[{"startSec":0,"title":"Cắt Đôi Nỗi Sầu","artist":"Tăng Duy Tân","language":"vi","providers":["lrclib","qqmusic"]},{"startSec":245,"title":"你的答案","artist":"阿冗","language":"zh","providers":["netease","qqmusic"]}]}"#;
+        let (is_comp, tracks) =
+            resolver::parse_ai_tracklist_json(ai_tl).expect("parse AI tracklist JSON");
+        assert!(is_comp);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[1].start_sec, Some(245.0));
+        assert_eq!(tracks[1].title, "你的答案");
+        assert_eq!(tracks[1].providers[0], "netease");
     }
 
     #[test]
@@ -884,6 +1898,7 @@ mod tests {
         let k_mv = track_cache_key("son tung|lac troi", 295.0, p_all);
         let k_no_qq = track_cache_key("son tung|lac troi", 232.0, p_no_qq);
 
+        assert!(k_spotify.starts_with("v2|"));
         assert_ne!(k_spotify, k_mv, "Different song lengths must separate cache keys");
         assert_ne!(k_spotify, k_no_qq, "Provider toggle must invalidate stale cache key");
     }
@@ -908,47 +1923,49 @@ mod tests {
     fn test_cache_ttl_negative_and_plain_logic() {
         let now = 1_700_000_000i64;
         let neg_fresh = DiskCacheEntry {
-            cached_at_unix: now - 3600,
+            cached_at_unix: now - 600,
             not_found: true,
+            ai_tried: false,
             matched: None,
         };
         assert!(matches!(
-            evaluate_cache_entry(neg_fresh, now),
+            evaluate_cache_entry(neg_fresh, now, false),
             CacheLookup::NegativeHit
         ));
 
         let neg_old = DiskCacheEntry {
             cached_at_unix: now - NEGATIVE_CACHE_TTL_SECS - 10,
             not_found: true,
+            ai_tried: false,
             matched: None,
         };
         assert!(matches!(
-            evaluate_cache_entry(neg_old, now),
+            evaluate_cache_entry(neg_old, now, false),
             CacheLookup::Miss
         ));
 
         let plain_old = DiskCacheEntry {
             cached_at_unix: now - PLAIN_CACHE_TTL_SECS - 10,
             not_found: false,
+            ai_tried: false,
             matched: Some(MatchedLyrics {
                 raw_lrc: "hello".into(),
                 duration: 180.0,
                 provider: "lrclib_plain".into(),
                 is_plain: true,
                 format: LyricFormat::Plain,
-                secondary_lrc: None,
-                is_reference_fallback: false,
-                matched_duration: None,
+                ..Default::default()
             }),
         };
         assert!(matches!(
-            evaluate_cache_entry(plain_old, now),
+            evaluate_cache_entry(plain_old, now, false),
             CacheLookup::Miss
         ));
 
         let synced_fresh = DiskCacheEntry {
             cached_at_unix: now - 100,
             not_found: false,
+            ai_tried: false,
             matched: Some(MatchedLyrics {
                 raw_lrc: "[00:01.00] hi".into(),
                 duration: 180.0,
@@ -956,11 +1973,11 @@ mod tests {
                 is_plain: false,
                 format: LyricFormat::Yrc,
                 secondary_lrc: Some("[00:01.00] xin chào".into()),
-                is_reference_fallback: false,
                 matched_duration: Some(180.0),
+                ..Default::default()
             }),
         };
-        match evaluate_cache_entry(synced_fresh, now) {
+        match evaluate_cache_entry(synced_fresh, now, false) {
             CacheLookup::Hit(m) => {
                 assert_eq!(m.provider, "cache:netease_yrc");
                 assert_eq!(m.format, LyricFormat::Yrc);
@@ -969,22 +1986,25 @@ mod tests {
             _ => panic!("Expected cache hit"),
         }
 
-        // Reference fallback (original lyrics used for a Remix) expires after 3 days, not 90 days!
         let ref_old = DiskCacheEntry {
             cached_at_unix: now - REFERENCE_FALLBACK_CACHE_TTL_SECS - 10,
             not_found: false,
+            ai_tried: false,
             matched: Some(MatchedLyrics {
                 raw_lrc: "[00:01.00] hi".into(),
                 duration: 180.0,
                 provider: "lrclib_exact".into(),
                 is_plain: false,
                 format: LyricFormat::Lrc,
-                secondary_lrc: None,
                 is_reference_fallback: true,
                 matched_duration: Some(180.0),
+                ..Default::default()
             }),
         };
-        assert!(matches!(evaluate_cache_entry(ref_old, now), CacheLookup::Miss));
+        assert!(matches!(
+            evaluate_cache_entry(ref_old, now, false),
+            CacheLookup::Miss
+        ));
     }
 
     #[test]
@@ -996,12 +2016,10 @@ mod tests {
         assert_ne!(sig_orig, sig_speed);
         assert_ne!(sig_remix, sig_speed);
 
-        // False-positive guard on ordinary song titles!
         assert!(detect_version_tags("Live Forever - Oasis").is_empty());
         assert!(detect_version_tags("Discover Me").is_empty());
         assert!(detect_version_tags("Our House").is_empty());
 
-        // Plan classification
         let plan_vh = generate_search_plan("Cắt Đôi Nỗi Sầu (Vinahouse Remix)", "Tăng Duy Tân");
         assert_eq!(plan_vh.version_kind, VersionKind::StructuralRemix);
         assert!(!plan_vh.remix_hyps.is_empty());
@@ -1010,14 +2028,10 @@ mod tests {
         let plan_su = generate_search_plan("Em Của Ngày Hôm Qua (Speed Up)", "Sơn Tùng M-TP");
         assert_eq!(plan_su.version_kind, VersionKind::LinearTempoShift);
 
-        // Two-way penalty: when searching a Remix, actual Remix candidate beats Original!
         let pen_remix_cand =
             version_tag_penalty("Cắt Đôi Nỗi Sầu (Vinahouse Remix)", &plan_vh.query_tags);
         let pen_orig_cand = version_tag_penalty("Cắt Đôi Nỗi Sầu", &plan_vh.query_tags);
-        assert!(
-            pen_remix_cand < pen_orig_cand,
-            "Remix candidate ({pen_remix_cand}) must beat Original ({pen_orig_cand})"
-        );
+        assert!(pen_remix_cand < pen_orig_cand);
     }
 
     #[test]
@@ -1026,31 +2040,33 @@ mod tests {
             raw_lrc: "<tt></tt>".into(),
             duration: 200.0,
             provider: "amll_ttml".into(),
-            is_plain: false,
             format: LyricFormat::Ttml,
-            secondary_lrc: None,
-            is_reference_fallback: false,
             matched_duration: Some(200.0), // 3:20 album edit
+            match_score: 960.0,
+            title_sim: 1.0,
+            artist_sim: 1.0,
+            ..Default::default()
         };
         let lrclib_mv = MatchedLyrics {
             raw_lrc: "[00:45.00] MV start".into(),
             duration: 280.0,
             provider: "lrclib_exact".into(),
-            is_plain: false,
             format: LyricFormat::Lrc,
-            secondary_lrc: None,
-            is_reference_fallback: false,
             matched_duration: Some(280.0), // 4:40 MV edit matching playing duration!
+            match_score: 1120.0,
+            title_sim: 1.0,
+            artist_sim: 1.0,
+            ..Default::default()
         };
         let ne_short_trans = MatchedLyrics {
             raw_lrc: "[00:05.00] orig".into(),
             duration: 200.0,
             provider: "netease".into(),
-            is_plain: false,
             format: LyricFormat::Lrc,
             secondary_lrc: Some("[00:05.00] misaligned translation".into()),
-            is_reference_fallback: false,
             matched_duration: Some(200.0), // 80s shorter than MV -> MUST NOT attach!
+            match_score: 760.0,
+            ..Default::default()
         };
 
         let picked = pick_best_from_pool(ProviderPool {
@@ -1064,6 +2080,10 @@ mod tests {
             query_tags: &std::collections::HashSet::new(),
             target_dur: Some(281.0),
             duration: 281.0,
+            artist_trusted: true,
+            expected_lang: ScriptLang::EnglishLatin,
+            expected_iso_lang: "en",
+            provider_priority: &[],
             allow_reference_fallback: false,
         })
         .expect("should pick duration-matched MV LRC over mismatched AMLL");
@@ -1073,5 +2093,245 @@ mod tests {
             picked.secondary_lrc, None,
             "Must NOT attach 200s translation onto 280s MV track"
         );
+    }
+
+    #[test]
+    fn test_ai_search_keyword_scores_against_canonical_title_not_keyword_string() {
+        use crate::providers::metadata::score_lyric_candidate;
+
+        let empty_tags = std::collections::HashSet::new();
+        // Bug #1 regression: passing combined keyword `"Idol YOASOBI"` as title yields 0.50 < 0.52 -> rejected!
+        let bad_t_sim = token_similarity("Idol YOASOBI", "Idol");
+        assert!(bad_t_sim < 0.52);
+        assert!(score_lyric_candidate(
+            bad_t_sim,
+            None,
+            true,
+            Some(213.0),
+            Some(213.0),
+            "Idol",
+            "",
+            &empty_tags,
+            ScriptLang::Japanese,
+            "ja",
+        )
+        .is_none());
+
+        // With query_override separating API query (`"Idol YOASOBI"`) from canonical scoring (`"Idol"`, `"YOASOBI"`):
+        let canon_t_sim = token_similarity("Idol", "Idol");
+        let canon_a_sim = token_similarity("YOASOBI", "YOASOBI");
+        let score = score_lyric_candidate(
+            canon_t_sim,
+            Some(canon_a_sim),
+            true,
+            Some(213.0),
+            Some(213.0),
+            "Idol",
+            "",
+            &empty_tags,
+            ScriptLang::Japanese,
+            "ja",
+        )
+        .expect("canonical title/artist scoring must accept exact Idol hit");
+        assert!(score >= 1100.0);
+    }
+
+    #[test]
+    fn test_negative_cache_misses_when_ai_newly_enabled() {
+        let now = 1_700_000_000i64;
+        let neg_no_ai = DiskCacheEntry {
+            cached_at_unix: now - 60,
+            not_found: true,
+            ai_tried: false,
+            matched: None,
+        };
+        assert!(matches!(
+            evaluate_cache_entry(neg_no_ai.clone(), now, false),
+            CacheLookup::NegativeHit
+        ));
+        assert!(
+            matches!(evaluate_cache_entry(neg_no_ai, now, true), CacheLookup::Miss),
+            "Enabling AI must bypass an earlier non-AI NegativeHit!"
+        );
+
+        let neg_with_ai = DiskCacheEntry {
+            cached_at_unix: now - 60,
+            not_found: true,
+            ai_tried: true,
+            matched: None,
+        };
+        assert!(matches!(
+            evaluate_cache_entry(neg_with_ai, now, true),
+            CacheLookup::NegativeHit
+        ));
+    }
+
+    #[test]
+    fn test_latin_language_detector_penalizes_english_cover_on_french_song() {
+        use crate::providers::metadata::{detect_latin_iso_lang, infer_local_iso_lang};
+
+        assert_eq!(
+            infer_local_iso_lang("Indila - Dernière Danse", ScriptLang::EnglishLatin),
+            "fr"
+        );
+
+        let french_lrc = "\
+[00:10.00] Oh ma douce souffrance pourquoi s'acharner tu recommences
+[00:16.00] Je ne suis qu'un être sans importance
+[00:22.00] Sans lui je suis un peu paro je déambule seule dans le métro
+[00:28.00] Une dernière danse pour oublier ma peine immense
+[00:34.00] Je veux m'enfuir que tout recommence dans la nuit avec toi";
+
+        let english_cover_lrc = "\
+[00:10.00] Oh my sweet suffering why do you keep going on and on
+[00:16.00] I'm just a being without importance in this cold world
+[00:22.00] Without him I don't know where to go when you are not here
+[00:28.00] One last dance to forget all my pain and heartache tonight
+[00:34.00] I want to run away so we can start all over again with you";
+
+        assert_eq!(detect_latin_iso_lang(french_lrc), Some("fr"));
+        assert_eq!(detect_latin_iso_lang(english_cover_lrc), Some("en"));
+
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            lyric_language_penalty(
+                french_lrc,
+                "Dernière Danse",
+                ScriptLang::EnglishLatin,
+                "fr",
+                &empty
+            ),
+            0.0
+        );
+        let pen = lyric_language_penalty(
+            english_cover_lrc,
+            "Dernière Danse",
+            ScriptLang::EnglishLatin,
+            "fr",
+            &empty,
+        );
+        assert!(
+            pen >= 480.0,
+            "English translation/cover on French song must be heavily penalized, got {pen}"
+        );
+    }
+
+    #[test]
+    fn test_instrumental_placeholder_lrc_rejected_and_full_lyrics_beat_short_snippet() {
+        use crate::providers::metadata::{is_placeholder_or_stub_lrc, score_lyric_candidate};
+
+        let placeholder = "[00:00.00] 纯音乐，请欣赏";
+        assert!(is_placeholder_or_stub_lrc(placeholder, Some(210.0)));
+
+        let stub = "[00:05.00] Line one\n[00:10.00] Line two";
+        assert!(is_placeholder_or_stub_lrc(stub, Some(210.0)));
+
+        let empty = std::collections::HashSet::new();
+        assert!(score_lyric_candidate(
+            1.0,
+            Some(1.0),
+            true,
+            Some(210.0),
+            Some(210.0),
+            "Test Song",
+            placeholder,
+            &empty,
+            ScriptLang::Chinese,
+            "zh",
+        )
+        .is_none());
+
+        let short_snippet = (0..6)
+            .map(|i| format!("[00:{:02}.00] Short preview lyric line number {}", 5 + i * 5, i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full_lrc = (0..32)
+            .map(|i| {
+                let sec = 8 + i * 6;
+                format!(
+                    "[{:02}:{:02}.00] Full authentic song lyric line number {}",
+                    sec / 60,
+                    sec % 60,
+                    i + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let snippet_score = score_lyric_candidate(
+            1.0,
+            Some(1.0),
+            true,
+            Some(210.0),
+            Some(210.0),
+            "Test Song",
+            &short_snippet,
+            &empty,
+            ScriptLang::EnglishLatin,
+            "en",
+        )
+        .expect("6-line snippet still parseable but penalized");
+        let full_score = score_lyric_candidate(
+            1.0,
+            Some(1.0),
+            true,
+            Some(210.0),
+            Some(210.0),
+            "Test Song",
+            &full_lrc,
+            &empty,
+            ScriptLang::EnglishLatin,
+            "en",
+        )
+        .expect("full 32-line LRC accepted");
+        assert!(
+            full_score > snippet_score + 300.0,
+            "Full LRC ({full_score}) must decisively beat 35s snippet ({snippet_score})"
+        );
+    }
+
+    #[test]
+    fn test_ai_music_with_youtube_cc_first_still_searches_secondary_music_providers() {
+        let mixed_music = ResolvedTrack {
+            is_non_music: false,
+            provider_priority: vec![ProviderId::YoutubeCc, ProviderId::Lrclib, ProviderId::Amll],
+            ..Default::default()
+        };
+        assert!(
+            !should_abort_online_search_for_youtube_cc(&mixed_music),
+            "Music track with [youtube_cc, lrclib] must NOT abort online search!"
+        );
+        let (w1, _) = split_ai_provider_waves(
+            ProviderConfig::default(),
+            &mixed_music.provider_priority,
+        );
+        assert!(w1.enable_lrclib && w1.enable_amll);
+
+        let non_music = ResolvedTrack {
+            is_non_music: true,
+            provider_priority: vec![ProviderId::YoutubeCc],
+            ..Default::default()
+        };
+        assert!(should_abort_online_search_for_youtube_cc(&non_music));
+
+        let cc_only = ResolvedTrack {
+            is_non_music: false,
+            provider_priority: vec![ProviderId::YoutubeCc],
+            ..Default::default()
+        };
+        assert!(should_abort_online_search_for_youtube_cc(&cc_only));
+
+        // 1-hour compilation AI cache key separates minute 3 vs minute 25
+        let mut mix_ctx = TrackContext {
+            video_id: "mix12345678".into(),
+            title: "1 Hour Best Songs".into(),
+            duration: 3600.0,
+            current_position: 185.0,
+            ..Default::default()
+        };
+        let k_m3 = resolver::build_ai_song_cache_key(&mix_ctx);
+        mix_ctx.current_position = 1520.0;
+        let k_m25 = resolver::build_ai_song_cache_key(&mix_ctx);
+        assert_ne!(k_m3, k_m25);
     }
 }

@@ -12,7 +12,11 @@
   let cachedVideoId = '';
   let cachedCaptions = null;
   let cachedLang = '';
+  let cachedCcUserEnabled = false;
+  let cachedCcIsAsr = false;
+  let requestedPreferredCcLang = '';
   let sentCaptionsForVideo = '';
+  let sentMetaKey = '';
   let lastLiveCaption = '';
   let lastSentKey = '';
   let observedContainer = null;
@@ -22,11 +26,26 @@
   let contextDead = false;
   let heartbeatTimer = null;
 
-  // Parsed description / chapter music tracklist for Nonstop / Mix / Album / Remix videos
+  // Verified metadata from MAIN-world `VIDEO_META` (strictly matched to current `videoId`, eliminates SPA stale titles!)
+  let verifiedMeta = {
+    videoId: '',
+    title: '',
+    author: '',
+    lengthSeconds: 0,
+    description: '',
+    keywords: [],
+    category: '',
+    chapters: [],
+    musicAttribution: null,
+    musicAttributions: [],
+  };
+
+  // Parsed description / chapter / Content ID / AI music tracklist for Nonstop / Mix / Album videos
   let tracklistVideoId = '';
   let tracklistInfo = {
     hasTimestamps: false,
     autoEnabled: false,
+    aiExtracted: false,
     parentVersionTag: '',
     tracks: [],
   };
@@ -210,8 +229,18 @@
     return el ? (el.innerText || el.textContent || '').trim() : '';
   }
 
-  function updateTracklistForVideo(videoId, videoTitle, description, chapters, videoDur) {
+  function updateTracklistForVideo(
+    videoId,
+    videoTitle,
+    description,
+    chapters,
+    videoDur,
+    musicAttributions = [],
+  ) {
     if (!videoId || videoId.startsWith('ytm:')) return;
+    // Never overwrite an AI-extracted tracklist for the same video
+    if (tracklistVideoId === videoId && tracklistInfo.aiExtracted) return;
+
     const descText = (description || '').trim() || readDescriptionFromDom();
     const maxDur = Number.isFinite(videoDur) && videoDur > 15 ? videoDur : 0;
 
@@ -238,10 +267,19 @@
           startSec: t.startSec,
           durationSec: Math.round(estDur),
           label: t.label,
+          artist: '',
+          language: '',
+          providers: [],
         };
       });
       tracklistVideoId = videoId;
-      tracklistInfo = { hasTimestamps: true, autoEnabled, parentVersionTag, tracks };
+      tracklistInfo = {
+        hasTimestamps: true,
+        autoEnabled,
+        aiExtracted: false,
+        parentVersionTag,
+        tracks,
+      };
       return;
     }
 
@@ -251,12 +289,37 @@
       tracklistInfo = {
         hasTimestamps: false,
         autoEnabled: false,
+        aiExtracted: false,
         parentVersionTag,
         tracks: untimed.map((t, idx) => ({
           idx,
           startSec: null,
           durationSec: 240,
           label: t.label,
+          artist: '',
+          language: '',
+          providers: [],
+        })),
+      };
+      return;
+    }
+
+    // Fallback: YouTube Content ID multi-song list ("Music in this video" on 1-hour compilations!)
+    if (Array.isArray(musicAttributions) && musicAttributions.length >= 2) {
+      tracklistVideoId = videoId;
+      tracklistInfo = {
+        hasTimestamps: false,
+        autoEnabled: false,
+        aiExtracted: false,
+        parentVersionTag,
+        tracks: musicAttributions.map((m, idx) => ({
+          idx,
+          startSec: null,
+          durationSec: 240,
+          label: m.artist ? `${m.track} - ${m.artist}` : m.track,
+          artist: m.artist || '',
+          language: '',
+          providers: [],
         })),
       };
       return;
@@ -264,7 +327,13 @@
 
     if (tracklistVideoId !== videoId) {
       tracklistVideoId = videoId;
-      tracklistInfo = { hasTimestamps: false, autoEnabled: false, parentVersionTag, tracks: [] };
+      tracklistInfo = {
+        hasTimestamps: false,
+        autoEnabled: false,
+        aiExtracted: false,
+        parentVersionTag,
+        tracks: [],
+      };
     }
   }
 
@@ -331,7 +400,11 @@
     cachedVideoId = '';
     cachedCaptions = null;
     cachedLang = '';
+    cachedCcUserEnabled = false;
+    cachedCcIsAsr = false;
+    requestedPreferredCcLang = '';
     sentCaptionsForVideo = '';
+    sentMetaKey = '';
     lastLiveCaption = '';
     lastSentKey = '';
     pausedAtMs = 0;
@@ -387,24 +460,49 @@
       cachedVideoId = currentId || incomingId;
       cachedCaptions = ev.data.cues;
       cachedLang = ev.data.lang || '';
+      cachedCcUserEnabled = Boolean(ev.data.userEnabled);
+      cachedCcIsAsr = Boolean(ev.data.isAsr);
       sentCaptionsForVideo = ''; // Force sending captions on next push
       pushUpdate(true);
     } else if (ev.data.type === 'VIDEO_META') {
       const currentId = getVideoId();
       const incomingId = ev.data.videoId || '';
-      if (!currentId || (incomingId && currentId !== incomingId)) return;
+      if (!currentId) return;
+      if (currentId.startsWith('ytm:')) {
+        // On music.youtube.com, content.js uses synthetic `ytm:Artist:Title` while injected.js sends 11-char videoId
+        const curTitle = (navigator.mediaSession?.metadata?.title || '').trim().toLowerCase();
+        const incTitle = (ev.data.title || '').trim().toLowerCase();
+        if (curTitle && incTitle && !incTitle.includes(curTitle) && !curTitle.includes(incTitle)) {
+          return;
+        }
+      } else if (incomingId && currentId !== incomingId) {
+        return;
+      }
       const vid = findMainVideo();
       const dur = vid && Number.isFinite(vid.duration) ? vid.duration : ev.data.lengthSeconds || 0;
+      verifiedMeta = {
+        videoId: currentId,
+        title: ev.data.title || '',
+        author: ev.data.author || '',
+        lengthSeconds: dur,
+        description: ev.data.description || '',
+        keywords: Array.isArray(ev.data.keywords) ? ev.data.keywords : [],
+        category: ev.data.category || '',
+        chapters: Array.isArray(ev.data.chapters) ? ev.data.chapters : [],
+        musicAttribution: ev.data.musicAttribution || null,
+        musicAttributions: Array.isArray(ev.data.musicAttributions) ? ev.data.musicAttributions : [],
+      };
       updateTracklistForVideo(
         currentId,
-        ev.data.title || '',
-        ev.data.description || '',
-        ev.data.chapters || [],
+        verifiedMeta.title,
+        verifiedMeta.description,
+        verifiedMeta.chapters,
         dur,
+        verifiedMeta.musicAttributions,
       );
-      if (tracklistInfo.autoEnabled && tracklistInfo.tracks.length >= 2) {
-        pushUpdate(true);
-      }
+      // Force sending upgraded metadata (title, description, keywords, Content ID) to desktop app immediately!
+      sentMetaKey = '';
+      pushUpdate(true);
     }
   });
 
@@ -472,14 +570,26 @@
     const isAd = Boolean(player && player.classList.contains('ad-showing'));
 
     const meta = navigator.mediaSession?.metadata;
-    const rawTitle =
-      meta?.title ||
+    const isYtMusic = location.hostname === 'music.youtube.com';
+    const hasVerified = Boolean(verifiedMeta.videoId && verifiedMeta.videoId === videoId);
+    const domTitle =
       document.querySelector('h1.ytd-watch-metadata yt-formatted-string')?.textContent?.trim() ||
-      document.title.replace(/\s*-\s*(YouTube|YouTube Music).*$/i, '').trim();
-    const rawArtist =
-      meta?.artist ||
-      document.querySelector('#owner #channel-name a')?.textContent?.trim() ||
       '';
+    const docTitle = document.title
+      .replace(/^\(\d+\)\s*/, '')
+      .replace(/\s*-\s*(YouTube|YouTube Music).*$/i, '')
+      .trim();
+    const domArtist =
+      document.querySelector('#owner #channel-name a')?.textContent?.trim() || '';
+
+    // On www.youtube.com, prioritize verified playerResponse metadata -> DOM h1 -> mediaSession -> document.title
+    // so SPA navigation NEVER sends a stale title from the previous video!
+    const rawTitle = isYtMusic
+      ? meta?.title || (hasVerified ? verifiedMeta.title : '') || docTitle
+      : (hasVerified && verifiedMeta.title) || domTitle || meta?.title || docTitle;
+    const rawArtist = isYtMusic
+      ? meta?.artist || (hasVerified ? verifiedMeta.author : '') || ''
+      : (hasVerified && verifiedMeta.author) || domArtist || meta?.artist || '';
 
     if (!rawTitle) return null;
 
@@ -515,14 +625,38 @@
       cachedVideoId = state.videoId;
       cachedCaptions = null;
       cachedLang = '';
+      cachedCcUserEnabled = false;
+      cachedCcIsAsr = false;
+      requestedPreferredCcLang = '';
       sentCaptionsForVideo = '';
+      sentMetaKey = '';
       lastLiveCaption = '';
       manualTrackIdx = null;
       manualTrackAnchorSec = 0;
       tracklistVideoId = '';
-      tracklistInfo = { hasTimestamps: false, autoEnabled: false, parentVersionTag: '', tracks: [] };
+      tracklistInfo = {
+        hasTimestamps: false,
+        autoEnabled: false,
+        aiExtracted: false,
+        parentVersionTag: '',
+        tracks: [],
+      };
+      if (verifiedMeta.videoId !== state.videoId) {
+        verifiedMeta = {
+          videoId: '',
+          title: '',
+          author: '',
+          lengthSeconds: 0,
+          description: '',
+          keywords: [],
+          category: '',
+          chapters: [],
+          musicAttribution: null,
+          musicAttributions: [],
+        };
+      }
       // Immediate DOM description fallback before MAIN-world VIDEO_META arrives
-      updateTracklistForVideo(state.videoId, state.title, '', [], state.duration);
+      updateTracklistForVideo(state.videoId, state.title, '', [], state.duration, []);
       window.postMessage(
         {
           source: 'FLOAT_LYRIC_YT_CONTENT',
@@ -537,14 +671,19 @@
     const liveChanged = Boolean(liveText && liveText !== lastLiveCaption);
     if (liveChanged) lastLiveCaption = liveText;
 
-    // Description Tracklist mode activates when:
+    // Description / AI Tracklist mode activates when:
     // - User explicitly selected a song from the Popup Tracklist panel (`manualTrackIdx !== null`), OR
-    // - Auto-detected music mix tracklist AND YouTube CC is NOT active (never hijacks spoken CC videos!)
-    const hasActiveCc = Boolean(
-      (Array.isArray(cachedCaptions) && cachedCaptions.length > 0) || liveText,
+    // - Auto-detected / AI-extracted music mix tracklist (`autoEnabled || aiExtracted`) — NEVER blocked by YT CC toggle!
+    const hasActiveUserCc = Boolean(
+      (Array.isArray(cachedCaptions) && cachedCaptions.length > 0 && cachedCcUserEnabled) ||
+        liveText,
     );
     const activeTrackMatch =
-      !state.isAd && (manualTrackIdx !== null || !hasActiveCc)
+      !state.isAd &&
+      (manualTrackIdx !== null ||
+        tracklistInfo.autoEnabled ||
+        tracklistInfo.aiExtracted ||
+        !hasActiveUserCc)
         ? findActiveTrackForTime(state.position)
         : null;
 
@@ -554,19 +693,34 @@
     let effectivePos = state.position;
     let effectiveDur = state.duration;
     let effectiveSite = state.sourceSite;
+    let effectivePrefLang = undefined;
+    let effectivePrefProviders = undefined;
+    let effectiveSearchKeywords = undefined;
     let useTracklistMode = false;
 
     if (activeTrackMatch) {
       const tr = activeTrackMatch.track;
       useTracklistMode = true;
       effectiveVideoId = `yttrk:${state.videoId}:${tr.idx}`;
-      // Pass full "Song - Artist" in `title` with empty `artist` so Rust's bidirectional hypothesis
-      // matcher handles both "Tên Bài - Ca Sĩ" and "Artist - Title" without DJ channel pollution!
-      effectiveTitle = formatTrackQueryTitle(tr.label, tracklistInfo.parentVersionTag);
-      effectiveArtist = '';
+      if (tr.artist) {
+        effectiveTitle = formatTrackQueryTitle(tr.label, tracklistInfo.parentVersionTag);
+        effectiveArtist = tr.artist;
+      } else {
+        effectiveTitle = formatTrackQueryTitle(tr.label, tracklistInfo.parentVersionTag);
+        effectiveArtist = '';
+      }
       effectivePos = activeTrackMatch.relativePos;
       effectiveDur = activeTrackMatch.duration;
-      effectiveSite = `List (${tr.idx + 1}/${tracklistInfo.tracks.length})`;
+      effectiveSite = tracklistInfo.aiExtracted
+        ? `AI List (${tr.idx + 1}/${tracklistInfo.tracks.length})`
+        : `List (${tr.idx + 1}/${tracklistInfo.tracks.length})`;
+      if (tr.language) effectivePrefLang = tr.language;
+      if (Array.isArray(tr.providers) && tr.providers.length > 0) {
+        effectivePrefProviders = tr.providers;
+      }
+      if (Array.isArray(tr.searchKeywords) && tr.searchKeywords.length > 0) {
+        effectiveSearchKeywords = tr.searchKeywords;
+      }
     }
 
     const shouldAttachCaptions =
@@ -576,12 +730,32 @@
       cachedCaptions.length > 0 &&
       sentCaptionsForVideo !== state.videoId;
 
+    // Attach rich metadata (description, keywords, Content ID, category) ONLY ONCE per video/meta change
+    const hasVerifiedMeta = verifiedMeta.videoId === state.videoId;
+    const curMetaSig = `${effectiveVideoId}|${effectiveTitle}|${hasVerifiedMeta ? verifiedMeta.description.length : 0}|${hasVerifiedMeta && verifiedMeta.musicAttribution ? verifiedMeta.musicAttribution.track : ''}`;
+    const shouldAttachMeta = !useTracklistMode && !state.isAd && curMetaSig !== sentMetaKey;
+
     // Suppress redundant updates while paused or during an unchanged ad
-    const stateKey = `${effectiveVideoId}|${state.isPlaying}|${state.isAd}|${state.playbackRate.toFixed(2)}|${Math.floor(effectivePos)}`;
-    if (!force && !shouldAttachCaptions && !liveChanged && !state.isPlaying && stateKey === lastSentKey) {
+    const stateKey = `${effectiveVideoId}|${effectiveTitle}|${state.isPlaying}|${state.isAd}|${state.playbackRate.toFixed(2)}|${Math.floor(effectivePos)}`;
+    if (
+      !force &&
+      !shouldAttachCaptions &&
+      !shouldAttachMeta &&
+      !liveChanged &&
+      !state.isPlaying &&
+      stateKey === lastSentKey
+    ) {
       return;
     }
     lastSentKey = stateKey;
+
+    const descLimit = state.duration >= 600 ? 12000 : 3500;
+    const descForBridge = shouldAttachMeta
+      ? ((hasVerifiedMeta ? verifiedMeta.description : '') || readDescriptionFromDom()).slice(
+          0,
+          descLimit,
+        )
+      : undefined;
 
     const payload = {
       videoId: effectiveVideoId,
@@ -596,11 +770,47 @@
       sourceSite: effectiveSite,
       captions: shouldAttachCaptions ? cachedCaptions : undefined,
       captionsLang: shouldAttachCaptions ? cachedLang : undefined,
+      ccUserEnabled: shouldAttachCaptions ? cachedCcUserEnabled : undefined,
+      ccIsAsr: shouldAttachCaptions ? cachedCcIsAsr : undefined,
       liveCaptionText: !useTracklistMode && liveChanged ? liveText : undefined,
+      description: descForBridge && descForBridge.length > 0 ? descForBridge : undefined,
+      keywords:
+        shouldAttachMeta && hasVerifiedMeta && verifiedMeta.keywords.length > 0
+          ? verifiedMeta.keywords
+          : undefined,
+      musicAttribution:
+        shouldAttachMeta && hasVerifiedMeta && verifiedMeta.musicAttribution
+          ? verifiedMeta.musicAttribution
+          : undefined,
+      musicAttributions:
+        shouldAttachMeta && hasVerifiedMeta && verifiedMeta.musicAttributions.length > 0
+          ? verifiedMeta.musicAttributions.slice(0, 30)
+          : undefined,
+      chapters:
+        shouldAttachMeta && hasVerifiedMeta && verifiedMeta.chapters.length > 0
+          ? verifiedMeta.chapters.slice(0, 40)
+          : undefined,
+      localTracklist:
+        shouldAttachMeta && tracklistInfo.tracks.length > 0
+          ? tracklistInfo.tracks.slice(0, 40).map((t) => ({
+              startSec: t.startSec,
+              label: t.artist ? `${t.label} - ${t.artist}` : t.label,
+            }))
+          : undefined,
+      videoCategory:
+        shouldAttachMeta && hasVerifiedMeta && verifiedMeta.category
+          ? verifiedMeta.category
+          : undefined,
+      preferredLanguage: effectivePrefLang,
+      preferredProviders: effectivePrefProviders,
+      searchKeywords: effectiveSearchKeywords,
     };
 
     if (shouldAttachCaptions) {
       sentCaptionsForVideo = state.videoId;
+    }
+    if (shouldAttachMeta) {
+      sentMetaKey = curMetaSig;
     }
 
     try {
@@ -611,6 +821,32 @@
           sentCaptionsForVideo = '';
           lastSentKey = '';
           return;
+        }
+        // If AI / desktop app identified the song's real language (e.g. "fr") and our cached CC is a
+        // wrong-language translation (e.g. "en"), drop the mismatched CC and request the original-language track!
+        const prefLang =
+          resp && typeof resp.preferredCcLang === 'string'
+            ? resp.preferredCcLang.trim().toLowerCase()
+            : '';
+        if (prefLang && !state.videoId.startsWith('ytm:')) {
+          const curLangPrefix = (cachedLang || '').toLowerCase().split(/[-_]/)[0];
+          if (curLangPrefix && curLangPrefix !== prefLang) {
+            cachedCaptions = null;
+            cachedLang = '';
+            sentCaptionsForVideo = state.videoId;
+          }
+          if (requestedPreferredCcLang !== prefLang && curLangPrefix !== prefLang) {
+            requestedPreferredCcLang = prefLang;
+            window.postMessage(
+              {
+                source: 'FLOAT_LYRIC_YT_CONTENT',
+                type: 'REQUEST_CC_LANG',
+                videoId: state.videoId,
+                lang: prefLang,
+              },
+              location.origin,
+            );
+          }
         }
         if (
           resp &&
@@ -657,9 +893,14 @@
   try {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (contextDead || !msg || !msg.type) return;
+      if (msg.type === 'FL_YT_PING_ALIVE') {
+        sendResponse({ ok: true, videoId: getVideoId() });
+        return false;
+      }
       if (msg.type === 'FL_YT_PING_RECONNECT') {
         lastSentKey = '';
         sentCaptionsForVideo = '';
+        sentMetaKey = '';
         const curId = getVideoId();
         if (curId && !curId.startsWith('ytm:')) {
           window.postMessage(
@@ -673,21 +914,103 @@
       }
       if (msg.type === 'FL_YT_GET_TRACKLIST') {
         const st = readMediaState();
+        const hasV = Boolean(st && verifiedMeta.videoId === st.videoId);
         if (st && tracklistVideoId !== st.videoId) {
-          updateTracklistForVideo(st.videoId, st.title, '', [], st.duration);
+          updateTracklistForVideo(
+            st.videoId,
+            st.title,
+            hasV ? verifiedMeta.description : '',
+            hasV ? verifiedMeta.chapters : [],
+            st.duration,
+            hasV ? verifiedMeta.musicAttributions : [],
+          );
         }
         const activeMatch = st ? findActiveTrackForTime(st.position) : null;
+        const descNow = (hasV ? verifiedMeta.description : '') || readDescriptionFromDom();
         sendResponse({
           ok: true,
           videoId: st?.videoId || '',
           videoTitle: st?.title || '',
+          duration: st?.duration || 0,
           hasTimestamps: tracklistInfo.hasTimestamps,
           autoEnabled: tracklistInfo.autoEnabled,
+          aiExtracted: tracklistInfo.aiExtracted,
           parentVersionTag: tracklistInfo.parentVersionTag,
           activeIdx: activeMatch ? activeMatch.track.idx : null,
           manualIdx: manualTrackIdx,
           tracks: tracklistInfo.tracks,
+          rawMeta: st
+            ? {
+                videoId: st.videoId,
+                title: st.title,
+                duration: st.duration,
+                currentPosition: st.position || 0,
+                description: descNow.slice(0, 12000),
+                keywords: hasV ? verifiedMeta.keywords : [],
+                chapters: hasV ? verifiedMeta.chapters : [],
+                localTracklist: tracklistInfo.tracks.slice(0, 60).map((t) => ({
+                  startSec: t.startSec,
+                  label: t.artist ? `${t.label} - ${t.artist}` : t.label,
+                })),
+                musicAttributions: hasV ? verifiedMeta.musicAttributions : [],
+              }
+            : null,
         });
+        return false;
+      }
+      if (msg.type === 'FL_YT_APPLY_AI_TRACKLIST') {
+        const st = readMediaState();
+        const items = Array.isArray(msg.tracks) ? msg.tracks : [];
+        if (st && items.length > 0) {
+          const maxDur = Number.isFinite(st.duration) && st.duration > 15 ? st.duration : 0;
+          const hasTimestamps = items.some(
+            (t) => typeof t.startSec === 'number' && Number.isFinite(t.startSec),
+          );
+          const sorted = hasTimestamps
+            ? items
+                .slice()
+                .sort((a, b) => (a.startSec ?? 0) - (b.startSec ?? 0))
+            : items;
+          const parentVersionTag = detectParentVersionTag(st.title);
+          const tracks = sorted.map((t, idx) => {
+            const startSec =
+              typeof t.startSec === 'number' && Number.isFinite(t.startSec)
+                ? Math.max(0, t.startSec)
+                : null;
+            const nextStart = sorted[idx + 1]?.startSec;
+            const estDur =
+              startSec !== null && typeof nextStart === 'number'
+                ? Math.max(15, nextStart - startSec)
+                : startSec !== null && maxDur > startSec
+                  ? Math.max(15, maxDur - startSec)
+                  : 240;
+            return {
+              idx,
+              startSec,
+              durationSec: Math.round(estDur),
+              label: t.title || '',
+              artist: t.artist || '',
+              searchKeywords: Array.isArray(t.searchKeywords) ? t.searchKeywords : [],
+              language: t.language || '',
+              providers: Array.isArray(t.providers) ? t.providers : [],
+            };
+          });
+          tracklistVideoId = st.videoId;
+          manualTrackIdx = null;
+          manualTrackAnchorSec = 0;
+          tracklistInfo = {
+            hasTimestamps,
+            autoEnabled: hasTimestamps && tracks.length >= 2,
+            aiExtracted: true,
+            parentVersionTag,
+            tracks,
+          };
+          lastSentKey = '';
+          pushUpdate(true, true);
+          sendResponse({ ok: true, count: tracks.length });
+          return false;
+        }
+        sendResponse({ ok: false });
         return false;
       }
       if (msg.type === 'FL_YT_SELECT_TRACK') {
