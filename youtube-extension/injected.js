@@ -90,7 +90,7 @@
         lang: lang || '',
         cues,
       },
-      '*',
+      location.origin,
     );
   }
 
@@ -226,7 +226,8 @@
   }
 
   window.addEventListener('message', (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_CONTENT') return;
+    if (ev.source !== window || ev.origin !== location.origin) return;
+    if (!ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_CONTENT') return;
     if (ev.data.type === 'REQUEST_CAPTIONS') {
       const reqId = ev.data.videoId || getCurrentVideoId();
       if (reqId && reqId !== resolvedVideoId) {

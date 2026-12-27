@@ -3,10 +3,12 @@ use crate::lrc::{detect_lyric_format, LyricFormat};
 use crate::providers::amll::AmllProvider;
 use crate::providers::lrclib::{self, LrclibItem};
 use crate::providers::{
-    detect_version_tags, generate_query_hypotheses, kugou, netease, ProviderConfig,
+    detect_version_tags, generate_query_hypotheses, kugou, netease, qqmusic, track_cache_key,
+    track_offset_key, ProviderConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use crate::providers::track_signature;
@@ -21,13 +23,13 @@ pub struct MatchedLyrics {
     pub raw_lrc: String,
     pub duration: f64,
     /// "override" | "cache:<provider>" | "amll_ttml" | "lrclib_exact" | "lrclib_cleaned"
-    /// | "netease_yrc" | "netease" | "kugou_krc" | "kugou" | "lrclib_plain"
+    /// | "netease_yrc" | "netease" | "qqmusic" | "kugou_krc" | "kugou" | "lrclib_plain"
     pub provider: String,
     #[serde(default)]
     pub is_plain: bool,
     #[serde(default)]
     pub format: LyricFormat,
-    /// Optional separate secondary LRC track (e.g. NetEase `tlyric` / `romalrc`)
+    /// Optional separate secondary LRC track (e.g. NetEase `tlyric` / `romalrc` or QQ `trans`)
     #[serde(default)]
     pub secondary_lrc: Option<String>,
 }
@@ -56,11 +58,11 @@ fn now_unix_secs() -> i64 {
 }
 
 // ================================================================
-// Persistent Disk Cache (with TTL & Negative Cache) + Manual Overrides
+// Persistent Disk Cache (Duration + Provider-aware TTL) & Manual Overrides
 // ================================================================
 
-pub fn load_manual_override(sig: &str) -> Option<MatchedLyrics> {
-    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(sig)));
+fn load_override_by_key(key: &str) -> Option<MatchedLyrics> {
+    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(key)));
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -77,28 +79,45 @@ pub fn load_manual_override(sig: &str) -> Option<MatchedLyrics> {
     })
 }
 
-pub fn has_manual_override(sig: &str) -> bool {
+pub fn load_manual_override(sig: &str, duration: f64) -> Option<MatchedLyrics> {
+    let scoped = track_offset_key(sig, duration);
+    if scoped != sig {
+        if let Some(ov) = load_override_by_key(&scoped) {
+            return Some(ov);
+        }
+    }
+    load_override_by_key(sig)
+}
+
+pub fn has_manual_override(sig: &str, duration: f64) -> bool {
     if sig.is_empty() {
         return false;
     }
+    let scoped = track_offset_key(sig, duration);
     overrides_dir()
-        .join(format!("{}.lrc", fnv1a_hex(sig)))
+        .join(format!("{}.lrc", fnv1a_hex(&scoped)))
         .is_file()
+        || overrides_dir()
+            .join(format!("{}.lrc", fnv1a_hex(sig)))
+            .is_file()
 }
 
-pub fn save_manual_override(sig: &str, raw_lrc: &str) {
-    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(sig)));
+pub fn save_manual_override(sig: &str, duration: f64, raw_lrc: &str) {
+    let key = track_offset_key(sig, duration);
+    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(&key)));
     let _ = fs::write(path, raw_lrc.trim_start_matches('\u{feff}'));
 }
 
-pub fn clear_manual_override(sig: &str) {
-    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(sig)));
-    let _ = fs::remove_file(path);
+pub fn clear_manual_override(sig: &str, duration: f64) {
+    let scoped = track_offset_key(sig, duration);
+    let _ = fs::remove_file(overrides_dir().join(format!("{}.lrc", fnv1a_hex(&scoped))));
+    let _ = fs::remove_file(overrides_dir().join(format!("{}.lrc", fnv1a_hex(sig))));
 }
 
-pub fn clear_cached_entry(sig: &str) {
-    let path = cache_dir().join(format!("{}.json", fnv1a_hex(sig)));
-    let _ = fs::remove_file(path);
+pub fn clear_cached_entry(sig: &str, duration: f64, pcfg: ProviderConfig) {
+    let scoped = track_cache_key(sig, duration, pcfg);
+    let _ = fs::remove_file(cache_dir().join(format!("{}.json", fnv1a_hex(&scoped))));
+    let _ = fs::remove_file(cache_dir().join(format!("{}.json", fnv1a_hex(sig))));
 }
 
 fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64) -> CacheLookup {
@@ -130,8 +149,8 @@ fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64) -> CacheLookup {
     CacheLookup::Hit(item)
 }
 
-fn load_cached(sig: &str) -> CacheLookup {
-    let path = cache_dir().join(format!("{}.json", fnv1a_hex(sig)));
+fn load_cached(cache_key: &str) -> CacheLookup {
+    let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let Ok(raw) = fs::read_to_string(&path) else {
         return CacheLookup::Miss;
     };
@@ -143,18 +162,11 @@ fn load_cached(sig: &str) -> CacheLookup {
         }
     }
 
-    if let Ok(mut legacy) = serde_json::from_str::<MatchedLyrics>(&raw) {
-        if !legacy.provider.starts_with("cache") {
-            legacy.provider = format!("cache:{}", legacy.provider);
-        }
-        return CacheLookup::Hit(legacy);
-    }
-
     CacheLookup::Miss
 }
 
-fn save_cached(sig: &str, matched: &MatchedLyrics) {
-    let path = cache_dir().join(format!("{}.json", fnv1a_hex(sig)));
+fn save_cached(cache_key: &str, matched: &MatchedLyrics) {
+    let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let entry = DiskCacheEntry {
         cached_at_unix: now_unix_secs(),
         not_found: false,
@@ -165,8 +177,8 @@ fn save_cached(sig: &str, matched: &MatchedLyrics) {
     }
 }
 
-fn save_negative_cache(sig: &str) {
-    let path = cache_dir().join(format!("{}.json", fnv1a_hex(sig)));
+fn save_negative_cache(cache_key: &str) {
+    let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let entry = DiskCacheEntry {
         cached_at_unix: now_unix_secs(),
         not_found: true,
@@ -178,29 +190,48 @@ fn save_negative_cache(sig: &str) {
 }
 
 pub struct LyricsFetcher {
-    client: reqwest::Client,
+    client: OnceLock<reqwest::Client>,
     amll: AmllProvider,
 }
 
 impl LyricsFetcher {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent("FloatLyric/0.3.0 (https://github.com/AcAndie/Float_Lyric)")
-            .timeout(Duration::from_secs(7))
-            .build()
-            .expect("Failed to create HTTP client");
         Self {
-            client,
+            client: OnceLock::new(),
             amll: AmllProvider::new(),
         }
     }
 
-    /// Parallel Multi-Provider Matcher prioritizing Word-Level Karaoke (TTML / YRC / KRC / eLRC)
-    /// over Line-Level LRC over Plain fallback:
+    /// Lazily builds the shared HTTP client on first network need so cached tracks,
+    /// local `.lrc` overrides, Showcase, and YouTube CC never load Windows TLS/Schannel DLLs.
+    fn http_client(&self) -> reqwest::Client {
+        self.client
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .user_agent("FloatLyric/0.4.0 (https://github.com/AcAndie/Float_Lyric)")
+                    .timeout(Duration::from_secs(7))
+                    .pool_max_idle_per_host(1)
+                    .pool_idle_timeout(Duration::from_secs(15))
+                    .build()
+                    .expect("Failed to create HTTP client")
+            })
+            .clone()
+    }
+
+    pub fn warmup_background(&self, pcfg: ProviderConfig) {
+        if pcfg.enable_amll {
+            self.amll
+                .trigger_background_refresh_if_needed(|| self.http_client());
+        }
+    }
+
+    /// Truly Parallel Multi-Provider Matcher prioritizing Word-Level Karaoke (TTML / YRC / KRC / eLRC)
+    /// over Line-Level LRC (LRCLIB / QQ Music / NetEase / Kugou) over Plain fallback:
     /// 0. User dropped/saved manual override (.lrc / .ttml / .yrc / .krc)
-    /// 1. Local disk cache (TTL: 24h negative, 7d plain, 90d synced)
-    /// 2. Parallel AMLL TTML DB (CC0 word-level) + LRCLIB Exact (/api/get)
-    /// 3. Parallel LRCLIB Multi-Hypothesis Search + NetEase (YRC + tlyric/romalrc) + Kugou (KRC + language)
+    /// 1. Local disk cache keyed by `(sig, duration_bucket, provider_bitmask)`
+    /// 2. Full-parallel fan-out: AMLL TTML (streaming disk index) + LRCLIB Exact + LRCLIB Search
+    ///    + NetEase (YRC + filtered tlyric/romalrc) + QQ Music (LRC + filtered trans) + Kugou (KRC)
+    /// 3. Reversed-hypothesis fallback for NetEase / QQ Music / Kugou if nothing synced found yet
     /// 4. LRCLIB Plain Lyrics fallback
     pub async fn match_track(
         &self,
@@ -212,15 +243,16 @@ impl LyricsFetcher {
         pcfg: ProviderConfig,
     ) -> Option<MatchedLyrics> {
         let sig = track_signature(title, artist);
+        let cache_key = track_cache_key(&sig, duration, pcfg);
 
         // Tier 0: Permanent user manual override
-        if let Some(ov) = load_manual_override(&sig) {
+        if let Some(ov) = load_manual_override(&sig, duration) {
             return Some(ov);
         }
 
-        // Tier 1: Local disk cache (including negative cache)
+        // Tier 1: Local disk cache (duration + provider aware)
         if !bypass_cache {
-            match load_cached(&sig) {
+            match load_cached(&cache_key) {
                 CacheLookup::Hit(cached) => return Some(cached),
                 CacheLookup::NegativeHit => return None,
                 CacheLookup::Miss => {}
@@ -232,10 +264,12 @@ impl LyricsFetcher {
         let query_tags = detect_version_tags(&format!("{title} {artist}"));
         let mut any_network_ok = false;
 
-        // Tier 2: Parallel AMLL TTML DB (CC0 syllable-level) + LRCLIB Exact (/api/get)
+        let client = self.http_client();
+
+        // Tier 2: Launch ALL enabled providers in parallel so no single slow source blocks others!
         let amll_task = if pcfg.enable_amll {
             let amll = self.amll.clone();
-            let c = self.client.clone();
+            let c = client.clone();
             let h = hyps.clone();
             let tags = query_tags.clone();
             Some(tokio::spawn(async move {
@@ -248,7 +282,7 @@ impl LyricsFetcher {
         let lrclib_exact_task = if pcfg.enable_lrclib {
             hyps.iter().find(|(_, a)| !a.is_empty()).map(|(t, a)| {
                 tokio::spawn(lrclib::fetch_exact(
-                    self.client.clone(),
+                    client.clone(),
                     t.clone(),
                     a.clone(),
                     album.to_string(),
@@ -260,34 +294,11 @@ impl LyricsFetcher {
             None
         };
 
-        let (amll_ok, amll_res) = match amll_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
-        };
-        let (ex_ok, ex_res) = match lrclib_exact_task {
-            Some(t) => t.await.unwrap_or((false, None)),
-            None => (false, None),
-        };
-        if amll_ok || ex_ok {
-            any_network_ok = true;
-        }
-
-        // Word-level AMLL TTML beats line-level LRCLIB exact!
-        if let Some(amll_hit) = amll_res {
-            save_cached(&sig, &amll_hit);
-            return Some(amll_hit);
-        }
-        if let Some(exact_hit) = ex_res {
-            save_cached(&sig, &exact_hit);
-            return Some(exact_hit);
-        }
-
-        // Tier 3: Parallel LRCLIB Multi-Hypothesis Search + NetEase (YRC+tlyric) + Kugou (KRC)
         let mut lrclib_tasks = Vec::new();
         if pcfg.enable_lrclib {
             for hyp in hyps.iter().take(3) {
                 lrclib_tasks.push(tokio::spawn(lrclib::fetch_search(
-                    self.client.clone(),
+                    client.clone(),
                     Some(hyp.clone()),
                 )));
             }
@@ -296,10 +307,25 @@ impl LyricsFetcher {
         let ne_task = if pcfg.enable_netease {
             hyps.first().map(|(ht, ha)| {
                 tokio::spawn(netease::search(
-                    self.client.clone(),
+                    client.clone(),
                     ht.clone(),
                     ha.clone(),
                     target_dur,
+                    query_tags.clone(),
+                ))
+            })
+        } else {
+            None
+        };
+
+        let qq_task = if pcfg.enable_qqmusic {
+            hyps.first().map(|(ht, ha)| {
+                tokio::spawn(qqmusic::search(
+                    client.clone(),
+                    ht.clone(),
+                    ha.clone(),
+                    target_dur,
+                    query_tags.clone(),
                 ))
             })
         } else {
@@ -309,16 +335,26 @@ impl LyricsFetcher {
         let kg_task = if pcfg.enable_kugou {
             hyps.first().map(|(ht, ha)| {
                 tokio::spawn(kugou::search(
-                    self.client.clone(),
+                    client.clone(),
                     ht.clone(),
                     ha.clone(),
                     target_dur,
+                    query_tags.clone(),
                 ))
             })
         } else {
             None
         };
 
+        // Collect all parallel results
+        let (amll_ok, amll_res) = match amll_task {
+            Some(t) => t.await.unwrap_or((false, None)),
+            None => (false, None),
+        };
+        let (ex_ok, ex_res) = match lrclib_exact_task {
+            Some(t) => t.await.unwrap_or((false, None)),
+            None => (false, None),
+        };
         let mut all_lrclib_candidates: Vec<LrclibItem> = Vec::new();
         for task in lrclib_tasks {
             let (ok, items) = task.await.unwrap_or((false, Vec::new()));
@@ -327,8 +363,11 @@ impl LyricsFetcher {
             }
             all_lrclib_candidates.extend(items);
         }
-
         let (ne_ok, ne_res) = match ne_task {
+            Some(t) => t.await.unwrap_or((false, None)),
+            None => (false, None),
+        };
+        let (qq_ok, qq_res) = match qq_task {
             Some(t) => t.await.unwrap_or((false, None)),
             None => (false, None),
         };
@@ -336,22 +375,42 @@ impl LyricsFetcher {
             Some(t) => t.await.unwrap_or((false, None)),
             None => (false, None),
         };
-        if ne_ok || kg_ok {
+
+        if amll_ok || ex_ok || ne_ok || qq_ok || kg_ok {
             any_network_ok = true;
         }
 
-        // Pick best synced candidate: prioritize word-level karaoke (YRC / KRC) > LRCLIB > line-level NetEase/Kugou
+        // Priority 1: True word-level karaoke (AMLL TTML > NetEase YRC > Kugou KRC)
+        if let Some(amll_hit) = amll_res {
+            save_cached(&cache_key, &amll_hit);
+            return Some(amll_hit);
+        }
         if let Some(ref ne) = ne_res {
             if ne.format == LyricFormat::Yrc {
-                save_cached(&sig, ne);
+                save_cached(&cache_key, ne);
                 return Some(ne.clone());
             }
         }
         if let Some(ref kg) = kg_res {
             if kg.format == LyricFormat::Krc {
-                save_cached(&sig, kg);
+                save_cached(&cache_key, kg);
                 return Some(kg.clone());
             }
+        }
+
+        // Optional bonus bilingual translation from NetEase or QQ Music
+        let bonus_secondary = ne_res
+            .as_ref()
+            .and_then(|n| n.secondary_lrc.clone())
+            .or_else(|| qq_res.as_ref().and_then(|q| q.secondary_lrc.clone()));
+
+        // Priority 2: LRCLIB Exact & Scored Search
+        if let Some(mut exact_hit) = ex_res {
+            if exact_hit.secondary_lrc.is_none() {
+                exact_hit.secondary_lrc = bonus_secondary;
+            }
+            save_cached(&cache_key, &exact_hit);
+            return Some(exact_hit);
         }
 
         if let Some((best, _)) = all_lrclib_candidates
@@ -363,8 +422,6 @@ impl LyricsFetcher {
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         {
             if let Some(ref lrc) = best.synced_lyrics {
-                // Attach NetEase bilingual translation if available alongside LRCLIB match!
-                let bonus_sec = ne_res.as_ref().and_then(|n| n.secondary_lrc.clone());
                 let matched = MatchedLyrics {
                     raw_lrc: lrc.clone(),
                     duration: if best.duration > 5.0 {
@@ -375,40 +432,58 @@ impl LyricsFetcher {
                     provider: "lrclib_cleaned".to_string(),
                     is_plain: false,
                     format: LyricFormat::Lrc,
-                    secondary_lrc: bonus_sec,
+                    secondary_lrc: bonus_secondary,
                 };
-                save_cached(&sig, &matched);
+                save_cached(&cache_key, &matched);
                 return Some(matched);
             }
         }
 
+        // Priority 3: Line-level QQ Music / NetEase / Kugou
+        if let Some(qq) = qq_res {
+            save_cached(&cache_key, &qq);
+            return Some(qq);
+        }
         if let Some(ne) = ne_res {
-            save_cached(&sig, &ne);
+            save_cached(&cache_key, &ne);
             return Some(ne);
         }
         if let Some(kg) = kg_res {
-            save_cached(&sig, &kg);
+            save_cached(&cache_key, &kg);
             return Some(kg);
         }
 
-        // Second-hypothesis fallback for NetEase + Kugou (handles reversed "Title - Artist" on Asian tracks)
+        // Tier 3: Second-hypothesis fallback (handles reversed "Title - Artist" on Asian tracks)
         if let Some((ht, ha)) = hyps.get(1) {
             let ne2 = if pcfg.enable_netease {
                 Some(tokio::spawn(netease::search(
-                    self.client.clone(),
+                    client.clone(),
                     ht.clone(),
                     ha.clone(),
                     target_dur,
+                    query_tags.clone(),
+                )))
+            } else {
+                None
+            };
+            let qq2 = if pcfg.enable_qqmusic {
+                Some(tokio::spawn(qqmusic::search(
+                    client.clone(),
+                    ht.clone(),
+                    ha.clone(),
+                    target_dur,
+                    query_tags.clone(),
                 )))
             } else {
                 None
             };
             let kg2 = if pcfg.enable_kugou {
                 Some(tokio::spawn(kugou::search(
-                    self.client.clone(),
+                    client.clone(),
                     ht.clone(),
                     ha.clone(),
                     target_dur,
+                    query_tags.clone(),
                 )))
             } else {
                 None
@@ -417,19 +492,27 @@ impl LyricsFetcher {
                 Some(t) => t.await.unwrap_or((false, None)),
                 None => (false, None),
             };
+            let (qq2_ok, qq2_res) = match qq2 {
+                Some(t) => t.await.unwrap_or((false, None)),
+                None => (false, None),
+            };
             let (kg2_ok, kg2_res) = match kg2 {
                 Some(t) => t.await.unwrap_or((false, None)),
                 None => (false, None),
             };
-            if ne2_ok || kg2_ok {
+            if ne2_ok || qq2_ok || kg2_ok {
                 any_network_ok = true;
             }
             if let Some(ne) = ne2_res {
-                save_cached(&sig, &ne);
+                save_cached(&cache_key, &ne);
                 return Some(ne);
             }
+            if let Some(qq) = qq2_res {
+                save_cached(&cache_key, &qq);
+                return Some(qq);
+            }
             if let Some(kg) = kg2_res {
-                save_cached(&sig, &kg);
+                save_cached(&cache_key, &kg);
                 return Some(kg);
             }
         }
@@ -457,14 +540,14 @@ impl LyricsFetcher {
                         format: LyricFormat::Plain,
                         secondary_lrc: None,
                     };
-                    save_cached(&sig, &matched);
+                    save_cached(&cache_key, &matched);
                     return Some(matched);
                 }
             }
         }
 
         if any_network_ok {
-            save_negative_cache(&sig);
+            save_negative_cache(&cache_key);
         }
 
         None
@@ -474,7 +557,9 @@ impl LyricsFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{clean_artist_text, clean_single_text, token_similarity};
+    use crate::providers::{
+        choose_secondary_lrc, clean_artist_text, clean_single_text, token_similarity,
+    };
 
     #[test]
     fn test_vietnamese_title_artist_reversed_order() {
@@ -517,6 +602,36 @@ mod tests {
         assert!(token_similarity("夜に駆ける", "夜に駆ける YOASOBI") > 0.5);
         assert!((token_similarity("ÜBER ALLES", "uber alles") - 1.0).abs() < 0.01);
         assert!((token_similarity("ПРИВЕТ МИР", "привет мир") - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_duration_and_provider_cache_key_separation() {
+        let p_all = ProviderConfig::default();
+        let mut p_no_qq = p_all;
+        p_no_qq.enable_qqmusic = false;
+
+        let k_spotify = track_cache_key("son tung|lac troi", 232.0, p_all);
+        let k_mv = track_cache_key("son tung|lac troi", 295.0, p_all);
+        let k_no_qq = track_cache_key("son tung|lac troi", 232.0, p_no_qq);
+
+        assert_ne!(k_spotify, k_mv, "Different song lengths must separate cache keys");
+        assert_ne!(k_spotify, k_no_qq, "Provider toggle must invalidate stale cache key");
+    }
+
+    #[test]
+    fn test_secondary_lrc_filters_unsolicited_chinese_on_latin_track() {
+        let latin = "[00:01.00] Hello world tonight";
+        let cn_trans = Some("[00:01.00] 今晚你好世界".to_string());
+        assert_eq!(choose_secondary_lrc(latin, cn_trans, None), None);
+
+        let jp = "[00:01.00] 夜に駆ける";
+        let roma = Some("[00:01.00] yoru ni kakeru".to_string());
+        let cn = Some("[00:01.00] 向夜晚奔去".to_string());
+        assert_eq!(
+            choose_secondary_lrc(jp, cn, roma.clone()),
+            roma,
+            "Should prefer romalrc over Chinese translation for CJK track"
+        );
     }
 
     #[test]

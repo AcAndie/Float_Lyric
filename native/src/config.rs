@@ -1,3 +1,4 @@
+use crate::providers::track_offset_key;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -14,7 +15,7 @@ const MAX_TRACK_OFFSETS: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayMode {
-    /// Readable left-to-right kinetic rising words (signature default)
+    /// Signature artistic 3-zone rising kinetic words with aurora light FX
     KineticBurst,
     /// Apple-Music-like smooth vertical 3-line scroll
     SoftScroll,
@@ -67,7 +68,8 @@ pub struct AppConfig {
     pub has_saved_pos: bool,
     pub width: i32,
     pub height: i32,
-    pub corner: String, // "bottom-right" | "bottom-left" | "top-right" | "top-left"
+    /// "bottom-right" | "bottom-left" | "top-right" | "top-left" | "" (custom dragged position)
+    pub corner: String,
     pub locked: bool,
     pub always_on_top: bool,
     pub display_mode: DisplayMode,
@@ -75,18 +77,23 @@ pub struct AppConfig {
     pub show_translation: bool,
     pub fade_on_hover_locked: bool,
     pub auto_hide_fullscreen: bool,
+    pub exclude_from_capture: bool,
+    /// Uses WARP software Direct2D (avoids loading iGPU vendor driver for much lower RAM, ~60 FPS cap)
+    pub low_ram_mode: bool,
     pub enable_lrclib: bool,
     pub enable_amll: bool,
     pub enable_netease: bool,
+    pub enable_qqmusic: bool,
     pub enable_kugou: bool,
     pub theme: ThemeId,
     pub bubble_scale: f32,
     pub float_speed: f32,
-    pub orb_intensity: f32,
     pub backdrop_opacity: f32,
     pub auto_hide_when_paused: bool,
     pub show_track_header: bool,
     pub track_offsets: HashMap<String, i32>,
+    /// LRU order (oldest first, most recently adjusted last) for deterministic offset pruning
+    pub track_offset_order: Vec<String>,
     /// Optional SMTC SourceAppUserModelId pinned by user (None = Auto)
     pub smtc_pinned_app: Option<String>,
     /// SMTC SourceAppUserModelIds ignored by user
@@ -109,18 +116,21 @@ impl Default for AppConfig {
             show_translation: true,
             fade_on_hover_locked: true,
             auto_hide_fullscreen: true,
+            exclude_from_capture: false,
+            low_ram_mode: true,
             enable_lrclib: true,
             enable_amll: true,
             enable_netease: true,
+            enable_qqmusic: true,
             enable_kugou: true,
             theme: ThemeId::AuroraClassic,
             bubble_scale: 1.0,
             float_speed: 1.0,
-            orb_intensity: 1.0,
             backdrop_opacity: 0.0,
             auto_hide_when_paused: true,
             show_track_header: true,
             track_offsets: HashMap::new(),
+            track_offset_order: Vec::new(),
             smtc_pinned_app: None,
             smtc_blocked_apps: Vec::new(),
         }
@@ -133,7 +143,47 @@ impl AppConfig {
             enable_lrclib: self.enable_lrclib,
             enable_amll: self.enable_amll,
             enable_netease: self.enable_netease,
+            enable_qqmusic: self.enable_qqmusic,
             enable_kugou: self.enable_kugou,
+        }
+    }
+
+    pub fn get_track_offset(&self, sig: &str, duration: f64) -> i32 {
+        if sig.is_empty() {
+            return 0;
+        }
+        let scoped = track_offset_key(sig, duration);
+        if let Some(&v) = self.track_offsets.get(&scoped) {
+            return v;
+        }
+        *self.track_offsets.get(sig).unwrap_or(&0)
+    }
+
+    pub fn set_track_offset(&mut self, sig: &str, duration: f64, offset_ms: i32) {
+        if sig.is_empty() {
+            return;
+        }
+        let key = track_offset_key(sig, duration);
+        self.track_offset_order.retain(|k| k != &key);
+        if offset_ms == 0 {
+            self.track_offsets.remove(&key);
+            if key != sig {
+                self.track_offsets.remove(sig);
+                self.track_offset_order.retain(|k| k != sig);
+            }
+        } else {
+            self.track_offsets.insert(key.clone(), offset_ms);
+            self.track_offset_order.push(key);
+            while self.track_offsets.len() > MAX_TRACK_OFFSETS {
+                if let Some(oldest) = self.track_offset_order.first().cloned() {
+                    self.track_offset_order.remove(0);
+                    self.track_offsets.remove(&oldest);
+                } else if let Some(k) = self.track_offsets.keys().next().cloned() {
+                    self.track_offsets.remove(&k);
+                } else {
+                    break;
+                }
+            }
         }
     }
 }
@@ -160,7 +210,11 @@ pub fn overrides_dir() -> PathBuf {
 pub fn load_config() -> AppConfig {
     let path = app_data_dir().join("native_config.json");
     if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            // Backfill LRU order list for configs migrated from v0.3.0
+            if cfg.track_offset_order.is_empty() && !cfg.track_offsets.is_empty() {
+                cfg.track_offset_order = cfg.track_offsets.keys().cloned().collect();
+            }
             return cfg;
         }
     }
@@ -169,19 +223,10 @@ pub fn load_config() -> AppConfig {
 
 /// Atomically writes `native_config.json` via temporary sibling file + rename.
 pub fn save_config(cfg: &AppConfig) {
-    let mut to_save = cfg.clone();
-    if to_save.track_offsets.len() > MAX_TRACK_OFFSETS {
-        let excess = to_save.track_offsets.len() - MAX_TRACK_OFFSETS;
-        let keys: Vec<String> = to_save.track_offsets.keys().take(excess).cloned().collect();
-        for k in keys {
-            to_save.track_offsets.remove(&k);
-        }
-    }
-
     let dir = app_data_dir();
     let path = dir.join("native_config.json");
     let tmp = dir.join("native_config.json.tmp");
-    if let Ok(json) = serde_json::to_string_pretty(&to_save) {
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
         if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
             let _ = fs::copy(&tmp, &path);
             let _ = fs::remove_file(&tmp);

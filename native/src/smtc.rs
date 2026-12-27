@@ -1,9 +1,13 @@
 use crate::logger;
+use crate::window::WakeSender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc::UnboundedSender;
-use windows::Foundation::{AsyncStatus, EventRegistrationToken, TypedEventHandler};
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncOperation,
+    TypedEventHandler,
+};
 use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
@@ -17,6 +21,7 @@ const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 const SAFETY_POLL_PLAYING_MS: u64 = 1500;
 const SAFETY_POLL_IDLE_MS: u64 = 4000;
 const MEDIA_PROPS_TIMEOUT_MS: u64 = 800;
+const MANAGER_REQ_TIMEOUT_MS: u64 = 2000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmtcSnapshot {
@@ -28,6 +33,7 @@ pub struct SmtcSnapshot {
     pub is_stopped: bool,
     pub position: f64,
     pub duration: f64,
+    pub playback_rate: f64,
     pub last_updated_unix_ms: i64,
 }
 
@@ -41,10 +47,16 @@ pub struct SmtcFilterState {
 pub struct SmtcController {
     pub filter: Arc<RwLock<SmtcFilterState>>,
     wake_tx: Sender<()>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl SmtcController {
     pub fn notify_filter_changed(&self) {
+        let _ = self.wake_tx.send(());
+    }
+
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
         let _ = self.wake_tx.send(());
     }
 }
@@ -110,6 +122,40 @@ fn is_session_playing(sess: &GlobalSystemMediaTransportControlsSession) -> bool 
         .ok()
         .and_then(|info| info.PlaybackStatus().ok())
         .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+}
+
+/// Event-driven bounded wait on a WinRT `IAsyncOperation<T>` (zero busy-polling!).
+fn await_winrt_bounded<T: windows::core::RuntimeType + 'static>(
+    op: &IAsyncOperation<T>,
+    timeout_ms: u64,
+    label: &str,
+) -> Option<T> {
+    if let Ok(st) = op.Status() {
+        if st == AsyncStatus::Completed {
+            return op.GetResults().ok();
+        }
+        if st != AsyncStatus::Started {
+            return None;
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    let handler = AsyncOperationCompletedHandler::<T>::new(move |_, _| {
+        let _ = tx.try_send(());
+        Ok(())
+    });
+    op.SetCompleted(&handler).ok()?;
+
+    if rx.recv_timeout(Duration::from_millis(timeout_ms)).is_err() {
+        logger::log_warn(&format!("SMTC {label} timed out ({timeout_ms}ms)"));
+        return None;
+    }
+
+    if op.Status().ok()? == AsyncStatus::Completed {
+        op.GetResults().ok()
+    } else {
+        None
+    }
 }
 
 fn pick_best_session(
@@ -201,26 +247,11 @@ fn pick_best_session(
         .map(|(_, s)| s)
 }
 
-/// Non-blocking bounded wait on `TryGetMediaPropertiesAsync` so a frozen media player
-/// can never wedge the SMTC watcher thread indefinitely.
 fn try_get_media_properties_bounded(
     session: &GlobalSystemMediaTransportControlsSession,
 ) -> Option<GlobalSystemMediaTransportControlsSessionMediaProperties> {
     let op = session.TryGetMediaPropertiesAsync().ok()?;
-    let deadline = Instant::now() + Duration::from_millis(MEDIA_PROPS_TIMEOUT_MS);
-    loop {
-        match op.Status().ok()? {
-            AsyncStatus::Completed => return op.GetResults().ok(),
-            AsyncStatus::Started => {
-                if Instant::now() >= deadline {
-                    logger::log_warn("SMTC TryGetMediaPropertiesAsync timed out (800ms)");
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            _ => return None,
-        }
-    }
+    await_winrt_bounded(&op, MEDIA_PROPS_TIMEOUT_MS, "TryGetMediaPropertiesAsync")
 }
 
 fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> (f64, f64, i64) {
@@ -256,11 +287,19 @@ fn read_session_snapshot(
         .map(|s| s.to_string())
         .unwrap_or_default();
 
-    let status = session
-        .GetPlaybackInfo()
-        .ok()
+    let playback_info = session.GetPlaybackInfo().ok();
+    let status = playback_info
+        .as_ref()
         .and_then(|info| info.PlaybackStatus().ok())
         .unwrap_or(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped);
+
+    let playback_rate = playback_info
+        .as_ref()
+        .and_then(|info| info.PlaybackRate().ok())
+        .and_then(|r| r.Value().ok())
+        .filter(|&v| v.is_finite() && v > 0.05)
+        .map(|v| v.clamp(0.25, 4.0))
+        .unwrap_or(1.0);
 
     let is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let is_stopped =
@@ -296,6 +335,7 @@ fn read_session_snapshot(
         is_stopped,
         position,
         duration,
+        playback_rate,
         last_updated_unix_ms,
     })
 }
@@ -311,6 +351,7 @@ fn should_emit(prev: &Option<SmtcSnapshot>, next: &SmtcSnapshot) -> bool {
         || p.is_stopped != next.is_stopped
         || (p.duration - next.duration).abs() > 0.5
         || (p.position - next.position).abs() > 0.25
+        || (p.playback_rate - next.playback_rate).abs() > 0.02
         || (p.last_updated_unix_ms - next.last_updated_unix_ms).abs() > 250
 }
 
@@ -380,8 +421,58 @@ impl SessionEventSubscription {
     }
 }
 
+struct ManagerEventSubscription {
+    manager: GlobalSystemMediaTransportControlsSessionManager,
+    sessions_tok: Option<EventRegistrationToken>,
+    current_tok: Option<EventRegistrationToken>,
+}
+
+impl ManagerEventSubscription {
+    fn subscribe(
+        manager: GlobalSystemMediaTransportControlsSessionManager,
+        wake_tx: &Sender<()>,
+    ) -> Self {
+        let tx_a = wake_tx.clone();
+        let sessions_tok = manager
+            .SessionsChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                SessionsChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_a.send(());
+                Ok(())
+            }))
+            .ok();
+
+        let tx_b = wake_tx.clone();
+        let current_tok = manager
+            .CurrentSessionChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_b.send(());
+                Ok(())
+            }))
+            .ok();
+
+        Self {
+            manager,
+            sessions_tok,
+            current_tok,
+        }
+    }
+
+    fn unsubscribe(self) {
+        if let Some(tok) = self.sessions_tok {
+            let _ = self.manager.RemoveSessionsChanged(tok);
+        }
+        if let Some(tok) = self.current_tok {
+            let _ = self.manager.RemoveCurrentSessionChanged(tok);
+        }
+    }
+}
+
 pub fn spawn_smtc_watcher(
-    tx: UnboundedSender<SmtcSnapshot>,
+    tx: WakeSender<SmtcSnapshot>,
     pinned_app: Option<String>,
     blocked_apps: Vec<String>,
 ) -> SmtcController {
@@ -391,53 +482,38 @@ pub fn spawn_smtc_watcher(
         available_apps: Vec::new(),
     }));
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let shutdown = Arc::new(AtomicBool::new(false));
 
     let filter_bg = filter.clone();
     let wake_tx_bg = wake_tx.clone();
+    let shutdown_bg = shutdown.clone();
 
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new()
+        .name("fl-smtc".to_string())
+        .stack_size(512 * 1024)
+        .spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
 
-        let mut manager_opt: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
-        let mut manager_subscribed = false;
+        let mut manager_sub: Option<ManagerEventSubscription> = None;
         let mut active_sub: Option<SessionEventSubscription> = None;
         let mut last_emitted: Option<SmtcSnapshot> = None;
         let mut last_heartbeat = Instant::now();
 
-        loop {
-            if manager_opt.is_none() {
+        while !shutdown_bg.load(Ordering::Relaxed) {
+            if manager_sub.is_none() {
                 if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
-                    if let Ok(mgr) = op.get() {
-                        manager_opt = Some(mgr);
-                        manager_subscribed = false;
+                    if let Some(mgr) =
+                        await_winrt_bounded(&op, MANAGER_REQ_TIMEOUT_MS, "RequestAsync")
+                    {
+                        manager_sub = Some(ManagerEventSubscription::subscribe(mgr, &wake_tx_bg));
                     }
                 }
             }
 
-            if let Some(ref mgr) = manager_opt {
-                if !manager_subscribed {
-                    let tx_a = wake_tx_bg.clone();
-                    let _ = mgr.SessionsChanged(&TypedEventHandler::<
-                        GlobalSystemMediaTransportControlsSessionManager,
-                        SessionsChangedEventArgs,
-                    >::new(move |_, _| {
-                        let _ = tx_a.send(());
-                        Ok(())
-                    }));
-
-                    let tx_b = wake_tx_bg.clone();
-                    let _ = mgr.CurrentSessionChanged(&TypedEventHandler::<
-                        GlobalSystemMediaTransportControlsSessionManager,
-                        CurrentSessionChangedEventArgs,
-                    >::new(move |_, _| {
-                        let _ = tx_b.send(());
-                        Ok(())
-                    }));
-                    manager_subscribed = true;
-                }
-
+            if let Some(ref msub) = manager_sub {
+                let mgr = &msub.manager;
                 let picked = pick_best_session(mgr, &filter_bg);
 
                 // Keep WinRT session event subscriptions attached to the currently picked session
@@ -465,7 +541,9 @@ pub fn spawn_smtc_watcher(
                     let heartbeat = snapshot.is_playing
                         && last_heartbeat.elapsed() >= Duration::from_millis(2400);
                     if changed || heartbeat {
-                        let _ = tx.send(snapshot.clone());
+                        if tx.send(snapshot.clone()).is_err() {
+                            break;
+                        }
                         last_emitted = Some(snapshot);
                         last_heartbeat = Instant::now();
                     }
@@ -475,7 +553,9 @@ pub fn spawn_smtc_watcher(
                         stopped.is_playing = false;
                         stopped.is_stopped = true;
                         stopped.last_updated_unix_ms = now_unix_ms();
-                        let _ = tx.send(stopped.clone());
+                        if tx.send(stopped.clone()).is_err() {
+                            break;
+                        }
                         last_emitted = Some(stopped);
                         last_heartbeat = Instant::now();
                     }
@@ -488,16 +568,29 @@ pub fn spawn_smtc_watcher(
                 SAFETY_POLL_IDLE_MS
             };
 
-            // Event-driven sleep: wakes in <5ms on any WinRT SMTC event, 0% CPU when idle!
             if wake_rx.recv_timeout(Duration::from_millis(wait_ms)).is_ok() {
+                if shutdown_bg.load(Ordering::Relaxed) {
+                    break;
+                }
                 // Coalesce rapid bursts of WinRT events (e.g. MediaProperties + Timeline + PlaybackInfo)
                 std::thread::sleep(Duration::from_millis(25));
                 while wake_rx.try_recv().is_ok() {}
             }
         }
+
+        if let Some(old) = active_sub.take() {
+            old.unsubscribe();
+        }
+        if let Some(old) = manager_sub.take() {
+            old.unsubscribe();
+        }
     });
 
-    SmtcController { filter, wake_tx }
+    SmtcController {
+        filter,
+        wake_tx,
+        shutdown,
+    }
 }
 
 pub fn toggle_play_pause(filter: Arc<RwLock<SmtcFilterState>>) {
@@ -506,10 +599,10 @@ pub fn toggle_play_pause(filter: Arc<RwLock<SmtcFilterState>>) {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
-            if let Ok(mgr) = op.get() {
+            if let Some(mgr) = await_winrt_bounded(&op, MANAGER_REQ_TIMEOUT_MS, "RequestAsync") {
                 if let Some(sess) = pick_best_session(&mgr, &filter) {
                     if let Ok(a) = sess.TryTogglePlayPauseAsync() {
-                        let _ = a.get();
+                        let _ = await_winrt_bounded(&a, 800, "TryTogglePlayPauseAsync");
                     }
                 }
             }

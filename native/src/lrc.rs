@@ -183,13 +183,73 @@ pub fn compute_organic_flow_x(global_idx: usize, emphasis: f32) -> f32 {
     let raw = (frac + jitter).clamp(0.0, 1.0);
 
     if emphasis >= 1.18 {
-        // Stressed/heroic words anchor near center stage (30%..70%) for dramatic focus
-        0.30 + raw * 0.40
+        // Stressed/heroic words anchor around center stage (26%..74%) with generous room to bloom
+        0.26 + raw * 0.48
     } else if emphasis <= 0.88 {
         // Passing/glossed words float softly across a wider natural band (16%..84%)
         0.16 + raw * 0.68
     } else {
-        0.20 + raw * 0.60
+        0.19 + raw * 0.62
+    }
+}
+
+/// Ensures newly placed words stay generously staggered horizontally away from the
+/// immediately preceding 1-2 words, preventing clumping during rapid speech bursts.
+pub fn stagger_flow_x(candidate: f32, prev1: Option<f32>, prev2: Option<f32>) -> f32 {
+    let mut x = candidate.clamp(0.16, 0.84);
+    if let Some(p1) = prev1 {
+        if (x - p1).abs() < 0.25 {
+            // Evaluate well-separated candidates on both sides; strongly prioritize >= 0.26 away from p1
+            let candidates = [
+                (p1 + 0.34).min(0.83),
+                (p1 - 0.34).max(0.17),
+                0.18,
+                0.82,
+            ];
+            let score = |c: f32| -> f32 {
+                let d1 = (c - p1).abs();
+                let d2 = prev2.map(|p2| (c - p2).abs()).unwrap_or(0.5);
+                if d1 < 0.26 {
+                    d1 - 0.50
+                } else {
+                    d1.min(0.44) + d2.min(0.36) * 0.65
+                }
+            };
+            x = candidates
+                .into_iter()
+                .max_by(|a, b| score(*a).partial_cmp(&score(*b)).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(x);
+        }
+    }
+    x.clamp(0.16, 0.84)
+}
+
+/// Enforces strictly monotonic `start_time` across all bubbles so binary search
+/// (`partition_point`) never breaks and overlapping cues never spawn two words simultaneously.
+fn enforce_monotonic_bubbles(bubbles: &mut [LyricWordBubble]) {
+    if bubbles.len() <= 1 {
+        return;
+    }
+    bubbles.sort_by(|a, b| {
+        a.start_time
+            .partial_cmp(&b.start_time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    for i in 1..bubbles.len() {
+        let prev_start = bubbles[i - 1].start_time;
+        if bubbles[i].start_time < prev_start + 0.045 {
+            bubbles[i].start_time = prev_start + 0.045;
+        }
+        if bubbles[i].end_time < bubbles[i].start_time + 0.06 {
+            bubbles[i].end_time = bubbles[i].start_time + 0.06;
+        }
+        // Prevent the previous word's active window from overlapping into the next word
+        let next_start = bubbles[i].start_time;
+        if bubbles[i - 1].end_time > next_start {
+            bubbles[i - 1].end_time = next_start.max(bubbles[i - 1].start_time + 0.045);
+        }
     }
 }
 
@@ -205,20 +265,23 @@ fn push_line_bubbles(
     }
     let avg_dur = timed_words
         .iter()
-        .map(|(_, s, e)| (e - s).max(0.12))
+        .map(|(_, s, e)| (e - s).max(0.08))
         .sum::<f64>()
         / (count as f64);
 
     for (wi, (w_text, ws, we)) in timed_words.into_iter().enumerate() {
-        let w_dur = (we - ws).max(0.12);
+        let w_dur = (we - ws).max(0.08);
         let is_end = wi + 1 == count;
         let emphasis = compute_word_emphasis(&w_text, w_dur, avg_dur, is_end);
-        let flow_x = compute_organic_flow_x(*global_idx, emphasis);
+        let raw_x = compute_organic_flow_x(*global_idx, emphasis);
+        let prev1 = bubbles.last().map(|b| b.flow_x);
+        let prev2 = bubbles.len().checked_sub(2).map(|k| bubbles[k].flow_x);
+        let flow_x = stagger_flow_x(raw_x, prev1, prev2);
         bubbles.push(LyricWordBubble {
             id: (*global_idx + 1) as u64,
             text: w_text,
             start_time: ws,
-            end_time: we,
+            end_time: we.max(ws + 0.06),
             line_index: line_idx,
             emphasis,
             flow_x,
@@ -502,10 +565,10 @@ fn parse_enhanced_line_words(
             .map(|w| (w.chars().count() as f64 + 1.0).max(2.0))
             .collect();
         let total_w: f64 = weights.iter().sum();
-        let span = (end - start).max(0.2);
+        let span = (end - start).max(0.08);
         let mut cursor = start;
         for (w, weight) in sub_words.into_iter().zip(weights) {
-            let dur = ((weight / total_w) * span).max(0.12);
+            let dur = (weight / total_w) * span;
             result.push((w, cursor, cursor + dur));
             cursor += dur;
         }
@@ -584,7 +647,7 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         let mut cursor = start;
         let mut timed = Vec::with_capacity(words.len());
         for (w, weight) in words.into_iter().zip(weights) {
-            let share = ((weight / total_w) * line_vocal_span).max(0.18);
+            let share = (weight / total_w) * line_vocal_span;
             timed.push((w, cursor, cursor + share));
             cursor += share;
         }
@@ -608,6 +671,7 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         }
     }
 
+    enforce_monotonic_bubbles(&mut bubbles);
     SyncedLyrics { bubbles, lines }
 }
 
@@ -652,25 +716,35 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         let has_word_offsets = cue.segs.len() > 1 && cue.segs.iter().any(|s| s.offset_ms > 20.0);
         if has_word_offsets {
             let mut timed_words: Vec<(String, f64, f64)> = Vec::new();
+            let hard_end = match next_start {
+                Some(ns) if ns > cue_start + 0.12 => cue_end.min(ns - 0.02),
+                _ => cue_end,
+            };
+            let mut seg_cursor = cue_start;
             for s_idx in 0..cue.segs.len() {
                 let seg = &cue.segs[s_idx];
-                let seg_start = cue_start + (seg.offset_ms.max(0.0) / 1000.0);
-                let seg_end = cue
+                let raw_seg_start = cue_start + (seg.offset_ms.max(0.0) / 1000.0);
+                let seg_start = raw_seg_start.max(seg_cursor).min((hard_end - 0.04).max(cue_start));
+                let raw_seg_end = cue
                     .segs
                     .get(s_idx + 1)
-                    .map(|n| (cue_start + n.offset_ms / 1000.0).max(seg_start + 0.14))
-                    .unwrap_or_else(|| cue_end.max(seg_start + 0.35));
+                    .map(|n| cue_start + n.offset_ms.max(0.0) / 1000.0)
+                    .unwrap_or(hard_end);
+                let seg_end = raw_seg_end
+                    .min(hard_end.max(seg_start + 0.08))
+                    .max(seg_start + 0.08);
 
                 let sub_words = split_line_into_words(&seg.text);
                 if sub_words.is_empty() {
                     continue;
                 }
-                let step = ((seg_end - seg_start) / sub_words.len() as f64).max(0.14);
+                let step = (seg_end - seg_start) / sub_words.len() as f64;
                 let mut cur = seg_start;
                 for w in sub_words {
                     timed_words.push((w, cur, cur + step));
                     cur += step;
                 }
+                seg_cursor = cur;
             }
 
             if !timed_words.is_empty() {
@@ -703,7 +777,7 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         let mut cursor = cue_start;
         let mut timed = Vec::with_capacity(words.len());
         for (w, weight) in words.into_iter().zip(weights) {
-            let share = ((weight / total_w) * bounded_dur).max(0.16);
+            let share = (weight / total_w) * bounded_dur;
             timed.push((w, cursor, cursor + share));
             cursor += share;
         }
@@ -722,6 +796,7 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         }
     }
 
+    enforce_monotonic_bubbles(&mut bubbles);
     SyncedLyrics { bubbles, lines }
 }
 
@@ -1144,128 +1219,51 @@ fn parse_ttml_time(s: &str) -> Option<f64> {
     }
 }
 
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let bytes = input.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi) = input[i..].find(';') {
-                let ent = &input[i + 1..i + semi];
-                let decoded = match ent {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                        u32::from_str_radix(&ent[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if ent.starts_with('#') => {
-                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += semi + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+const TTM_NS: &str = "http://www.w3.org/ns/ttml#metadata";
 
-fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let bytes = attrs.as_bytes();
-    let needle = name.as_bytes();
-    if needle.is_empty() || needle.len() + 2 > bytes.len() {
-        return None;
-    }
-    let mut i = 0;
-    while i + needle.len() < bytes.len() {
-        let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
-        if prev_ok && &bytes[i..i + needle.len()] == needle {
-            let mut j = i + needle.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+fn collect_xml_text(node: roxmltree::Node<'_, '_>, out: &mut String) {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(t) = child.text() {
+                out.push_str(t);
             }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let val_start = j + 1;
-                    if let Some(rel_end) = attrs[val_start..].find(quote as char) {
-                        return Some(&attrs[val_start..val_start + rel_end]);
-                    }
-                }
+        } else if child.is_element() {
+            let role = xml_ttm_role(child);
+            if matches!(role, Some("x-translation" | "x-roman" | "x-bg")) {
+                continue;
             }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn strip_xml_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        if ch == '<' {
-            in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
+            collect_xml_text(child, out);
         }
     }
-    decode_xml_entities(&out)
 }
 
-/// Parses Apple Music / **AMLL TTML** syllable-synced XML lyrics, preserving
-/// `<span begin="..." end="...">` word timings and `ttm:role="x-translation"` / `"x-roman"` subtitles.
+fn xml_ttm_role<'a>(node: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
+    node.attribute((TTM_NS, "role"))
+        .or_else(|| node.attributes().find(|a| a.name() == "role").map(|a| a.value()))
+}
+
+/// Parses Apple Music / **AMLL TTML** syllable-synced XML lyrics via `roxmltree`,
+/// cleanly handling nested `<span>` elements (such as `ttm:role="x-bg"` background vocals),
+/// `<span begin="..." end="...">` word timings, XML entities, and `x-translation` / `x-roman`.
 pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
+    let cleaned_xml = ttml_xml.trim_start_matches('\u{feff}').trim();
+    let Ok(doc) = roxmltree::Document::parse(cleaned_xml) else {
+        return SyncedLyrics::default();
+    };
+
     let mut bubbles = Vec::new();
     let mut lines = Vec::new();
     let mut global_idx: usize = 0;
 
-    let mut pos = 0usize;
-    while let Some(rel_p) = ttml_xml[pos..].find("<p") {
-        let p_start = pos + rel_p;
-        let after_p = p_start + 2;
-        if let Some(next_b) = ttml_xml.as_bytes().get(after_p) {
-            if !next_b.is_ascii_whitespace() && *next_b != b'>' {
-                pos = after_p;
-                continue;
-            }
-        }
-        let Some(rel_open_end) = ttml_xml[after_p..].find('>') else {
-            break;
-        };
-        let open_end = after_p + rel_open_end;
-        let p_attrs = &ttml_xml[after_p..open_end];
-        if p_attrs.trim_end().ends_with('/') {
-            pos = open_end + 1;
-            continue;
-        }
-        let Some(rel_close) = ttml_xml[open_end + 1..].find("</p>") else {
-            break;
-        };
-        let inner = &ttml_xml[open_end + 1..open_end + 1 + rel_close];
-        pos = open_end + 1 + rel_close + 4;
-
-        let Some(line_start) = extract_xml_attr(p_attrs, "begin").and_then(parse_ttml_time) else {
+    for p_node in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "p")
+    {
+        let Some(line_start) = p_node.attribute("begin").and_then(parse_ttml_time) else {
             continue;
         };
-        let line_end = extract_xml_attr(p_attrs, "end")
+        let line_end = p_node
+            .attribute("end")
             .and_then(parse_ttml_time)
             .unwrap_or(line_start + 3.5)
             .max(line_start + 0.35);
@@ -1274,76 +1272,87 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
         let mut full_text = String::new();
         let mut translation: Option<String> = None;
         let mut roman: Option<String> = None;
-
-        let mut s_pos = 0usize;
         let mut found_span = false;
-        while let Some(rel_s) = inner[s_pos..].find("<span") {
-            let s_start = s_pos + rel_s;
-            if found_span && s_start > s_pos {
-                let gap = &inner[s_pos..s_start];
-                if gap.chars().any(char::is_whitespace) {
-                    if let Some(last) = raw_tokens.last_mut() {
-                        if !last.0.ends_with(' ') {
-                            last.0.push(' ');
+
+        for child in p_node.children() {
+            if child.is_text() {
+                if found_span {
+                    if let Some(gap) = child.text() {
+                        if gap.chars().any(char::is_whitespace) {
+                            if let Some(last) = raw_tokens.last_mut() {
+                                if !last.0.ends_with(' ') {
+                                    last.0.push(' ');
+                                }
+                            }
+                            if !full_text.ends_with(' ') && !full_text.is_empty() {
+                                full_text.push(' ');
+                            }
                         }
                     }
-                    if !full_text.ends_with(' ') && !full_text.is_empty() {
-                        full_text.push(' ');
+                }
+                continue;
+            }
+
+            if !child.is_element() || child.tag_name().name() != "span" {
+                continue;
+            }
+
+            match xml_ttm_role(child) {
+                Some("x-translation") => {
+                    let mut buf = String::new();
+                    for sub in child.descendants().filter(|d| d.is_text()) {
+                        if let Some(t) = sub.text() {
+                            buf.push_str(t);
+                        }
                     }
+                    let clean = clean_display_line(&buf);
+                    if !clean.is_empty() && translation.is_none() {
+                        translation = Some(clean);
+                    }
+                    continue;
                 }
+                Some("x-roman") => {
+                    let mut buf = String::new();
+                    for sub in child.descendants().filter(|d| d.is_text()) {
+                        if let Some(t) = sub.text() {
+                            buf.push_str(t);
+                        }
+                    }
+                    let clean = clean_display_line(&buf);
+                    if !clean.is_empty() && roman.is_none() {
+                        roman = Some(clean);
+                    }
+                    continue;
+                }
+                Some("x-bg") => {
+                    // Cleanly skips entire nested background-vocal subtree without breaking outer <p>!
+                    continue;
+                }
+                _ => {}
             }
 
-            let after_s = s_start + 5;
-            let Some(rel_so) = inner[after_s..].find('>') else {
-                break;
-            };
-            let s_open_end = after_s + rel_so;
-            let s_attrs = &inner[after_s..s_open_end];
-            if s_attrs.trim_end().ends_with('/') {
-                s_pos = s_open_end + 1;
-                continue;
-            }
-            let Some(rel_sc) = inner[s_open_end + 1..].find("</span>") else {
-                break;
-            };
-            let s_body = &inner[s_open_end + 1..s_open_end + 1 + rel_sc];
-            s_pos = s_open_end + 1 + rel_sc + 7;
-
-            let role = extract_xml_attr(s_attrs, "ttm:role").unwrap_or("");
-            if role == "x-translation" {
-                let clean = clean_display_line(&strip_xml_tags(s_body));
-                if !clean.is_empty() && translation.is_none() {
-                    translation = Some(clean);
-                }
-                continue;
-            }
-            if role == "x-roman" {
-                let clean = clean_display_line(&strip_xml_tags(s_body));
-                if !clean.is_empty() && roman.is_none() {
-                    roman = Some(clean);
-                }
-                continue;
-            }
-            if role == "x-bg" {
-                continue;
-            }
-
-            let text_piece = decode_xml_entities(&strip_xml_tags(s_body));
-            if let Some(ws) = extract_xml_attr(s_attrs, "begin").and_then(parse_ttml_time) {
-                let we = extract_xml_attr(s_attrs, "end")
+            if let Some(ws) = child.attribute("begin").and_then(parse_ttml_time) {
+                let we = child
+                    .attribute("end")
                     .and_then(parse_ttml_time)
                     .unwrap_or(ws + 0.35)
                     .max(ws + 0.08);
-                found_span = true;
-                full_text.push_str(&text_piece);
-                raw_tokens.push((text_piece, ws, we));
+                let mut text_piece = String::new();
+                collect_xml_text(child, &mut text_piece);
+                if !text_piece.is_empty() {
+                    found_span = true;
+                    full_text.push_str(&text_piece);
+                    raw_tokens.push((text_piece, ws, we));
+                }
             }
         }
 
         let words = if !raw_tokens.is_empty() {
             group_timed_syllables(raw_tokens)
         } else {
-            let plain_p = clean_display_line(&strip_xml_tags(inner));
+            let mut plain_buf = String::new();
+            collect_xml_text(p_node, &mut plain_buf);
+            let plain_p = clean_display_line(&plain_buf);
             full_text = plain_p.clone();
             let ws = split_line_into_words(&plain_p);
             if ws.is_empty() {
@@ -1578,7 +1587,7 @@ mod tests {
         let ttml = r#"<?xml version="1.0" encoding="utf-8"?>
 <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
   <body><div>
-    <p begin="00:12.000" end="00:15.500"><span begin="00:12.000" end="00:12.800">Shine</span> <span begin="00:12.900" end="00:14.100">bright &amp; clear</span><span ttm:role="x-translation">Tỏa sáng rực rỡ</span></p>
+    <p begin="00:12.000" end="00:15.500"><span begin="00:12.000" end="00:12.800">Shine</span> <span begin="00:12.900" end="00:14.100">bright &amp; clear</span><span ttm:role="x-bg"><span begin="00:13.200" end="00:14.000">(ooh yeah)</span></span><span ttm:role="x-translation">Tỏa sáng rực rỡ</span></p>
   </div></body>
 </tt>"#;
         assert_eq!(detect_lyric_format(ttml), LyricFormat::Ttml);
@@ -1586,8 +1595,68 @@ mod tests {
         assert_eq!(synced.lines.len(), 1);
         assert_eq!(synced.lines[0].text, "Shine bright & clear");
         assert_eq!(synced.lines[0].secondary.as_deref(), Some("Tỏa sáng rực rỡ"));
+        assert!(synced.bubbles.iter().all(|b| !b.text.contains("ooh")));
         assert!(synced.bubbles.len() >= 2);
         assert_eq!(synced.bubbles[0].text, "Shine");
         assert!((synced.bubbles[0].start_time - 12.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_dense_youtube_speech_captions_strictly_monotonic_and_staggered() {
+        // Simulates fast spoken YouTube speech (like Jim Rohn ~6 words/sec) where cues
+        // have overlapping durations and high word counts — must NEVER overflow or collide!
+        let cues = vec![
+            YoutubeCaptionCue {
+                start_ms: 10_000.0,
+                duration_ms: 5_000.0, // rolling ASR duration exceeds next cue start!
+                text: "Indifference is one of the seven silent killers of personal success and happiness today"
+                    .to_string(),
+                segs: vec![],
+            },
+            YoutubeCaptionCue {
+                start_ms: 12_200.0,
+                duration_ms: 4_800.0,
+                text: "and you must guard your mind against doubt worry and indecision every day"
+                    .to_string(),
+                segs: vec![
+                    YoutubeCaptionSeg { text: "and you must".into(), offset_ms: 0.0 },
+                    YoutubeCaptionSeg { text: "guard your mind".into(), offset_ms: 450.0 },
+                    YoutubeCaptionSeg { text: "against doubt worry".into(), offset_ms: 950.0 },
+                    YoutubeCaptionSeg { text: "and indecision every day".into(), offset_ms: 2800.0 },
+                ],
+            },
+            YoutubeCaptionCue {
+                start_ms: 14_300.0,
+                duration_ms: 2_500.0,
+                text: "because discipline shapes your destiny".to_string(),
+                segs: vec![],
+            },
+        ];
+
+        let synced = parse_youtube_captions_full(&cues);
+        assert!(synced.bubbles.len() >= 28);
+
+        for i in 1..synced.bubbles.len() {
+            let prev = &synced.bubbles[i - 1];
+            let curr = &synced.bubbles[i];
+            assert!(
+                curr.start_time >= prev.start_time + 0.04,
+                "Bubble {} ({}) overlapped bubble {} ({}): {:.3} vs {:.3}",
+                i,
+                curr.text,
+                i - 1,
+                prev.text,
+                curr.start_time,
+                prev.start_time
+            );
+            assert!(
+                (curr.flow_x - prev.flow_x).abs() >= 0.20,
+                "Adjacent bubbles {} and {} should stagger horizontally: {:.2} vs {:.2}",
+                prev.text,
+                curr.text,
+                prev.flow_x,
+                curr.flow_x
+            );
+        }
     }
 }

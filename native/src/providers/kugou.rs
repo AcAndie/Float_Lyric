@@ -1,10 +1,12 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::token_similarity;
-use crate::zlib_inflate::decrypt_kugou_krc_bytes;
+use crate::providers::{token_similarity, version_tag_penalty};
 use base64::Engine;
 use serde::Deserialize;
+use std::collections::HashSet;
+
+const MAX_KRC_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MB safety cap
 
 #[derive(Deserialize)]
 struct KgSearchResp {
@@ -27,13 +29,34 @@ struct KgDownloadResp {
     content: Option<String>,
 }
 
-/// Searches Kugou Music over HTTPS, prioritizing word-level **KRC** (`krc1` + XOR + zlib DEFLATE
+/// Decrypts a Kugou KRC binary blob (`krc1` magic + 16-byte cyclic XOR + RFC 1950 zlib via `miniz_oxide`).
+pub fn decrypt_kugou_krc_bytes(krc_bytes: &[u8]) -> Option<String> {
+    const KRC_KEY: [u8; 16] = [
+        0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E,
+        0x69,
+    ];
+    if krc_bytes.len() < 10 || &krc_bytes[0..4] != b"krc1" {
+        return None;
+    }
+    let mut xored = Vec::with_capacity(krc_bytes.len() - 4);
+    for (i, &b) in krc_bytes[4..].iter().enumerate() {
+        xored.push(b ^ KRC_KEY[i % KRC_KEY.len()]);
+    }
+    let inflated =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&xored, MAX_KRC_OUTPUT_BYTES)
+            .ok()?;
+    let text = String::from_utf8(inflated).ok()?;
+    Some(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// Searches Kugou Music over HTTPS, prioritizing word-level **KRC** (`krc1` + XOR + zlib
 /// with embedded `[language:]` translations), and falling back cleanly to line-level LRC.
 pub async fn search(
     client: reqwest::Client,
     title: String,
     artist: String,
     target_dur: Option<f64>,
+    query_tags: HashSet<&'static str>,
 ) -> (bool, Option<MatchedLyrics>) {
     let keyword = if artist.is_empty() {
         title.clone()
@@ -87,6 +110,7 @@ pub async fn search(
                         score -= ((d_sec - td).abs() * 10.0).min(240.0);
                     }
                 }
+                score -= version_tag_penalty(&c.song, &query_tags);
                 score
             };
             sc(a)
@@ -99,7 +123,7 @@ pub async fn search(
 
     let song_dur = (best.duration / 1000.0).max(target_dur.unwrap_or(180.0));
 
-    // 1. Try word-level KRC (`fmt=krc`, decrypted via XOR + pure-Rust zlib DEFLATE)
+    // 1. Try word-level KRC (`fmt=krc`, decrypted via XOR + miniz_oxide zlib)
     if let Ok(dl_res) = client
         .get("https://lyrics.kugou.com/download")
         .query(&[
@@ -187,4 +211,47 @@ pub async fn search(
             secondary_lrc: None,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_krc_decrypt_with_miniz_oxide_and_checksum_validation() {
+        let zlib_dynamic: &[u8] = &[
+            0x78, 0x9c, 0x95, 0xd3, 0x31, 0x6a, 0xc3, 0x40, 0x10, 0x85, 0xe1, 0x7e, 0x4e, 0xa1,
+            0x03, 0xa8, 0x98, 0x19, 0xed, 0x4a, 0x2b, 0x10, 0x01, 0xe3, 0x32, 0x95, 0x21, 0x24,
+            0xc5, 0xe0, 0x42, 0x38, 0xa0, 0xa8, 0x88, 0x0d, 0xc6, 0x2e, 0x7c, 0x82, 0xb4, 0x3e,
+            0x47, 0xba, 0xb4, 0x51, 0x91, 0x22, 0xb9, 0x88, 0x6e, 0x12, 0xa4, 0x5a, 0x4f, 0x30,
+            0xe5, 0xee, 0xb2, 0xfb, 0xb1, 0xfc, 0x8c, 0x09, 0x33, 0xe7, 0xaa, 0xcc, 0xfb, 0x86,
+            0xf3, 0xc0, 0x9c, 0xf3, 0xc3, 0xcb, 0xe9, 0xfc, 0xca, 0x9b, 0xac, 0x99, 0x56, 0x21,
+            0x4e, 0x3b, 0x4f, 0xfd, 0xf8, 0xfd, 0x73, 0xec, 0x9e, 0xfb, 0x71, 0xf8, 0xb8, 0x70,
+            0xd6, 0xa4, 0xc8, 0x79, 0x9c, 0x4f, 0xb6, 0xe3, 0xf0, 0x75, 0xd8, 0x5d, 0xdb, 0x63,
+            0x97, 0x35, 0x32, 0x5d, 0x48, 0xf3, 0x13, 0x7f, 0xf7, 0xdf, 0xcf, 0xf7, 0xc7, 0xb7,
+            0xeb, 0xad, 0x65, 0xb2, 0x22, 0x2e, 0x12, 0x82, 0x09, 0x71, 0x11, 0x42, 0x56, 0x2e,
+            0xff, 0x42, 0x31, 0xa1, 0x2e, 0x42, 0xc9, 0xd2, 0xf2, 0x2f, 0x0a, 0x4c, 0x14, 0x2e,
+            0xa2, 0x20, 0x13, 0x10, 0x23, 0x60, 0x23, 0xb8, 0x8c, 0x40, 0x26, 0xa0, 0x46, 0xc4,
+            0x46, 0x74, 0x19, 0x91, 0x4c, 0x40, 0x8e, 0x12, 0x1b, 0xa5, 0xcb, 0x28, 0xc9, 0x04,
+            0xf4, 0xa8, 0xb0, 0x51, 0xb9, 0x8c, 0x8a, 0x4c, 0x41, 0x8f, 0x84, 0x8d, 0xe4, 0x32,
+            0x12, 0x99, 0x82, 0x1e, 0x35, 0x36, 0x6a, 0x97, 0x51, 0x93, 0x29, 0xe8, 0x21, 0x2b,
+            0x53, 0x2e, 0xbe, 0x31, 0x17, 0x26, 0x53, 0x90, 0x44, 0xd6, 0x26, 0xdd, 0x39, 0xea,
+            0xf2, 0x0f, 0x1e, 0x54, 0x79, 0xb2,
+        ];
+        const KRC_KEY: [u8; 16] = [
+            0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2,
+            0x6E, 0x69,
+        ];
+        let mut fake_krc = b"krc1".to_vec();
+        for (i, &b) in zlib_dynamic.iter().enumerate() {
+            fake_krc.push(b ^ KRC_KEY[i % 16]);
+        }
+        let decrypted = decrypt_kugou_krc_bytes(&fake_krc).expect("KRC decrypt failed");
+        assert!(decrypted.contains("TiếngViệt0"));
+        assert!(decrypted.contains("ĐêmKhuya11"));
+
+        // Corrupt last byte (Adler-32 checksum) -> miniz_oxide must reject it!
+        *fake_krc.last_mut().unwrap() ^= 0xFF;
+        assert!(decrypt_kugou_krc_bytes(&fake_krc).is_none());
+    }
 }

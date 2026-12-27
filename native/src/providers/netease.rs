@@ -1,7 +1,10 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::lyrics::MatchedLyrics;
-use crate::providers::token_similarity;
+use crate::providers::{
+    choose_secondary_lrc, token_similarity, version_tag_penalty, BROWSER_USER_AGENT,
+};
 use serde::Deserialize;
+use std::collections::HashSet;
 
 #[derive(Deserialize)]
 struct NeSearchResp {
@@ -19,9 +22,16 @@ struct NeSong {
     duration: f64,
     #[serde(default)]
     artists: Vec<NeArtist>,
+    #[serde(default)]
+    album: Option<NeAlbum>,
 }
 #[derive(Deserialize)]
 struct NeArtist {
+    name: String,
+}
+#[derive(Deserialize)]
+struct NeAlbum {
+    #[serde(default)]
     name: String,
 }
 #[derive(Deserialize)]
@@ -37,12 +47,13 @@ struct NeLrcObj {
 }
 
 /// Searches NetEase Cloud Music and fetches word-level **YRC** (`/api/song/lyric/v1` with `yv=1`)
-/// plus bilingual `tlyric` / `romalrc`, falling back gracefully to standard LRC when YRC isn't available.
+/// plus filtered bilingual `tlyric` / `romalrc`, falling back gracefully to standard LRC.
 pub async fn search(
     client: reqwest::Client,
     title: String,
     artist: String,
     target_dur: Option<f64>,
+    query_tags: HashSet<&'static str>,
 ) -> (bool, Option<MatchedLyrics>) {
     let query = if artist.is_empty() {
         title.clone()
@@ -53,6 +64,8 @@ pub async fn search(
     let Ok(search_res) = client
         .post("https://music.163.com/api/search/get/web")
         .header("Referer", "https://music.163.com/")
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "application/json, text/plain, */*")
         .form(&[
             ("s", query.as_str()),
             ("type", "1"),
@@ -86,6 +99,7 @@ pub async fn search(
                     .map(|x| x.name.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
+                let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
                 let mut score = token_similarity(&title, &s.name) * 600.0;
                 if !artist.is_empty() {
                     score += token_similarity(&artist, &a_names) * 320.0;
@@ -96,6 +110,7 @@ pub async fn search(
                         score -= ((d_sec - td).abs() * 10.0).min(240.0);
                     }
                 }
+                score -= version_tag_penalty(&format!("{} {album_name}", s.name), &query_tags);
                 score
             };
             sc(a)
@@ -115,6 +130,8 @@ pub async fn search(
     if let Ok(res) = client
         .get(&v1_url)
         .header("Referer", "https://music.163.com/")
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "application/json, text/plain, */*")
         .send()
         .await
     {
@@ -142,6 +159,8 @@ pub async fn search(
         if let Ok(res) = client
             .get(&legacy_url)
             .header("Referer", "https://music.163.com/")
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("Accept", "application/json, text/plain, */*")
             .send()
             .await
         {
@@ -155,21 +174,14 @@ pub async fn search(
         return (true, None);
     };
 
-    let secondary_lrc = resp
-        .tlyric
-        .and_then(|t| t.lyric)
-        .filter(|s| has_lrc_timestamps(s))
-        .or_else(|| {
-            resp.romalrc
-                .and_then(|r| r.lyric)
-                .filter(|s| has_lrc_timestamps(s))
-        });
-
+    let tlyric = resp.tlyric.and_then(|t| t.lyric).filter(|s| has_lrc_timestamps(s));
+    let romalrc = resp.romalrc.and_then(|r| r.lyric).filter(|s| has_lrc_timestamps(s));
     let song_dur = (best_song.duration / 1000.0).max(target_dur.unwrap_or(180.0));
 
     // Prefer YRC word-level karaoke when available!
     if let Some(yrc_raw) = resp.yrc.and_then(|y| y.lyric) {
         if detect_lyric_format(&yrc_raw) == LyricFormat::Yrc {
+            let secondary_lrc = choose_secondary_lrc(&yrc_raw, tlyric, romalrc);
             return (
                 true,
                 Some(MatchedLyrics {
@@ -187,6 +199,7 @@ pub async fn search(
     // Standard synced LRC + optional bilingual translation/romanization
     if let Some(raw_lrc) = resp.lrc.and_then(|l| l.lyric) {
         if has_lrc_timestamps(&raw_lrc) {
+            let secondary_lrc = choose_secondary_lrc(&raw_lrc, tlyric, romalrc);
             return (
                 true,
                 Some(MatchedLyrics {

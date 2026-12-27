@@ -1,6 +1,6 @@
 use crate::lrc::LyricFormat;
 use crate::lyrics::MatchedLyrics;
-use crate::providers::{detect_version_tags, token_similarity};
+use crate::providers::{token_similarity, version_tag_penalty};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -87,12 +87,7 @@ pub fn score_lrclib_item(
         }
     }
 
-    let cand_tags = detect_version_tags(&format!("{} {}", it.track_name, it.album_name));
-    for tag in cand_tags {
-        if !query_tags.contains(tag) {
-            score -= 550.0;
-        }
-    }
+    score -= version_tag_penalty(&format!("{} {}", it.track_name, it.album_name), query_tags);
 
     Some(score)
 }

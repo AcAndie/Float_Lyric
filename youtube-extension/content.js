@@ -1,7 +1,10 @@
-// Isolated-world bridge: tracks YouTube playback on /watch & /shorts, pauses on ads,
-// receives verified CC captions, observes only the player caption container, and relays via background.js.
+// Isolated-world bridge for YouTube & YouTube Music:
+// Event-driven playback/rate/seek tracking + low-frequency 1.8s heartbeat, ad pausing,
+// verified CC captions, and scoped postMessage origin.
 (function () {
   'use strict';
+
+  const HEARTBEAT_MS = 1800;
 
   let cachedVideoId = '';
   let cachedCaptions = null;
@@ -29,6 +32,7 @@
             artist: '',
             position: 0,
             duration: 0,
+            playbackRate: 1.0,
             isPlaying: false,
             isStopped: true,
             isAd: false,
@@ -48,7 +52,6 @@
     if (v) return v;
     const m = location.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
     if (m) return m[1];
-    // YouTube Music plays without ?v= on browse pages; accept only when #movie_player exists
     if (location.hostname === 'music.youtube.com') {
       const title = navigator.mediaSession?.metadata?.title || '';
       const artist = navigator.mediaSession?.metadata?.artist || '';
@@ -58,15 +61,16 @@
   }
 
   window.addEventListener('message', (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_MAIN') return;
+    if (ev.source !== window || ev.origin !== location.origin) return;
+    if (!ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_MAIN') return;
     if (ev.data.type === 'CAPTIONS' && Array.isArray(ev.data.cues) && ev.data.cues.length > 0) {
       const currentId = getVideoId();
       const incomingId = ev.data.videoId || '';
-      // Reject late captions from a previously navigated video
-      if (currentId && incomingId && currentId !== incomingId) {
+      // Reject late captions from a previously navigated video (allow ytm:* synthetic IDs)
+      if (currentId && !currentId.startsWith('ytm:') && incomingId && currentId !== incomingId) {
         return;
       }
-      cachedVideoId = incomingId || currentId;
+      cachedVideoId = currentId || incomingId;
       cachedCaptions = ev.data.cues;
       cachedLang = ev.data.lang || '';
       sentCaptionsForVideo = ''; // Force sending captions on next push
@@ -99,7 +103,7 @@
   function bindVideoEvents(video) {
     if (!video || video === boundVideoEl) return;
     boundVideoEl = video;
-    for (const evName of ['play', 'pause', 'seeked']) {
+    for (const evName of ['play', 'pause', 'seeked', 'ratechange', 'ended']) {
       video.addEventListener(evName, () => pushUpdate(true), { passive: true });
     }
   }
@@ -127,6 +131,11 @@
 
     if (!rawTitle) return null;
 
+    const playbackRate =
+      Number.isFinite(video.playbackRate) && video.playbackRate > 0.05
+        ? video.playbackRate
+        : 1.0;
+
     // During an ad, never send the ad's position/duration as the main video's timeline
     return {
       videoId,
@@ -134,6 +143,7 @@
       artist: rawArtist,
       position: isAd ? 0 : video.currentTime || 0,
       duration: isAd ? 0 : video.duration || 0,
+      playbackRate,
       isPlaying: !isAd && !video.paused && !video.ended,
       isAd,
       sourceSite: location.hostname,
@@ -154,12 +164,14 @@
       cachedLang = '';
       sentCaptionsForVideo = '';
       lastLiveCaption = '';
-      if (!state.videoId.startsWith('ytm:')) {
-        window.postMessage(
-          { source: 'FLOAT_LYRIC_YT_CONTENT', type: 'REQUEST_CAPTIONS', videoId: state.videoId },
-          '*',
-        );
-      }
+      window.postMessage(
+        {
+          source: 'FLOAT_LYRIC_YT_CONTENT',
+          type: 'REQUEST_CAPTIONS',
+          videoId: state.videoId.startsWith('ytm:') ? '' : state.videoId,
+        },
+        location.origin,
+      );
     }
 
     const liveText = !cachedCaptions && !state.isAd ? readLiveCaptionDom() : '';
@@ -173,7 +185,7 @@
       sentCaptionsForVideo !== state.videoId;
 
     // Suppress redundant updates while paused or during an unchanged ad
-    const stateKey = `${state.videoId}|${state.isPlaying}|${state.isAd}|${Math.floor(state.position * 2)}`;
+    const stateKey = `${state.videoId}|${state.isPlaying}|${state.isAd}|${state.playbackRate.toFixed(2)}|${Math.floor(state.position)}`;
     if (!force && !shouldAttachCaptions && !liveChanged && !state.isPlaying && stateKey === lastSentKey) {
       return;
     }
@@ -185,6 +197,7 @@
       artist: state.artist,
       position: state.position,
       duration: state.duration,
+      playbackRate: state.playbackRate,
       isPlaying: state.isPlaying,
       isAd: state.isAd,
       sourceSite: state.sourceSite,
@@ -206,7 +219,7 @@
     }
   }
 
-  // Observe ONLY the YouTube player's caption container (never document.body!)
+  // Observe ONLY the YouTube player's caption container (never document.body)
   const captionObserver = new MutationObserver(() => {
     if (!cachedCaptions) {
       const txt = readLiveCaptionDom();
@@ -246,6 +259,7 @@
   window.addEventListener('pagehide', sendStopSignal);
   window.addEventListener('beforeunload', sendStopSignal);
 
-  // 400ms cadence while playing keeps CPU negligible and sync tight
-  setInterval(() => pushUpdate(false), 400);
+  // Event-driven updates handle play/pause/seek/ratechange immediately;
+  // 1.8s lightweight heartbeat keeps desktop clock drift-free with minimal TCP/SW wakeups.
+  setInterval(() => pushUpdate(false), HEARTBEAT_MS);
 })();

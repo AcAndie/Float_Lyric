@@ -1,11 +1,11 @@
 use crate::lrc::YoutubeCaptionCue;
 use crate::logger;
+use crate::window::WakeSender;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
 
 pub const BRIDGE_PORT: u16 = 18973;
@@ -14,6 +14,10 @@ const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MB max payload
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const READ_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn default_playback_rate() -> f64 {
+    1.0
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +32,8 @@ pub struct ExtensionMediaPacket {
     pub position: f64,
     #[serde(default)]
     pub duration: f64,
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f64,
     #[serde(default)]
     pub is_playing: bool,
     #[serde(default)]
@@ -153,8 +159,8 @@ async fn write_response(stream: &mut tokio::net::TcpStream, status: u16, reason:
 /// YouTube CC & Web Music Companion Extension.
 /// Uses ~0 MB extra RAM, zero CORS `*` exposure, bounded concurrency, and overall read deadlines.
 pub async fn run_http_bridge(
-    tx: UnboundedSender<ExtensionMediaPacket>,
-    on_bind_failed: Option<UnboundedSender<String>>,
+    tx: WakeSender<ExtensionMediaPacket>,
+    on_bind_failed: Option<WakeSender<String>>,
 ) {
     let addr = format!("127.0.0.1:{BRIDGE_PORT}");
     let listener = match TcpListener::bind(&addr).await {

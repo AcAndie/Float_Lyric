@@ -1,0 +1,928 @@
+pub mod karaoke;
+pub mod kinetic;
+pub mod scroll;
+pub mod text_cache;
+
+use crate::config::{AppConfig, DisplayMode, ThemeId};
+use crate::logger;
+use crate::lrc::{LyricWordBubble, SyncedLine};
+use kinetic::KineticState;
+use scroll::ScrollState;
+use text_cache::{TextLayoutCache, TextStyleKind};
+use windows::core::Interface;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
+    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+
+/// Hard cap on Direct2D's internal texture / glyph-atlas cache (6 MB) so continuously scaling
+/// kinetic lyrics never balloon System RAM on integrated GPUs.
+const MAX_D2D_TEXTURE_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
+
+pub struct RenderSnapshot<'a> {
+    pub bubbles: &'a [LyricWordBubble],
+    pub lines: &'a [SyncedLine],
+    pub is_live_wall_mode: bool,
+    pub track_title: &'a str,
+    pub track_artist: &'a str,
+    pub source_badge: &'a str,
+    pub status_hint: &'a str,
+    pub toast_text: &'a str,
+    pub effective_time: f64,
+    pub now_sec: f64,
+    pub dt: f32,
+    pub is_playing: bool,
+    pub paused_fade_alpha: f32,
+    /// Smooth 0.16..1.0 dim factor when cursor hovers over a locked click-through overlay
+    pub hover_dim_alpha: f32,
+    pub cfg: &'a AppConfig,
+}
+
+pub(crate) fn identity_matrix() -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: 0.0,
+        M32: 0.0,
+    }
+}
+
+/// Combined Direct2D transform: center(-cx, -cy) -> scale(s) -> rotate(deg) -> translate(tx, ty)
+pub(crate) fn word_transform(cx: f32, cy: f32, scale: f32, deg: f32, tx: f32, ty: f32) -> Matrix3x2 {
+    let rad = deg.to_radians();
+    let c = rad.cos() * scale;
+    let s = rad.sin() * scale;
+    Matrix3x2 {
+        M11: c,
+        M12: s,
+        M21: -s,
+        M22: c,
+        M31: tx - cx * c + cy * s,
+        M32: ty - cx * s - cy * c,
+    }
+}
+
+pub(crate) fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+pub(crate) fn find_active_line_idx(lines: &[SyncedLine], t: f64) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let next = lines.partition_point(|l| l.start_time <= t);
+    if next == 0 {
+        Some(0)
+    } else {
+        Some(next - 1)
+    }
+}
+
+/// Returns `Some(remaining_sec)` if playback is inside a >7s silent/instrumental gap before the next line.
+pub(crate) fn instrumental_break_remaining(lines: &[SyncedLine], t: f64) -> Option<f64> {
+    let next_idx = lines.partition_point(|l| l.start_time <= t);
+    if next_idx == 0 {
+        let gap = lines[0].start_time - t;
+        if gap > 2.5 {
+            return Some(gap);
+        }
+        return None;
+    }
+    let prev = &lines[next_idx - 1];
+    if let Some(next) = lines.get(next_idx) {
+        let total_gap = next.start_time - prev.end_time;
+        if total_gap > 7.0 && t > prev.end_time + 1.0 && t < next.start_time - 0.5 {
+            return Some(next.start_time - t);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn draw_breathing_dots(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    now_sec: f32,
+    _wait_sec: f64,
+    theme: ThemeId,
+    master_alpha: f32,
+) {
+    let [ar, ag, ab] = theme.palette().accent_rgb;
+    for i in 0..3 {
+        let phase = (now_sec * 2.6 - i as f32 * 0.55).sin() * 0.5 + 0.5;
+        let r = 3.2 + phase * 2.0;
+        let x = cx + (i as f32 - 1.0) * 16.0;
+        brush.SetColor(&rgba(ar, ag, ab, (0.35 + phase * 0.60) * master_alpha));
+        ctx.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            brush,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn draw_sub_line_cached(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    text_cache: &mut TextLayoutCache,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: D2D1_COLOR_F,
+) {
+    if let Some(cached) =
+        text_cache.get_or_create(TextStyleKind::SubLine, text, w.max(40.0), h.max(16.0))
+    {
+        brush.SetColor(&rgba(0.0, 0.0, 0.0, color.a * 0.82));
+        for &(ox, oy) in &[(-0.9, 1.0), (0.9, 1.5)] {
+            ctx.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: x + ox,
+                    y: y + oy,
+                },
+                &cached.layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+        brush.SetColor(&color);
+        ctx.DrawTextLayout(
+            D2D_POINT_2F { x, y },
+            &cached.layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_ui_cached(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    text_cache: &mut TextLayoutCache,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: D2D1_COLOR_F,
+    centered: bool,
+) {
+    let style = if centered {
+        TextStyleKind::UiCenter
+    } else {
+        TextStyleKind::UiLeading
+    };
+    if let Some(cached) = text_cache.get_or_create(style, text, w.max(20.0), h.max(12.0)) {
+        brush.SetColor(&rgba(0.0, 0.0, 0.0, color.a * 0.82));
+        ctx.DrawTextLayout(
+            D2D_POINT_2F {
+                x: x + 0.8,
+                y: y + 1.0,
+            },
+            &cached.layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+        brush.SetColor(&color);
+        ctx.DrawTextLayout(
+            D2D_POINT_2F { x, y },
+            &cached.layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+}
+
+struct GpuPipeline {
+    d3d_device: ID3D11Device,
+    dxgi_device: IDXGIDevice,
+    d2d_factory: ID2D1Factory1,
+    d2d_device: ID2D1Device,
+    d2d_context: ID2D1DeviceContext,
+    swap_chain: IDXGISwapChain1,
+    dcomp_device: IDCompositionDevice,
+    dcomp_target: IDCompositionTarget,
+    dcomp_visual: IDCompositionVisual,
+    round_stroke: ID2D1StrokeStyle,
+    brush: ID2D1SolidColorBrush,
+}
+
+fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
+    hr == D2DERR_RECREATE_TARGET
+        || hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+}
+
+pub struct Direct2DRenderer {
+    hwnd: HWND,
+    low_ram_mode: bool,
+    _d3d_device: ID3D11Device,
+    dxgi_device: IDXGIDevice,
+    _d2d_factory: ID2D1Factory1,
+    d2d_device: ID2D1Device,
+    d2d_context: ID2D1DeviceContext,
+    swap_chain: IDXGISwapChain1,
+    dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+    round_stroke: ID2D1StrokeStyle,
+    brush: ID2D1SolidColorBrush,
+    orb_brush: Option<ID2D1RadialGradientBrush>,
+    orb_brush_theme: Option<ThemeId>,
+    text_cache: TextLayoutCache,
+    target_bitmap: Option<ID2D1Bitmap1>,
+    width: u32,
+    height: u32,
+    dpi: f32,
+    kinetic: KineticState,
+    scroll: ScrollState,
+    cached_whisper_key: (String, String),
+    cached_whisper_text: String,
+}
+
+impl Direct2DRenderer {
+    unsafe fn create_d3d_device(driver: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> {
+        let mut d3d_device_opt: Option<ID3D11Device> = None;
+        let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+        D3D11CreateDevice(
+            None,
+            driver,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut d3d_device_opt),
+            None,
+            None,
+        )?;
+        d3d_device_opt.ok_or_else(|| windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED))
+    }
+
+    unsafe fn create_gpu_pipeline(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        low_ram_mode: bool,
+    ) -> windows::core::Result<GpuPipeline> {
+        let d3d_device = if low_ram_mode {
+            logger::log_info("Using WARP CPU Direct2D pipeline (Low-RAM mode)");
+            Self::create_d3d_device(D3D_DRIVER_TYPE_WARP)?
+        } else {
+            match Self::create_d3d_device(D3D_DRIVER_TYPE_HARDWARE) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    logger::log_warn(&format!(
+                        "Hardware D3D11 device failed ({e}); falling back to WARP software adapter"
+                    ));
+                    Self::create_d3d_device(D3D_DRIVER_TYPE_WARP)?
+                }
+            }
+        };
+        let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+
+        let d2d_factory: ID2D1Factory1 =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+        d2d_device.SetMaximumTextureMemory(MAX_D2D_TEXTURE_MEMORY_BYTES);
+        let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        // Grayscale AA prevents ClearType color fringing on transparent DirectComposition surfaces
+        d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        let dxgi_adapter = dxgi_device.GetAdapter()?;
+        let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;
+
+        let safe_w = width.max(64);
+        let safe_h = height.max(64);
+        let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: safe_w,
+            Height: safe_h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain =
+            dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &swap_desc, None)?;
+
+        let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+        let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+        let dcomp_visual = dcomp_device.CreateVisual()?;
+        dcomp_visual.SetContent(&swap_chain)?;
+        dcomp_target.SetRoot(&dcomp_visual)?;
+        dcomp_device.Commit()?;
+
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            ..Default::default()
+        };
+        let round_stroke = ID2D1Factory::CreateStrokeStyle(&d2d_factory, &stroke_props, None)?;
+        let brush = d2d_context.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+
+        Ok(GpuPipeline {
+            d3d_device,
+            dxgi_device,
+            d2d_factory,
+            d2d_device,
+            d2d_context,
+            swap_chain,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            round_stroke,
+            brush,
+        })
+    }
+
+    pub fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        dpi: f32,
+        low_ram_mode: bool,
+    ) -> windows::core::Result<Self> {
+        unsafe {
+            let safe_w = width.max(64);
+            let safe_h = height.max(64);
+            let gpu = Self::create_gpu_pipeline(hwnd, safe_w, safe_h, low_ram_mode)?;
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text_cache = TextLayoutCache::new(dwrite_factory)?;
+            let scale_dpi = dpi.max(96.0) / 96.0;
+
+            let mut renderer = Self {
+                hwnd,
+                low_ram_mode,
+                _d3d_device: gpu.d3d_device,
+                dxgi_device: gpu.dxgi_device,
+                _d2d_factory: gpu.d2d_factory,
+                d2d_device: gpu.d2d_device,
+                d2d_context: gpu.d2d_context,
+                swap_chain: gpu.swap_chain,
+                dcomp_device: gpu.dcomp_device,
+                _dcomp_target: gpu.dcomp_target,
+                _dcomp_visual: gpu.dcomp_visual,
+                round_stroke: gpu.round_stroke,
+                brush: gpu.brush,
+                orb_brush: None,
+                orb_brush_theme: None,
+                text_cache,
+                target_bitmap: None,
+                width: safe_w,
+                height: safe_h,
+                dpi: dpi.max(96.0),
+                kinetic: KineticState::new(
+                    (safe_w as f32 / scale_dpi) * 0.5,
+                    (safe_h as f32 / scale_dpi) * 0.72,
+                ),
+                scroll: ScrollState::new(),
+                cached_whisper_key: (String::new(), String::new()),
+                cached_whisper_text: String::new(),
+            };
+
+            renderer.bind_backbuffer()?;
+            Ok(renderer)
+        }
+    }
+
+    fn recreate_device(&mut self) {
+        unsafe {
+            self.d2d_context.SetTarget(None);
+            self.target_bitmap = None;
+            self.orb_brush = None;
+            self.orb_brush_theme = None;
+
+            match Self::create_gpu_pipeline(self.hwnd, self.width, self.height, self.low_ram_mode) {
+                Ok(gpu) => {
+                    self._d3d_device = gpu.d3d_device;
+                    self.dxgi_device = gpu.dxgi_device;
+                    self._d2d_factory = gpu.d2d_factory;
+                    self.d2d_device = gpu.d2d_device;
+                    self.d2d_context = gpu.d2d_context;
+                    self.swap_chain = gpu.swap_chain;
+                    self.dcomp_device = gpu.dcomp_device;
+                    self._dcomp_target = gpu.dcomp_target;
+                    self._dcomp_visual = gpu.dcomp_visual;
+                    self.round_stroke = gpu.round_stroke;
+                    self.brush = gpu.brush;
+                    self.text_cache.clear();
+                    if let Err(e) = self.bind_backbuffer() {
+                        logger::log_warn(&format!("bind_backbuffer failed after recreate: {e}"));
+                    } else {
+                        logger::log_info("Direct2D/DXGI device successfully recreated");
+                    }
+                }
+                Err(e) => {
+                    logger::log_warn(&format!("Failed to recreate GPU pipeline: {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn set_low_ram_mode(&mut self, low_ram_mode: bool) {
+        if self.low_ram_mode != low_ram_mode {
+            self.low_ram_mode = low_ram_mode;
+            self.recreate_device();
+            self.trim_gpu_memory();
+        }
+    }
+
+    /// Releases unused Direct2D glyph/texture caches and asks DXGI to trim driver-internal memory.
+    pub fn trim_gpu_memory(&self) {
+        unsafe {
+            self.d2d_device.ClearResources(0);
+            if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+    }
+
+    fn ensure_orb_brush(&mut self, theme: ThemeId) {
+        if self.orb_brush_theme == Some(theme) && self.orb_brush.is_some() {
+            return;
+        }
+        let palette = theme.palette();
+        let [or, og, ob] = palette.orb_rgb;
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(
+                    palette.orb_core[0],
+                    palette.orb_core[1],
+                    palette.orb_core[2],
+                    0.85,
+                ),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.30,
+                color: rgba(or, og, ob, 0.56),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.68,
+                color: rgba(or, og, ob, 0.12),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(0.0, 0.0, 0.0, 0.0),
+            },
+        ];
+        unsafe {
+            if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.d2d_context,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let grad_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                    gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                };
+                if let Ok(rad_brush) =
+                    self.d2d_context
+                        .CreateRadialGradientBrush(&grad_props, None, &stop_col)
+                {
+                    self.orb_brush = Some(rad_brush);
+                    self.orb_brush_theme = Some(theme);
+                }
+            }
+        }
+    }
+
+    fn bind_backbuffer(&mut self) -> windows::core::Result<()> {
+        unsafe {
+            self.d2d_context.SetTarget(None);
+            self.target_bitmap = None;
+            let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
+            let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let bitmap = self
+                .d2d_context
+                .CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))?;
+            self.d2d_context.SetTarget(&bitmap);
+            self.d2d_context.SetDpi(self.dpi, self.dpi);
+            self.target_bitmap = Some(bitmap);
+            Ok(())
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, dpi: f32) {
+        let w = width.max(64);
+        let h = height.max(64);
+        let next_dpi = dpi.max(96.0);
+        if w == self.width && h == self.height && (next_dpi - self.dpi).abs() < 0.5 {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        self.dpi = next_dpi;
+        unsafe {
+            self.d2d_context.SetTarget(None);
+            self.target_bitmap = None;
+            let res = self.swap_chain.ResizeBuffers(
+                2,
+                w,
+                h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            );
+            if let Err(e) = res {
+                if is_device_lost_hr(e.code()) {
+                    logger::log_warn(&format!("ResizeBuffers hit device loss ({e}); recreating"));
+                    self.recreate_device();
+                    return;
+                }
+            }
+            let _ = self.bind_backbuffer();
+            let _ = self.dcomp_device.Commit();
+        }
+    }
+
+    pub fn clear_word_cache(&mut self) {
+        self.text_cache.clear();
+        self.kinetic.clear();
+        self.scroll.clear();
+        self.trim_gpu_memory();
+    }
+
+    /// Renders a single Direct2D frame. Returns `true` if animations are still active and another frame is needed.
+    pub fn render(&mut self, snap: &RenderSnapshot<'_>) -> bool {
+        self.text_cache.begin_frame();
+
+        let scale_dpi = self.dpi / 96.0;
+        let dip_w = (self.width as f32) / scale_dpi;
+        let dip_h = (self.height as f32) / scale_dpi;
+        let cfg = snap.cfg;
+        let palette = cfg.theme.palette();
+        let dt = snap.dt.clamp(0.001, 0.05);
+
+        let show_edit_chrome = !cfg.locked;
+        let top_bar_h = if show_edit_chrome { 28.0 } else { 0.0 };
+        let stage_h = (dip_h - top_bar_h).max(60.0);
+        let fx_scale = (dip_w / 520.0).min(stage_h / 280.0).clamp(0.55, 1.0);
+        let master_alpha = (snap.paused_fade_alpha * snap.hover_dim_alpha).clamp(0.0, 1.0);
+
+        let effective_mode = if snap.is_live_wall_mode || snap.lines.is_empty() {
+            DisplayMode::KineticBurst
+        } else {
+            cfg.display_mode
+        };
+
+        let mut prepared_kinetic = None;
+        let mut scroll_animating = false;
+        let has_lyrics_visible;
+
+        if effective_mode == DisplayMode::KineticBurst {
+            self.ensure_orb_brush(cfg.theme);
+            let prep = self.kinetic.prepare(
+                snap,
+                &mut self.text_cache,
+                dip_w,
+                top_bar_h,
+                stage_h,
+                fx_scale,
+                dt,
+            );
+            has_lyrics_visible = !prep.visible_positions.is_empty();
+            prepared_kinetic = Some(prep);
+        } else {
+            let line_font_px =
+                ((dip_w * 0.052).min(stage_h * 0.14) * cfg.bubble_scale).clamp(14.0, 34.0) as i32;
+            self.text_cache.ensure_line_fonts(line_font_px);
+            has_lyrics_visible = !snap.lines.is_empty();
+            if effective_mode == DisplayMode::SoftScroll {
+                scroll_animating = self.scroll.update(snap, dt);
+            }
+        }
+
+        unsafe {
+            let ctx = &self.d2d_context;
+            ctx.BeginDraw();
+            ctx.SetTransform(&identity_matrix());
+            ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+
+            // 1. Optional backdrop & unambiguous unlocked edit chrome
+            let base_bg = cfg.backdrop_opacity * master_alpha;
+            let edit_bg = if show_edit_chrome { 0.44 } else { 0.0 };
+            let bg_alpha = base_bg.max(edit_bg);
+
+            if bg_alpha > 0.005 {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 1.0,
+                        top: 1.0,
+                        right: dip_w - 1.0,
+                        bottom: dip_h - 1.0,
+                    },
+                    radiusX: 14.0,
+                    radiusY: 14.0,
+                };
+                self.brush.SetColor(&rgba(0.024, 0.047, 0.106, bg_alpha));
+                ctx.FillRoundedRectangle(&rr, &self.brush);
+
+                if show_edit_chrome {
+                    self.brush.SetColor(&rgba(
+                        palette.accent_rgb[0],
+                        palette.accent_rgb[1],
+                        palette.accent_rgb[2],
+                        0.46,
+                    ));
+                    ctx.DrawRoundedRectangle(&rr, &self.brush, 1.25, None);
+
+                    let bar_rect = D2D_RECT_F {
+                        left: 1.5,
+                        top: 1.5,
+                        right: dip_w - 1.5,
+                        bottom: top_bar_h,
+                    };
+                    self.brush.SetColor(&rgba(0.02, 0.043, 0.094, 0.80));
+                    ctx.FillRectangle(&bar_rect, &self.brush);
+
+                    let lock_btn_w = 88.0f32;
+                    let lock_btn_x = (dip_w - lock_btn_w - 6.0).max(80.0);
+                    let header_w = (lock_btn_x - 14.0).max(40.0);
+
+                    let header_text = if snap.track_title.is_empty() {
+                        "Float Lyric · Kéo đặt góc / Chuột phải".to_string()
+                    } else if snap.source_badge.is_empty() {
+                        snap.track_title.to_string()
+                    } else {
+                        format!("{}  ·  {}", snap.track_title, snap.source_badge)
+                    };
+                    draw_ui_cached(
+                        ctx,
+                        &self.brush,
+                        &mut self.text_cache,
+                        &header_text,
+                        10.0,
+                        2.0,
+                        header_w,
+                        top_bar_h - 4.0,
+                        rgba(0.92, 0.96, 1.0, 0.94),
+                        false,
+                    );
+
+                    let lock_pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: lock_btn_x,
+                            top: 4.0,
+                            right: lock_btn_x + lock_btn_w,
+                            bottom: top_bar_h - 4.0,
+                        },
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    };
+                    self.brush.SetColor(&rgba(
+                        palette.accent_rgb[0],
+                        palette.accent_rgb[1],
+                        palette.accent_rgb[2],
+                        0.26,
+                    ));
+                    ctx.FillRoundedRectangle(&lock_pill, &self.brush);
+                    self.brush.SetColor(&rgba(
+                        palette.accent_rgb[0],
+                        palette.accent_rgb[1],
+                        palette.accent_rgb[2],
+                        0.72,
+                    ));
+                    ctx.DrawRoundedRectangle(&lock_pill, &self.brush, 1.0, None);
+                    draw_ui_cached(
+                        ctx,
+                        &self.brush,
+                        &mut self.text_cache,
+                        "Khóa & Ẩn",
+                        lock_btn_x,
+                        3.5,
+                        lock_btn_w,
+                        top_bar_h - 7.0,
+                        rgba(0.95, 1.0, 0.99, 0.98),
+                        true,
+                    );
+                }
+            }
+
+            // 2. Render active display mode
+            if master_alpha > 0.01 {
+                match effective_mode {
+                    DisplayMode::KineticBurst => {
+                        if let Some(ref prep) = prepared_kinetic {
+                            self.kinetic.draw(
+                                ctx,
+                                &self.brush,
+                                &self.round_stroke,
+                                self.orb_brush.as_ref(),
+                                snap,
+                                prep,
+                                master_alpha,
+                                fx_scale,
+                            );
+                        }
+                    }
+                    DisplayMode::SoftScroll => {
+                        self.scroll.draw(
+                            ctx,
+                            &self.brush,
+                            &mut self.text_cache,
+                            snap,
+                            dip_w,
+                            top_bar_h,
+                            stage_h,
+                            master_alpha,
+                        );
+                    }
+                    DisplayMode::KaraokeLine => {
+                        karaoke::draw_karaoke_stage(
+                            ctx,
+                            &self.brush,
+                            &mut self.text_cache,
+                            snap,
+                            dip_w,
+                            top_bar_h,
+                            stage_h,
+                            master_alpha,
+                        );
+                    }
+                }
+
+                ctx.SetTransform(&identity_matrix());
+
+                if cfg.show_track_header && !snap.track_title.is_empty() && snap.is_playing {
+                    if self.cached_whisper_key.0 != snap.track_title
+                        || self.cached_whisper_key.1 != snap.track_artist
+                    {
+                        self.cached_whisper_key.0.clear();
+                        self.cached_whisper_key.0.push_str(snap.track_title);
+                        self.cached_whisper_key.1.clear();
+                        self.cached_whisper_key.1.push_str(snap.track_artist);
+                        self.cached_whisper_text = if snap.track_artist.is_empty() {
+                            snap.track_title.to_string()
+                        } else {
+                            format!("{} · {}", snap.track_title, snap.track_artist)
+                        };
+                    }
+                    draw_ui_cached(
+                        ctx,
+                        &self.brush,
+                        &mut self.text_cache,
+                        &self.cached_whisper_text,
+                        12.0,
+                        dip_h - 19.0,
+                        dip_w - 24.0,
+                        16.0,
+                        rgba(1.0, 1.0, 1.0, 0.52 * master_alpha),
+                        true,
+                    );
+                }
+            }
+
+            // 3. Waiting / status hint (visible inside unlocked edit frame; hidden when locked)
+            if show_edit_chrome
+                && (!has_lyrics_visible || master_alpha <= 0.02)
+                && !snap.status_hint.is_empty()
+            {
+                ctx.SetTransform(&identity_matrix());
+                ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                draw_ui_cached(
+                    ctx,
+                    &self.brush,
+                    &mut self.text_cache,
+                    snap.status_hint,
+                    16.0,
+                    top_bar_h + stage_h * 0.36,
+                    dip_w - 32.0,
+                    46.0,
+                    rgba(0.86, 0.92, 0.98, 0.88),
+                    true,
+                );
+            }
+
+            // 4. Temporary toast pill
+            if !snap.toast_text.is_empty() {
+                ctx.SetTransform(&identity_matrix());
+                ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                let pill_w = (dip_w - 24.0).min(290.0);
+                let pill_x = (dip_w - pill_w) * 0.5;
+                let pill_y = top_bar_h + 8.0;
+                let pill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill_x,
+                        top: pill_y,
+                        right: pill_x + pill_w,
+                        bottom: pill_y + 24.0,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                self.brush.SetColor(&rgba(0.02, 0.045, 0.10, 0.92));
+                ctx.FillRoundedRectangle(&pill, &self.brush);
+                self.brush.SetColor(&rgba(
+                    palette.accent_rgb[0],
+                    palette.accent_rgb[1],
+                    palette.accent_rgb[2],
+                    0.55,
+                ));
+                ctx.DrawRoundedRectangle(&pill, &self.brush, 1.0, None);
+                draw_ui_cached(
+                    ctx,
+                    &self.brush,
+                    &mut self.text_cache,
+                    snap.toast_text,
+                    pill_x + 8.0,
+                    pill_y + 1.0,
+                    pill_w - 16.0,
+                    22.0,
+                    rgba(0.88, 0.99, 0.96, 0.96),
+                    true,
+                );
+            }
+
+            let end_res = ctx.EndDraw(None, None);
+            let pres_hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
+
+            let lost_end = end_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| is_device_lost_hr(e.code()));
+            let lost_present = is_device_lost_hr(pres_hr);
+            if lost_end || lost_present {
+                logger::log_warn(&format!(
+                    "GPU device lost (EndDraw={:?}, Present=0x{:08X}); recovering...",
+                    end_res.err().map(|e| e.code().0),
+                    pres_hr.0
+                ));
+                self.recreate_device();
+                return true;
+            }
+        }
+
+        let pause_fading = snap.paused_fade_alpha > 0.01 && snap.paused_fade_alpha < 0.99;
+        let hover_dim_fading = snap.hover_dim_alpha > 0.18 && snap.hover_dim_alpha < 0.99;
+        snap.is_playing
+            || self.kinetic.has_active_particles()
+            || scroll_animating
+            || !snap.toast_text.is_empty()
+            || pause_fading
+            || hover_dim_fading
+    }
+}

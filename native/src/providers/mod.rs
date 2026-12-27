@@ -2,15 +2,20 @@ pub mod amll;
 pub mod kugou;
 pub mod lrclib;
 pub mod netease;
+pub mod qqmusic;
 
 use crate::lrc::is_cjk_char;
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy)]
+pub const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderConfig {
     pub enable_lrclib: bool,
     pub enable_amll: bool,
     pub enable_netease: bool,
+    pub enable_qqmusic: bool,
     pub enable_kugou: bool,
 }
 
@@ -20,8 +25,19 @@ impl Default for ProviderConfig {
             enable_lrclib: true,
             enable_amll: true,
             enable_netease: true,
+            enable_qqmusic: true,
             enable_kugou: true,
         }
+    }
+}
+
+impl ProviderConfig {
+    pub fn bitmask(self) -> u8 {
+        (u8::from(self.enable_amll))
+            | (u8::from(self.enable_lrclib) << 1)
+            | (u8::from(self.enable_netease) << 2)
+            | (u8::from(self.enable_qqmusic) << 3)
+            | (u8::from(self.enable_kugou) << 4)
     }
 }
 
@@ -136,6 +152,61 @@ pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
         .copied()
         .filter(|tag| lower.contains(tag))
         .collect()
+}
+
+pub fn version_tag_penalty(candidate_text: &str, query_tags: &HashSet<&'static str>) -> f64 {
+    let cand_tags = detect_version_tags(candidate_text);
+    let mut penalty = 0.0;
+    for tag in cand_tags {
+        if !query_tags.contains(tag) {
+            penalty += 550.0;
+        }
+    }
+    penalty
+}
+
+/// Returns `true` if the lyric text is predominantly CJK (e.g. Chinese/Japanese/Korean)
+/// vs Latin/Vietnamese, used to avoid showing unsolicited Chinese translations on Western/Vietnamese songs.
+pub fn is_predominantly_cjk(text: &str) -> bool {
+    let mut cjk = 0usize;
+    let mut alpha = 0usize;
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            cjk += 1;
+            alpha += 1;
+        } else if ch.is_alphabetic() {
+            alpha += 1;
+        }
+    }
+    alpha > 0 && cjk * 100 / alpha >= 45
+}
+
+/// Picks the most helpful secondary track (`tlyric` vs `romalrc`):
+/// - Drops unsolicited CJK-only translations when the primary track is Latin/Vietnamese.
+/// - Prefers `romalrc` (romanization) over CJK-only `tlyric` on Japanese/Korean/Chinese tracks.
+pub fn choose_secondary_lrc(
+    primary_raw: &str,
+    tlyric: Option<String>,
+    romalrc: Option<String>,
+) -> Option<String> {
+    let primary_cjk = is_predominantly_cjk(primary_raw);
+    let t_is_cjk = tlyric.as_deref().is_some_and(is_predominantly_cjk);
+
+    if primary_cjk {
+        if let Some(rm) = romalrc {
+            return Some(rm);
+        }
+        return tlyric;
+    }
+
+    // Primary is Latin/Vietnamese: keep non-CJK translation (e.g., Vietnamese/English),
+    // skip unsolicited Chinese-only `tlyric` that clutters Western/VN tracks.
+    if !t_is_cjk {
+        if let Some(tl) = tlyric {
+            return Some(tl);
+        }
+    }
+    romalrc
 }
 
 fn strip_bracketed_segments(s: &str, open: char, close: char) -> String {
@@ -314,10 +385,7 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
             token_similarity(&clean_channel, &right)
         };
 
-        if sim_right > sim_left + 0.05 {
-            push_unique(left.clone(), right.clone());
-            push_unique(right.clone(), left.clone());
-        } else if sim_left > sim_right + 0.05 {
+        if sim_left > sim_right + 0.05 {
             push_unique(right.clone(), left.clone());
             push_unique(left.clone(), right.clone());
         } else {
@@ -365,4 +433,26 @@ pub fn track_signature(title: &str, artist: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     )
+}
+
+/// 15-second duration bucket distinguishing original edits (e.g. 3:30) from long MV intros (e.g. 4:45).
+pub fn duration_bucket(duration: f64) -> u32 {
+    if duration > 5.0 && duration.is_finite() {
+        (duration / 15.0).round() as u32
+    } else {
+        0
+    }
+}
+
+pub fn track_offset_key(sig: &str, duration: f64) -> String {
+    let b = duration_bucket(duration);
+    if b > 0 {
+        format!("{sig}|d{b}")
+    } else {
+        sig.to_string()
+    }
+}
+
+pub fn track_cache_key(sig: &str, duration: f64, pcfg: ProviderConfig) -> String {
+    format!("{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
 }
