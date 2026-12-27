@@ -81,6 +81,8 @@ impl ScrollState {
             return;
         }
 
+        let accent_rgb = snap.cfg.effective_palette().accent_rgb;
+
         if let Some(wait_sec) = instrumental_break_remaining(lines, snap.effective_time) {
             draw_breathing_dots(
                 ctx,
@@ -89,7 +91,7 @@ impl ScrollState {
                 top_bar_h + stage_h * 0.5,
                 snap.now_sec as f32,
                 wait_sec,
-                snap.cfg.theme,
+                accent_rgb,
                 master_alpha,
             );
             return;
@@ -99,7 +101,7 @@ impl ScrollState {
         let row_step = (stage_h * 0.28).clamp(34.0, 62.0);
         let max_w = (dip_w - 28.0).max(80.0);
         let box_h = row_step * 1.15;
-        let [ar, ag, ab] = snap.cfg.theme.palette().accent_rgb;
+        let [ar, ag, ab] = accent_rgb;
 
         let center_idx = self.pos.round().max(0.0) as usize;
         let lo = center_idx.saturating_sub(2);

@@ -58,6 +58,31 @@ impl ThemeId {
             },
         }
     }
+
+    pub fn accent_hex(self) -> &'static str {
+        match self {
+            ThemeId::AuroraClassic => "#5eead4",
+            ThemeId::DeepTeal => "#7dd3fc",
+            ThemeId::TwilightPrism => "#c4b5fd",
+        }
+    }
+}
+
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", trimmed.to_ascii_lowercase()))
+}
+
+pub fn parse_hex_rgb(raw: &str) -> Option<[f32; 3]> {
+    let norm = normalize_hex_color(raw)?;
+    let hex = &norm[1..];
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
+    Some([r, g, b])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +111,8 @@ pub struct AppConfig {
     pub enable_qqmusic: bool,
     pub enable_kugou: bool,
     pub theme: ThemeId,
+    /// Optional custom hex accent color (`#rrggbb`) overriding `theme` when set
+    pub custom_accent_color: Option<String>,
     pub bubble_scale: f32,
     pub float_speed: f32,
     pub backdrop_opacity: f32,
@@ -124,6 +151,7 @@ impl Default for AppConfig {
             enable_qqmusic: true,
             enable_kugou: true,
             theme: ThemeId::AuroraClassic,
+            custom_accent_color: None,
             bubble_scale: 1.0,
             float_speed: 1.0,
             backdrop_opacity: 0.0,
@@ -138,6 +166,28 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn effective_palette(&self) -> ThemePalette {
+        if let Some(rgb) = self.custom_accent_color.as_deref().and_then(parse_hex_rgb) {
+            return ThemePalette {
+                orb_core: [
+                    0.85 + rgb[0] * 0.15,
+                    0.85 + rgb[1] * 0.15,
+                    0.85 + rgb[2] * 0.15,
+                ],
+                orb_rgb: rgb,
+                accent_rgb: rgb,
+            };
+        }
+        self.theme.palette()
+    }
+
+    pub fn effective_accent_hex(&self) -> String {
+        self.custom_accent_color
+            .as_deref()
+            .and_then(normalize_hex_color)
+            .unwrap_or_else(|| self.theme.accent_hex().to_string())
+    }
+
     pub fn provider_config(&self) -> crate::providers::ProviderConfig {
         crate::providers::ProviderConfig {
             enable_lrclib: self.enable_lrclib,
@@ -326,5 +376,29 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
 
         let _ = RegCloseKey(hkey);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_custom_hex_color_normalization_and_palette() {
+        assert_eq!(normalize_hex_color("#FF6B9D").as_deref(), Some("#ff6b9d"));
+        assert_eq!(normalize_hex_color("5eead4").as_deref(), Some("#5eead4"));
+        assert_eq!(normalize_hex_color("#fff"), None);
+        assert_eq!(normalize_hex_color("#zzzzzz"), None);
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_accent_hex(), "#5eead4");
+
+        cfg.custom_accent_color = Some("#FF8000".to_string());
+        assert_eq!(cfg.effective_accent_hex(), "#ff8000");
+        let pal = cfg.effective_palette();
+        assert!((pal.accent_rgb[0] - 1.0).abs() < 0.01);
+        assert!((pal.accent_rgb[1] - 0.502).abs() < 0.01);
+        assert!(pal.accent_rgb[2] < 0.01);
+        assert!(pal.orb_core[0] >= 0.99 && pal.orb_core[2] >= 0.84);
     }
 }

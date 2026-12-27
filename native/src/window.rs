@@ -737,13 +737,15 @@ pub unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_WAKE_EVENT => {
-            APP_STATE.with(|s| {
-                if let Ok(mut g) = s.try_borrow_mut() {
-                    if let Some(app) = g.as_mut() {
-                        app.tick_and_render();
-                    }
-                }
+            let actions = APP_STATE.with(|s| {
+                s.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|app| app.tick_and_render()))
+                    .unwrap_or_default()
             });
+            if !actions.is_empty() {
+                execute_window_actions(hwnd, actions);
+            }
             LRESULT(0)
         }
         WM_SIZE => {

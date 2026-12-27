@@ -13,7 +13,7 @@ mod smtc;
 mod state;
 mod window;
 
-use bridge_http::ExtensionMediaPacket;
+use bridge_http::{BridgeControlRequest, ExtensionMediaPacket};
 use clock::MediaClock;
 use config::{load_config, prune_disk_cache};
 use lyrics::LyricsFetcher;
@@ -21,7 +21,7 @@ use renderer::Direct2DRenderer;
 use smtc::SmtcSnapshot;
 use state::{AppState, LyricsReadyMsg};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 use window::{
@@ -188,20 +188,29 @@ fn main() -> windows::core::Result<()> {
 
         let (smtc_raw_tx, smtc_rx) = unbounded_channel::<SmtcSnapshot>();
         let (ext_raw_tx, ext_rx) = unbounded_channel::<ExtensionMediaPacket>();
+        let (control_raw_tx, control_rx) = unbounded_channel::<BridgeControlRequest>();
         let (lyrics_raw_tx, lyrics_rx) = unbounded_channel::<LyricsReadyMsg>();
         let (notice_raw_tx, notice_rx) = unbounded_channel::<String>();
 
         let smtc_tx = WakeSender::new(smtc_raw_tx, hwnd);
         let ext_tx = WakeSender::new(ext_raw_tx, hwnd);
+        let control_tx = WakeSender::new(control_raw_tx, hwnd);
         let lyrics_tx = WakeSender::new(lyrics_raw_tx, hwnd);
         let notice_tx = WakeSender::new(notice_raw_tx, hwnd);
+
+        let active_caption_video = Arc::new(Mutex::new(String::new()));
 
         let smtc_ctrl = smtc::spawn_smtc_watcher(
             smtc_tx,
             cfg.smtc_pinned_app.clone(),
             cfg.smtc_blocked_apps.clone(),
         );
-        rt_handle.spawn(bridge_http::run_http_bridge(ext_tx, Some(notice_tx)));
+        rt_handle.spawn(bridge_http::run_http_bridge(
+            ext_tx,
+            control_tx,
+            active_caption_video.clone(),
+            Some(notice_tx),
+        ));
 
         let now = Instant::now();
         let mut state = AppState {
@@ -255,6 +264,8 @@ fn main() -> windows::core::Result<()> {
             smtc_ctrl,
             smtc_rx,
             ext_rx,
+            control_rx,
+            active_caption_video,
             lyrics_tx,
             lyrics_rx,
             notice_rx,
@@ -267,7 +278,7 @@ fn main() -> windows::core::Result<()> {
         }
         logger::log_info("Float Lyric v0.4.0 started");
         state.ensure_pacer();
-        state.tick_and_render();
+        let _ = state.tick_and_render();
 
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);

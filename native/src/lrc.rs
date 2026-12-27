@@ -699,15 +699,15 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         let raw_dur = if cue.duration_ms > 100.0 {
             cue.duration_ms / 1000.0
         } else if let Some(ns) = next_start {
-            (ns - cue_start).clamp(0.6, 5.2)
+            (ns - cue_start).clamp(0.6, 12.0)
         } else {
             3.2
         };
         let bounded_dur = match next_start {
             Some(ns) if ns > cue_start + 0.25 => {
-                raw_dur.min((ns - cue_start) * 0.96).clamp(0.4, 6.0)
+                raw_dur.min((ns - cue_start) * 0.96).clamp(0.4, 18.0)
             }
-            _ => raw_dur.clamp(0.4, 6.0),
+            _ => raw_dur.clamp(0.4, 18.0),
         };
         let cue_end = cue_start + bounded_dur;
         let word_start_idx = bubbles.len();
@@ -1658,5 +1658,30 @@ mod tests {
                 curr.flow_x
             );
         }
+    }
+
+    #[test]
+    fn test_long_tts_story_sentence_preserves_full_duration() {
+        let cues = vec![
+            YoutubeCaptionCue {
+                start_ms: 0.0,
+                duration_ms: 11_500.0,
+                text: "Một câu văn truyện dài nhiều vế có nhịp đọc kéo dài hơn mười giây liên tục không bị nén thời gian".to_string(),
+                segs: vec![],
+            },
+            YoutubeCaptionCue {
+                start_ms: 11_800.0,
+                duration_ms: 4_000.0,
+                text: "Câu tiếp theo bắt đầu sau đó".to_string(),
+                segs: vec![],
+            },
+        ];
+        let synced = parse_youtube_captions_full(&cues);
+        assert_eq!(synced.lines.len(), 2);
+        assert!(
+            synced.lines[0].end_time >= 10.5,
+            "Long TTS sentence should not be clamped to 6s, got {:.2}s",
+            synced.lines[0].end_time
+        );
     }
 }

@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Float Lyric — Điều khiển &amp; Đọc Trang</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111c33;
+      --card-soft: #0e172b;
+      --border: rgba(125, 211, 252, 0.18);
+      --accent: #5eead4;
+      --accent-2: #38bdf8;
+      --app-accent: #5eead4;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --danger: #fb7185;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 344px;
+      max-height: 585px;
+      overflow-y: auto;
+      padding: 12px 13px 13px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      font-size: 12.8px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+    }
+    body::-webkit-scrollbar { width: 6px; }
+    body::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.28);
+      border-radius: 999px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+      letter-spacing: 0.2px;
+    }
+    .brand img { width: 20px; height: 20px; border-radius: 5px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--muted);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .pill:hover {
+      border-color: rgba(148, 163, 184, 0.35);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+    .pill.online {
+      background: rgba(45, 212, 191, 0.14);
+      color: var(--app-accent);
+      border-color: rgba(94, 234, 212, 0.25);
+    }
+    .pill.online .dot {
+      background: var(--app-accent);
+      box-shadow: 0 0 6px var(--app-accent);
+    }
+
+    /* 2-Page Switcher */
+    .page-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      background: var(--card-soft);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(148, 163, 184, 0.08); }
+    .tab-btn.active {
+      background: linear-gradient(135deg, rgba(20, 184, 166, 0.22), rgba(56, 189, 248, 0.22));
+      border-color: rgba(94, 234, 212, 0.42);
+      color: #f0fdfa;
+    }
+    .tab-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #475569;
+    }
+    .tab-dot.online {
+      background: var(--app-accent);
+      box-shadow: 0 0 5px var(--app-accent);
+    }
+
+    .page { display: none; }
+    .page.active { display: block; }
+
+    /* Shared cards & controls */
+    .status-box, .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 11px;
+      margin-bottom: 9px;
+    }
+    .section:last-child { margin-bottom: 0; }
+    .status-title {
+      font-weight: 600;
+      font-size: 12.6px;
+      color: #e0f2fe;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .status-sub {
+      margin-top: 3px;
+      font-size: 11.4px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .status-sub-left {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .badge {
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .error-msg {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--danger);
+      line-height: 1.35;
+      display: none;
+    }
+    .app-hint {
+      margin-top: 6px;
+      font-size: 11.2px;
+      color: #fde68a;
+      line-height: 1.35;
+      display: none;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .btn-row:last-child { margin-bottom: 0; }
+    button {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s, transform 0.08s;
+      font-family: inherit;
+    }
+    button:hover:not(:disabled) {
+      background: #182745;
+      border-color: rgba(125, 211, 252, 0.48);
+    }
+    button:active:not(:disabled) { transform: scale(0.98); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    button.primary {
+      background: linear-gradient(135deg, rgba(20, 184, 166, 0.28), rgba(56, 189, 248, 0.28));
+      border-color: rgba(94, 234, 212, 0.55);
+      color: #ecfeff;
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, rgba(20, 184, 166, 0.42), rgba(56, 189, 248, 0.42));
+    }
+    button.active-pill {
+      background: rgba(94, 234, 212, 0.18);
+      border-color: var(--app-accent);
+      color: #f0fdfa;
+      font-weight: 600;
+    }
+    button.danger {
+      color: #fecdd3;
+      border-color: rgba(251, 113, 133, 0.30);
+    }
+    button.compact { padding: 6px 7px; font-size: 11.6px; }
+    button.micro { padding: 5px 6px; font-size: 11.3px; }
+
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: #cbd5e1;
+      letter-spacing: 0.15px;
+    }
+    .section-meta {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .field { margin-bottom: 9px; }
+    .field:last-child { margin-bottom: 0; }
+    .label-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .val-readout {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--app-accent);
+    }
+    select {
+      width: 100%;
+      background: #0b1326;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      outline: none;
+    }
+    select:focus { border-color: var(--accent-2); }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--app-accent);
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 4px 0;
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px;
+    }
+    .toggle input {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--app-accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    /* Offset panel */
+    .offset-value {
+      font-size: 15px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--app-accent);
+      letter-spacing: 0.2px;
+    }
+    .offset-value.neg { color: var(--warn); }
+    .offset-value.zero { color: #cbd5e1; }
+    .offset-btns {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 5px;
+      margin-bottom: 8px;
+    }
+    .offset-btns button {
+      padding: 6px 2px;
+      font-size: 11.4px;
+      font-variant-numeric: tabular-nums;
+      background: #0d172c;
+    }
+    .offset-btns button.reset-btn {
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+
+    /* Color swatches */
+    .color-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .swatch {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      border: 2px solid rgba(255, 255, 255, 0.16);
+      padding: 0;
+      flex: 0 0 auto;
+      cursor: pointer;
+      position: relative;
+      transition: transform 0.12s, box-shadow 0.15s, border-color 0.15s;
+    }
+    .swatch:hover { transform: scale(1.12); border-color: rgba(255, 255, 255, 0.7); }
+    .swatch.selected {
+      border-color: #ffffff;
+      box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--app-accent);
+      transform: scale(1.06);
+    }
+    .color-picker-wrap {
+      position: relative;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: conic-gradient(#f43f5e, #f59e0b, #22c55e, #38bdf8, #a855f7, #f43f5e);
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex: 0 0 auto;
+      overflow: hidden;
+      transition: transform 0.12s, box-shadow 0.15s;
+    }
+    .color-picker-wrap:hover { transform: scale(1.12); }
+    .color-picker-wrap.selected {
+      border-color: #ffffff;
+      box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--app-accent);
+    }
+    .color-picker-wrap input[type="color"] {
+      position: absolute;
+      inset: -6px;
+      width: 36px;
+      height: 36px;
+      opacity: 0;
+      cursor: pointer;
+      border: none;
+      padding: 0;
+    }
+    .color-picker-plus {
+      font-size: 12px;
+      font-weight: 700;
+      color: #0b1120;
+      text-shadow: 0 0 3px rgba(255, 255, 255, 0.9);
+      pointer-events: none;
+    }
+
+    /* Segmented mode & corner buttons */
+    .seg-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+    .seg-4 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 5px;
+    }
+    .quick-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    /* Collapsible details */
+    details.acc {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 8px;
+      overflow: hidden;
+    }
+    details.acc:last-child { margin-bottom: 0; }
+    details.acc > summary {
+      list-style: none;
+      padding: 9px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #cbd5e1;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+    details.acc > summary::-webkit-details-marker { display: none; }
+    details.acc > summary::after {
+      content: "▾";
+      font-size: 11px;
+      color: var(--muted);
+      transition: transform 0.15s;
+    }
+    details.acc[open] > summary::after { transform: rotate(180deg); }
+    .acc-body {
+      padding: 2px 11px 10px;
+      border-top: 1px solid rgba(148, 163, 184, 0.12);
+    }
+
+    /* Offline panel */
+    .offline-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 14px;
+      text-align: center;
+    }
+    .offline-icon {
+      font-size: 26px;
+      margin-bottom: 6px;
+    }
+    .offline-title {
+      font-weight: 600;
+      font-size: 13.2px;
+      color: #e2e8f0;
+      margin-bottom: 5px;
+    }
+    .offline-desc {
+      font-size: 11.6px;
+      color: var(--muted);
+      line-height: 1.45;
+      margin-bottom: 12px;
+    }
+
+    .hint {
+      margin-top: 8px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.4;
+      text-align: center;
+    }
+    .voice-warn {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #fde68a;
+      line-height: 1.35;
+      display: none;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <img src="icons/icon32.png" alt="Float Lyric" />
+      <span>Float Lyric</span>
+    </div>
+    <button id="bridgePill" class="pill" title="Bấm để mở trang Chỉnh App hoặc thử kết nối lại">
+      <span class="dot"></span>
+      <span id="bridgeText">Đang kiểm tra</span>
+    </button>
+  </div>
+
+  <!-- 2-Page Navigation -->
+  <div class="page-tabs" role="tablist">
+    <button id="tabReader" class="tab-btn active" role="tab" aria-selected="true">
+      <span>📖 Đọc trang</span>
+    </button>
+    <button id="tabApp" class="tab-btn" role="tab" aria-selected="false">
+      <span id="tabAppDot" class="tab-dot"></span>
+      <span>🎛️ Chỉnh App</span>
+    </button>
+  </div>
+
+  <!-- ==================== PAGE 1: WEB STORY TTS READER ==================== -->
+  <div id="pageReader" class="page active">
+    <div class="status-box">
+      <div id="statusTitle" class="status-title">Sẵn sàng đọc trang hiện tại</div>
+      <div class="status-sub">
+        <span id="statusSite" class="status-sub-left">Mở trang truyện hoặc báo rồi bấm Đọc</span>
+        <span id="statusProgress"></span>
+      </div>
+      <div id="errorMsg" class="error-msg"></div>
+    </div>
+
+    <div class="btn-row">
+      <button id="btnPlayPause" class="primary">▶ Đọc trang này</button>
+      <button id="btnNextChapter">⏩ Đọc chương sau</button>
+    </div>
+
+    <div class="btn-row">
+      <button id="btnPrev" class="compact" disabled>⏮ Câu trước</button>
+      <button id="btnNext" class="compact" disabled>⏭ Câu sau</button>
+      <button id="btnStop" class="compact danger">⏹ Dừng &amp; Xóa khung</button>
+    </div>
+
+    <div class="section">
+      <div class="field">
+        <div class="label-row">
+          <span>Giọng đọc (chrome.tts)</span>
+        </div>
+        <select id="voiceSelect">
+          <option value="">Tự động theo ngôn ngữ trang</option>
+        </select>
+        <div id="voiceWarn" class="voice-warn">
+          Chưa thấy giọng Tiếng Việt trên Windows. Cài miễn phí tại: Settings → Time &amp; language → Language → Tiếng Việt → Text-to-speech (hoặc dùng Edge để có giọng HoaiMy/NamMinh).
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="label-row">
+          <span>Tốc độ đọc</span>
+          <strong id="rateLabel" class="val-readout">1.1x</strong>
+        </div>
+        <input id="rateRange" type="range" min="0.7" max="2.2" step="0.1" value="1.1" />
+      </div>
+
+      <div class="field" style="padding-top:3px;border-top:1px solid rgba(148,163,184,0.12);">
+        <label class="toggle">
+          <span>Tô khung đoạn đang đọc trên web</span>
+          <input id="chkHighlightPage" type="checkbox" checked />
+        </label>
+        <label class="toggle">
+          <span>Mở Read Mode sạch (ẩn quảng cáo)</span>
+          <input id="chkReadMode" type="checkbox" />
+        </label>
+        <label class="toggle">
+          <span>Tự động đọc chương sau</span>
+          <input id="chkAutoNext" type="checkbox" />
+        </label>
+      </div>
+    </div>
+
+    <div class="hint">
+      Phím tắt: <strong>Alt+Shift+R</strong> · Chuột phải đoạn chữ để đọc từ đó
+    </div>
+  </div>
+
+  <!-- ==================== PAGE 2: DESKTOP APP CONTROLS ==================== -->
+  <div id="pageApp" class="page">
+    <!-- Offline fallback -->
+    <div id="appOfflineView" class="offline-card">
+      <div class="offline-icon">🔌</div>
+      <div id="appOfflineTitle" class="offline-title">Chưa kết nối với Float Lyric Desktop</div>
+      <div id="appOfflineDesc" class="offline-desc">
+        Hãy mở ứng dụng <strong>float-lyric.exe</strong> trên Windows để chỉnh trực tiếp bù trễ lời, màu sắc, cỡ chữ và các thông số khác ngay tại đây.
+      </div>
+      <button id="btnRetryApp" class="primary">↻ Thử kết nối lại</button>
+    </div>
+
+    <!-- Connected control panel -->
+    <div id="appOnlineView" class="hidden">
+      <!-- 1. Now Playing & Quick Actions -->
+      <div class="status-box">
+        <div id="appTrackTitle" class="status-title">Đang chờ nhạc...</div>
+        <div class="status-sub">
+          <span id="appTrackArtist" class="status-sub-left">Mở YouTube, Spotify hoặc bấm Chạy thử</span>
+          <span id="appSourceBadge" class="badge">SMTC</span>
+        </div>
+        <div id="appLyricHint" class="app-hint"></div>
+        <div class="quick-grid">
+          <button id="btnAppLock" class="compact">🔓 Khóa khung</button>
+          <button id="btnAppVisible" class="compact">👁 Đang hiện</button>
+          <button id="btnAppPlayPause" class="compact">⏯ Phát / Dừng</button>
+          <button id="btnAppShowcase" class="compact">✨ Chạy thử</button>
+        </div>
+      </div>
+
+      <!-- 2. Sync Offset (Tăng sớm / Giảm lại) -->
+      <div class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-title">⏱️ Bù trễ lời</div>
+            <div class="section-meta">＋ sớm hơn · − lùi lại</div>
+          </div>
+          <div id="appOffsetValue" class="offset-value zero">0.00s</div>
+        </div>
+
+        <div class="offset-btns">
+          <button id="btnOffM500" title="Lùi lời 0.5 giây">−0.5s</button>
+          <button id="btnOffM100" title="Lùi lời 0.1 giây">−0.1s</button>
+          <button id="btnOffReset" class="reset-btn" title="Đặt về 0.00s">0.00s</button>
+          <button id="btnOffP100" title="Sớm lời 0.1 giây">+0.1s</button>
+          <button id="btnOffP500" title="Sớm lời 0.5 giây">+0.5s</button>
+        </div>
+
+        <input id="appOffsetRange" type="range" min="-3000" max="3000" step="50" value="0" />
+
+        <div class="btn-row" style="margin-top:8px;">
+          <button id="btnAppRefetch" class="micro">↻ Tìm lại lời</button>
+          <button id="btnAppClearOverride" class="micro danger hidden">✕ Xóa .lrc đã gán</button>
+        </div>
+      </div>
+
+      <!-- 3. Color & Appearance -->
+      <div class="section">
+        <div class="field">
+          <div class="label-row">
+            <span>🎨 Màu ánh sáng</span>
+            <strong id="appColorHex" class="val-readout">#5EEAD4</strong>
+          </div>
+          <div class="color-row">
+            <button class="swatch" data-theme="aurora_classic" data-hex="#5eead4" style="background:#5eead4" title="Bắc Cực Quang (Xanh ngọc)"></button>
+            <button class="swatch" data-theme="deep_teal" data-hex="#7dd3fc" style="background:#7dd3fc" title="Lam Ngọc Sâu (Xanh băng)"></button>
+            <button class="swatch" data-theme="twilight_prism" data-hex="#c4b5fd" style="background:#c4b5fd" title="Hoàng Hôn Cực Quang (Tím)"></button>
+            <button class="swatch" data-custom="#f472b6" data-hex="#f472b6" style="background:#f472b6" title="Hồng Neon"></button>
+            <button class="swatch" data-custom="#fbbf24" data-hex="#fbbf24" style="background:#fbbf24" title="Vàng Hổ Phách"></button>
+            <button class="swatch" data-custom="#fb7185" data-hex="#fb7185" style="background:#fb7185" title="Đỏ San Hô"></button>
+            <button class="swatch" data-custom="#4ade80" data-hex="#4ade80" style="background:#4ade80" title="Xanh Lá Mint"></button>
+            <button class="swatch" data-custom="#f8fafc" data-hex="#f8fafc" style="background:#f8fafc" title="Trắng Tuyết"></button>
+            <label id="customColorWrap" class="color-picker-wrap" title="Chọn màu bất kỳ">
+              <span class="color-picker-plus">+</span>
+              <input id="appColorPicker" type="color" value="#5eead4" />
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row"><span>Kiểu hiển thị lời</span></div>
+          <div class="seg-3">
+            <button class="micro mode-btn" data-mode="kinetic_burst">✨ Bắn chữ</button>
+            <button class="micro mode-btn" data-mode="soft_scroll">📜 Cuộn 3 dòng</button>
+            <button class="micro mode-btn" data-mode="karaoke_line">🎤 Karaoke</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <span>Cỡ chữ lời nhạc</span>
+            <strong id="appScaleLabel" class="val-readout">100%</strong>
+          </div>
+          <input id="appScaleRange" type="range" min="0.70" max="1.50" step="0.05" value="1.00" />
+        </div>
+
+        <div id="appSpeedField" class="field">
+          <div class="label-row">
+            <span>Tốc độ chữ bay lên</span>
+            <strong id="appSpeedLabel" class="val-readout">1.00x</strong>
+          </div>
+          <input id="appSpeedRange" type="range" min="0.60" max="1.60" step="0.05" value="1.00" />
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <span>Độ mờ nền khung</span>
+            <strong id="appBgLabel" class="val-readout">0%</strong>
+          </div>
+          <input id="appBgRange" type="range" min="0" max="0.70" step="0.02" value="0" />
+        </div>
+
+        <div class="field">
+          <div class="label-row"><span>Ghim góc màn hình</span></div>
+          <div class="seg-4">
+            <button class="micro corner-btn" data-corner="top-left">↖ Trên trái</button>
+            <button class="micro corner-btn" data-corner="top-right">↗ Trên phải</button>
+            <button class="micro corner-btn" data-corner="bottom-left">↙ Dưới trái</button>
+            <button class="micro corner-btn" data-corner="bottom-right">↘ Dưới phải</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. Behavior & System (Collapsible) -->
+      <details class="acc">
+        <summary>⚙️ Hiển thị &amp; Hành vi App</summary>
+        <div class="acc-body">
+          <label class="toggle"><span>Hiệu ứng hạt sáng &amp; cực quang</span><input id="chkAppFx" type="checkbox" /></label>
+          <label class="toggle"><span>Hiện dòng dịch / phiên âm (Song ngữ)</span><input id="chkAppTrans" type="checkbox" /></label>
+          <label class="toggle"><span>Hiện tên bài hát mờ ở đáy</span><input id="chkAppHeader" type="checkbox" /></label>
+          <label class="toggle"><span>Tự mờ ẩn khi tạm dừng nhạc</span><input id="chkAppAutoHide" type="checkbox" /></label>
+          <label class="toggle"><span>Làm mờ khi rê chuột qua lúc khóa</span><input id="chkAppHoverFade" type="checkbox" /></label>
+          <label class="toggle"><span>Luôn nổi trên cùng</span><input id="chkAppTopmost" type="checkbox" /></label>
+          <label class="toggle"><span>Tự ẩn khi Fullscreen (Game/Phim)</span><input id="chkAppFullscreen" type="checkbox" /></label>
+          <label class="toggle"><span>Ẩn khỏi quay/chia sẻ màn hình (OBS)</span><input id="chkAppExcludeCap" type="checkbox" /></label>
+          <label class="toggle"><span>Tiết kiệm RAM (CPU/WARP ~60 FPS)</span><input id="chkAppLowRam" type="checkbox" /></label>
+          <label class="toggle"><span>Khởi động cùng Windows</span><input id="chkAppAutostart" type="checkbox" /></label>
+        </div>
+      </details>
+
+      <!-- 5. Lyrics Providers & Maintenance (Collapsible) -->
+      <details class="acc">
+        <summary>🌐 Nguồn lời &amp; Bộ nhớ đệm</summary>
+        <div class="acc-body">
+          <label class="toggle"><span>AMLL TTML (Karaoke từng chữ)</span><input id="chkProvAmll" type="checkbox" /></label>
+          <label class="toggle"><span>LRCLIB (Kho cộng đồng)</span><input id="chkProvLrclib" type="checkbox" /></label>
+          <label class="toggle"><span>QQ Music (LRC + Dịch)</span><input id="chkProvQq" type="checkbox" /></label>
+          <label class="toggle"><span>NetEase (YRC từng chữ + Romaji)</span><input id="chkProvNetease" type="checkbox" /></label>
+          <label class="toggle"><span>Kugou (KRC từng chữ)</span><input id="chkProvKugou" type="checkbox" /></label>
+          <div class="btn-row" style="margin-top:8px;">
+            <button id="btnAppClearCache" class="micro">🧹 Xóa cache lời</button>
+            <button id="btnAppOpenDir" class="micro">📂 Thư mục dữ liệu</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="hint">
+        Phím tắt Windows: <strong>Ctrl+Alt+L</strong> khóa · <strong>Ctrl+Alt+[ / ]</strong> chỉnh sớm/trễ
+      </div>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

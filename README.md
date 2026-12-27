@@ -14,7 +14,10 @@
   - **Karaoke 2 dòng gọn**: Tô sáng từng từ chính xác kể cả khi câu hát dài bị xuống nhiều dòng nhờ **`IDWriteTextLayout::HitTestTextRange`**, kèm dòng dịch song ngữ hoặc xem trước câu kế tiếp.
 - **Tự động bắt nhạc toàn Windows (Event-driven SMTC) & YouTube CC**:
   - Lắng nghe trực tiếp sự kiện WinRT SMTC (không busy-poll, tự hủy đăng ký sạch khi thoát), hỗ trợ đầy đủ **`playbackRate` (0.75x–2.0x)**, ngoại suy chính xác cho bài >3 phút, hỗ trợ **ghim / bỏ qua từng ứng dụng** từ menu khay hệ thống (tự bắt mọi trình duyệt & app như Spotify, Apple Music, Zing MP3, SoundCloud, VLC, PotPlayer, foobar2000...).
-  - Đi kèm Chrome/Edge Extension v1.3.0 (`youtube-extension/`) gọn nhẹ chuyên cho **YouTube & YouTube Music**: bắt phụ đề YouTube CC từng từ (`tOffsetMs`), đồng bộ `playbackRate`, bỏ qua quảng cáo, gửi theo sự kiện + heartbeat thưa, và lưu tab đang phát vào `chrome.storage.session` để **tắt lời ngay khi đóng tab kể cả sau khi Service Worker ngủ**.
+  - Đi kèm Chrome/Edge Extension v1.5.0 (`youtube-extension/`) gọn nhẹ gồm **3 khả năng**:
+    - **YouTube & YouTube Music CC**: bắt phụ đề YouTube CC từng từ (`tOffsetMs`), đồng bộ `playbackRate`, bỏ qua quảng cáo, tự gửi lại CC khi quay lại từ Trang chủ/TTS/Chạy thử, gửi theo sự kiện + heartbeat thưa, tắt lời ngay khi đóng tab kể cả sau khi Service Worker ngủ.
+    - **Trang Chỉnh App trực tiếp (`🎛️ Chỉnh App`)**: khi liên kết với Float Lyric Windows, chỉnh ngay trên popup bù trễ lời (`−0.5s`/`−0.1s`/`0s`/`+0.1s`/`+0.5s` + thanh kéo mịn), đổi màu chủ đề & chọn màu tự do (`#RRGGBB`), đổi kiểu hiển thị, cỡ chữ, tốc độ bay, độ mờ nền, ghim góc, Chạy thử, Khóa/Ẩn khung và bật/tắt nguồn lời.
+    - **Read Mode & Đọc Truyện/Báo TTS trên mọi trang web** *(on-demand `activeTab`, 0% chạy ngầm)*: bấm icon extension hoặc `Alt+Shift+R` (hoặc chuột phải đoạn chữ) để trích xuất chương truyện sạch (tự bỏ quảng cáo/watermark ẩn), đọc nền bằng `chrome.tts` (tự hiệu chỉnh nhịp + chọn giọng/tốc độ, mở Read Mode sạch, nút **Đọc chương sau** / tự qua chương) và đồng bộ trực tiếp lên Float Lyric ở góc màn hình.
   - Cầu nối Localhost (`127.0.0.1:18973`) bảo mật chặt (không `CORS *`, bắt buộc `application/json`, giới hạn kết nối & payload 1 MB) + Watchdog thông minh tự bàn giao sang SMTC nếu tab nền bị trình duyệt bóp timer.
 - **Hệ thống Nguồn lời Word-Level Đa tầng Song song (Bật/Tắt từng nguồn trong menu)**:
   0. Kéo thả thủ công **`.lrc` / `.ttml` / `.yrc` / `.krc` / `.txt`** trực tiếp vào khung (lưu vĩnh viễn theo bài + độ dài tại `%APPDATA%\FloatLyric\overrides`, luôn ưu tiên trên YouTube CC)
@@ -43,7 +46,7 @@
   - `src/clock.rs` & `src/smtc.rs` — Đồng hồ nội suy hỗ trợ `playbackRate` & WinRT SMTC event-driven
   - `src/renderer/` — Engine đồ họa Direct2D (`mod.rs`, `text_cache.rs`, `kinetic.rs`, `scroll.rs`, `karaoke.rs`)
   - `src/lrc.rs`, `src/lyrics.rs`, `src/providers/` — Parser LRC/eLRC/YRC/KRC/TTML (`roxmltree`) & 5 nguồn lời (`amll.rs`, `lrclib.rs`, `qqmusic.rs`, `netease.rs`, `kugou.rs`)
-- `youtube-extension/` — Chrome / Edge Manifest V3 Companion Extension (v1.3.0 — chuyên YouTube & YouTube Music)
+- `youtube-extension/` — Chrome / Edge Manifest V3 Companion Extension (v1.5.0 — YouTube CC + Remote App Control + Read Mode & Web Story TTS Reader)
 
 ## Cách dùng ngay
 

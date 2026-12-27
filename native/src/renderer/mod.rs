@@ -3,7 +3,7 @@ pub mod kinetic;
 pub mod scroll;
 pub mod text_cache;
 
-use crate::config::{AppConfig, DisplayMode, ThemeId};
+use crate::config::{AppConfig, DisplayMode, ThemePalette};
 use crate::logger;
 use crate::lrc::{LyricWordBubble, SyncedLine};
 use kinetic::KineticState;
@@ -142,10 +142,10 @@ pub(crate) unsafe fn draw_breathing_dots(
     cy: f32,
     now_sec: f32,
     _wait_sec: f64,
-    theme: ThemeId,
+    accent_rgb: [f32; 3],
     master_alpha: f32,
 ) {
-    let [ar, ag, ab] = theme.palette().accent_rgb;
+    let [ar, ag, ab] = accent_rgb;
     for i in 0..3 {
         let phase = (now_sec * 2.6 - i as f32 * 0.55).sin() * 0.5 + 0.5;
         let r = 3.2 + phase * 2.0;
@@ -273,7 +273,7 @@ pub struct Direct2DRenderer {
     round_stroke: ID2D1StrokeStyle,
     brush: ID2D1SolidColorBrush,
     orb_brush: Option<ID2D1RadialGradientBrush>,
-    orb_brush_theme: Option<ThemeId>,
+    orb_brush_key: Option<[u8; 3]>,
     text_cache: TextLayoutCache,
     target_bitmap: Option<ID2D1Bitmap1>,
     width: u32,
@@ -417,7 +417,7 @@ impl Direct2DRenderer {
                 round_stroke: gpu.round_stroke,
                 brush: gpu.brush,
                 orb_brush: None,
-                orb_brush_theme: None,
+                orb_brush_key: None,
                 text_cache,
                 target_bitmap: None,
                 width: safe_w,
@@ -442,7 +442,7 @@ impl Direct2DRenderer {
             self.d2d_context.SetTarget(None);
             self.target_bitmap = None;
             self.orb_brush = None;
-            self.orb_brush_theme = None;
+            self.orb_brush_key = None;
 
             match Self::create_gpu_pipeline(self.hwnd, self.width, self.height, self.low_ram_mode) {
                 Ok(gpu) => {
@@ -489,11 +489,15 @@ impl Direct2DRenderer {
         }
     }
 
-    fn ensure_orb_brush(&mut self, theme: ThemeId) {
-        if self.orb_brush_theme == Some(theme) && self.orb_brush.is_some() {
+    fn ensure_orb_brush(&mut self, palette: ThemePalette) {
+        let key = [
+            (palette.orb_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (palette.orb_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (palette.orb_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        if self.orb_brush_key == Some(key) && self.orb_brush.is_some() {
             return;
         }
-        let palette = theme.palette();
         let [or, og, ob] = palette.orb_rgb;
         let stops = [
             D2D1_GRADIENT_STOP {
@@ -536,7 +540,7 @@ impl Direct2DRenderer {
                         .CreateRadialGradientBrush(&grad_props, None, &stop_col)
                 {
                     self.orb_brush = Some(rad_brush);
-                    self.orb_brush_theme = Some(theme);
+                    self.orb_brush_key = Some(key);
                 }
             }
         }
@@ -614,7 +618,7 @@ impl Direct2DRenderer {
         let dip_w = (self.width as f32) / scale_dpi;
         let dip_h = (self.height as f32) / scale_dpi;
         let cfg = snap.cfg;
-        let palette = cfg.theme.palette();
+        let palette = cfg.effective_palette();
         let dt = snap.dt.clamp(0.001, 0.05);
 
         let show_edit_chrome = !cfg.locked;
@@ -634,7 +638,7 @@ impl Direct2DRenderer {
         let has_lyrics_visible;
 
         if effective_mode == DisplayMode::KineticBurst {
-            self.ensure_orb_brush(cfg.theme);
+            self.ensure_orb_brush(palette);
             let prep = self.kinetic.prepare(
                 snap,
                 &mut self.text_cache,

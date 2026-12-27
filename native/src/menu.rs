@@ -228,12 +228,22 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         ];
         for (id, tid, label) in items {
             let f = MF_STRING
-                | if snap.cfg.theme == tid {
+                | if snap.cfg.custom_accent_color.is_none() && snap.cfg.theme == tid {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
                 };
             let _ = AppendMenuW(sub, f, id, label);
+        }
+        if let Some(ref hex) = snap.cfg.custom_accent_color {
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let custom_lbl = format!("Màu tùy chỉnh ({hex})");
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | MF_GRAYED | MF_CHECKED,
+                0,
+                &HSTRING::from(custom_lbl),
+            );
         }
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Màu ánh sáng"));
     }

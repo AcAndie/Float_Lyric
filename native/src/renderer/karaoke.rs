@@ -196,6 +196,8 @@ pub unsafe fn draw_karaoke_stage(
         return;
     }
 
+    let accent_rgb = snap.cfg.effective_palette().accent_rgb;
+
     if let Some(wait_sec) = instrumental_break_remaining(lines, snap.effective_time) {
         draw_breathing_dots(
             ctx,
@@ -204,7 +206,7 @@ pub unsafe fn draw_karaoke_stage(
             top_bar_h + stage_h * 0.5,
             snap.now_sec as f32,
             wait_sec,
-            snap.cfg.theme,
+            accent_rgb,
             master_alpha,
         );
         return;
@@ -217,7 +219,6 @@ pub unsafe fn draw_karaoke_stage(
     let max_w = (dip_w - 28.0).max(80.0);
     let main_h = (stage_h * 0.44).clamp(36.0, 82.0);
     let main_y = top_bar_h + stage_h * 0.22;
-    let accent_rgb = snap.cfg.theme.palette().accent_rgb;
     let [ar, ag, ab] = accent_rgb;
 
     let cursor = compute_karaoke_utf16_cursor(line, snap.bubbles, snap.effective_time);

@@ -937,7 +937,7 @@ impl KineticState {
         fx_scale: f32,
     ) {
         let cfg = snap.cfg;
-        let palette = cfg.theme.palette();
+        let palette = cfg.effective_palette();
 
         // 1. Luminous Aurora FX
         if cfg.fx_enabled {

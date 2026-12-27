@@ -1,8 +1,10 @@
-use crate::bridge_http::ExtensionMediaPacket;
+use crate::bridge_http::{
+    AppRemoteState, BridgeControlRequest, ExtensionMediaPacket, RemoteControlPatch,
+};
 use crate::clock::MediaClock;
 use crate::config::{
-    app_data_dir, cache_dir, is_autostart_enabled, save_config, set_autostart_enabled, AppConfig,
-    DisplayMode, ThemeId,
+    app_data_dir, cache_dir, is_autostart_enabled, normalize_hex_color, save_config,
+    set_autostart_enabled, AppConfig, DisplayMode, ThemeId,
 };
 use crate::logger;
 use crate::lrc::{
@@ -35,7 +37,7 @@ use crate::window::{
     compute_corner_pos, is_fullscreen_app_active, VsyncPacer, WakeSender, WindowAction,
 };
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -46,6 +48,30 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SW_SH
 /// Generous watchdog timeout (5.2s) tolerates Chrome background-tab timer throttling
 /// while still stopping quickly if a browser crashes without firing `tabs.onRemoved`.
 const EXT_WATCHDOG_MS: u64 = 5200;
+
+/// Decides whether an incoming Windows SMTC snapshot should take ownership over an extension source.
+/// - Active playing extension (YouTube CC or active TTS) keeps priority while fresh.
+/// - Paused TTS or a paused YouTube tab NEVER blocks an actively playing music track from SMTC!
+fn should_smtc_preempt_extension(
+    ext_is_fresh: bool,
+    ext_is_playing: bool,
+    ext_is_tts: bool,
+    ext_track_sig: &str,
+    snap_is_playing: bool,
+    snap_is_stopped: bool,
+    snap_track_sig: &str,
+) -> bool {
+    if !ext_is_fresh {
+        return true;
+    }
+    if ext_is_playing {
+        return false;
+    }
+    if snap_is_playing && !snap_is_stopped {
+        return ext_is_tts || snap_track_sig != ext_track_sig;
+    }
+    false
+}
 
 /// Extracts only the newly appended trailing words from rolling 2-line YouTube DOM captions
 /// by finding the longest case-insensitive suffix/prefix word overlap.
@@ -134,12 +160,21 @@ pub struct AppState {
     pub smtc_ctrl: SmtcController,
     pub smtc_rx: UnboundedReceiver<SmtcSnapshot>,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
+    pub control_rx: UnboundedReceiver<BridgeControlRequest>,
+    pub active_caption_video: Arc<Mutex<String>>,
     pub lyrics_tx: WakeSender<LyricsReadyMsg>,
     pub lyrics_rx: UnboundedReceiver<LyricsReadyMsg>,
     pub notice_rx: UnboundedReceiver<String>,
 }
 
 impl AppState {
+    fn set_active_caption_video(&self, video_id: &str) {
+        if let Ok(mut guard) = self.active_caption_video.lock() {
+            guard.clear();
+            guard.push_str(video_id);
+        }
+    }
+
     pub fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_text = msg.into();
         self.toast_until = Some(Instant::now() + Duration::from_millis(2300));
@@ -185,6 +220,7 @@ impl AppState {
         self.track_sig.clear();
         self.source_badge.clear();
         self.last_ext_video_id.clear();
+        self.set_active_caption_video("");
         self.last_ext_update = None;
         self.ext_driving = false;
         self.ext_has_captions = false;
@@ -220,6 +256,7 @@ impl AppState {
             self.ext_has_captions = false;
             self.has_manual_override = has_manual_override(&sig, snap.duration);
             self.last_ext_video_id.clear();
+            self.set_active_caption_video("");
             self.current_offset_ms = self.cfg.get_track_offset(&sig, snap.duration);
             self.bubbles.clear();
             self.lines.clear();
@@ -274,7 +311,7 @@ impl AppState {
             (self.current_offset_ms + delta_ms).clamp(-5000, 5000)
         };
         self.current_offset_ms = next;
-        if !self.track_sig.is_empty() {
+        if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
             self.cfg
                 .set_track_offset(&self.track_sig, self.clock.duration, next);
             save_config(&self.cfg);
@@ -286,13 +323,32 @@ impl AppState {
         ));
     }
 
-    pub fn toggle_showcase(&mut self) {
+    pub fn toggle_showcase(&mut self) -> Vec<WindowAction> {
+        let mut actions = Vec::new();
         if self.showcase_active {
             self.showcase_active = false;
-            self.clear_stopped_playback();
+            self.set_active_caption_video("");
+            if let Some(smtc_snap) = self
+                .latest_smtc_snapshot
+                .clone()
+                .filter(|s| s.is_playing && !s.is_stopped)
+            {
+                self.track_sig.clear();
+                self.last_ext_video_id.clear();
+                self.ext_driving = false;
+                self.last_ext_update = None;
+                self.apply_smtc_snapshot(smtc_snap);
+            } else {
+                self.clear_stopped_playback();
+            }
             self.show_toast("Đã tắt chạy thử · Quay lại tự bắt nhạc");
         } else {
             self.showcase_active = true;
+            self.set_active_caption_video("");
+            if !self.visible {
+                self.visible = true;
+                actions.push(WindowAction::SetVisible(true));
+            }
             self.playback_stopped = false;
             self.is_live_wall_mode = false;
             self.track_title = "Đêm Cực Quang".to_string();
@@ -310,6 +366,7 @@ impl AppState {
             self.show_toast("Đang chạy thử hiệu ứng lời nhạc (Enhanced LRC)");
         }
         self.ensure_pacer();
+        actions
     }
 
     pub fn trigger_async_lyrics_lookup(
@@ -397,6 +454,9 @@ impl AppState {
         self.is_live_wall_mode = false;
         self.ext_has_captions = false;
         self.has_manual_override = true;
+        if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
+            self.set_active_caption_video(&self.last_ext_video_id);
+        }
         self.bubbles = parsed.bubbles;
         self.lines = parsed.lines;
         self.renderer.clear_word_cache();
@@ -443,10 +503,316 @@ impl AppState {
         }
     }
 
-    fn process_incoming_events(&mut self) {
+    pub fn build_remote_state(&self) -> AppRemoteState {
+        AppRemoteState {
+            ok: true,
+            app_version: env!("CARGO_PKG_VERSION"),
+            track_title: self.track_title.clone(),
+            track_artist: self.track_artist.clone(),
+            source_badge: self.source_badge.clone(),
+            status_hint: self.status_hint.clone(),
+            bubbles_count: self.bubbles.len(),
+            lines_count: self.lines.len(),
+            is_playing: self.clock.is_playing,
+            playback_stopped: self.playback_stopped,
+            showcase_active: self.showcase_active,
+            has_manual_override: self.has_manual_override,
+            current_offset_ms: self.current_offset_ms,
+            visible: self.visible,
+            locked: self.cfg.locked,
+            always_on_top: self.cfg.always_on_top,
+            corner: self.cfg.corner.clone(),
+            display_mode: self.cfg.display_mode,
+            theme: self.cfg.theme,
+            custom_accent_color: self.cfg.custom_accent_color.clone(),
+            effective_accent_hex: self.cfg.effective_accent_hex(),
+            bubble_scale: self.cfg.bubble_scale,
+            float_speed: self.cfg.float_speed,
+            backdrop_opacity: self.cfg.backdrop_opacity,
+            fx_enabled: self.cfg.fx_enabled,
+            show_translation: self.cfg.show_translation,
+            show_track_header: self.cfg.show_track_header,
+            auto_hide_when_paused: self.cfg.auto_hide_when_paused,
+            fade_on_hover_locked: self.cfg.fade_on_hover_locked,
+            auto_hide_fullscreen: self.cfg.auto_hide_fullscreen,
+            exclude_from_capture: self.cfg.exclude_from_capture,
+            low_ram_mode: self.cfg.low_ram_mode,
+            autostart: is_autostart_enabled(),
+            enable_amll: self.cfg.enable_amll,
+            enable_lrclib: self.cfg.enable_lrclib,
+            enable_qqmusic: self.cfg.enable_qqmusic,
+            enable_netease: self.cfg.enable_netease,
+            enable_kugou: self.cfg.enable_kugou,
+        }
+    }
+
+    pub fn apply_remote_control(&mut self, patch: RemoteControlPatch) -> Vec<WindowAction> {
+        let mut actions = Vec::new();
+        let mut config_dirty = false;
+        let silent = patch.silent.unwrap_or(false);
+
+        if let Some(ref action) = patch.action {
+            match action.as_str() {
+                "toggle_play" => actions.extend(self.handle_menu_command(CMD_TOGGLE_PLAY)),
+                "toggle_showcase" => actions.extend(self.toggle_showcase()),
+                "refetch_lyrics" => actions.extend(self.handle_menu_command(CMD_REFETCH_LYRICS)),
+                "clear_override" => actions.extend(self.handle_menu_command(CMD_CLEAR_OVERRIDE)),
+                "clear_cache" => actions.extend(self.handle_menu_command(CMD_CLEAR_CACHE)),
+                "open_data_dir" => actions.extend(self.handle_menu_command(CMD_OPEN_DATA_DIR)),
+                _ => {}
+            }
+        }
+
+        if let Some(delta) = patch.adjust_offset_ms {
+            self.adjust_offset(delta, false);
+        } else if let Some(val) = patch.offset_ms {
+            let next = val.clamp(-5000, 5000);
+            self.current_offset_ms = next;
+            if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
+                self.cfg
+                    .set_track_offset(&self.track_sig, self.clock.duration, next);
+                config_dirty = true;
+            }
+            if !silent {
+                self.show_toast(format!(
+                    "Bù trễ lời: {}{:.2}s",
+                    if next >= 0 { "+" } else { "" },
+                    next as f64 / 1000.0
+                ));
+            }
+        }
+
+        if let Some(locked) = patch.locked {
+            if locked != self.cfg.locked {
+                actions.extend(self.apply_lock_style(locked, !silent));
+            }
+        }
+
+        if let Some(vis) = patch.visible {
+            if vis != self.visible {
+                self.visible = vis;
+                if self.visible {
+                    self.ensure_pacer();
+                } else {
+                    self.stop_pacer();
+                    self.renderer.trim_gpu_memory();
+                    self.was_idle_trimmed = true;
+                }
+                actions.push(WindowAction::SetVisible(self.visible));
+            }
+        }
+
+        if let Some(top) = patch.always_on_top {
+            if top != self.cfg.always_on_top {
+                self.cfg.always_on_top = top;
+                config_dirty = true;
+                actions.push(WindowAction::SetTopmost(top));
+            }
+        }
+
+        if let Some(ref corner) = patch.corner {
+            if matches!(
+                corner.as_str(),
+                "top-left" | "top-right" | "bottom-left" | "bottom-right"
+            ) {
+                actions.extend(self.snap_to_corner(corner));
+            }
+        }
+
+        if let Some(mode) = patch.display_mode {
+            if mode != self.cfg.display_mode {
+                self.cfg.display_mode = mode;
+                config_dirty = true;
+                self.renderer.clear_word_cache();
+                if !silent {
+                    self.show_toast(match mode {
+                        DisplayMode::KineticBurst => "Kiểu lời: Bắn chữ nghệ thuật",
+                        DisplayMode::SoftScroll => "Kiểu lời: Cuộn câu êm (3 dòng)",
+                        DisplayMode::KaraokeLine => "Kiểu lời: Karaoke 2 dòng gọn",
+                    });
+                }
+            }
+        }
+
+        if let Some(theme) = patch.theme {
+            self.cfg.theme = theme;
+            if patch.custom_accent_color.is_none() {
+                self.cfg.custom_accent_color = None;
+            }
+            config_dirty = true;
+            if !silent {
+                self.show_toast(match theme {
+                    ThemeId::AuroraClassic => "Màu: Bắc Cực Quang",
+                    ThemeId::DeepTeal => "Màu: Lam Ngọc Sâu",
+                    ThemeId::TwilightPrism => "Màu: Hoàng Hôn Cực Quang",
+                });
+            }
+        }
+
+        if let Some(ref raw_hex) = patch.custom_accent_color {
+            if raw_hex.trim().is_empty() {
+                self.cfg.custom_accent_color = None;
+                config_dirty = true;
+            } else if let Some(norm) = normalize_hex_color(raw_hex) {
+                self.cfg.custom_accent_color = Some(norm.clone());
+                config_dirty = true;
+                if !silent {
+                    self.show_toast(format!("Màu tùy chỉnh: {norm}"));
+                }
+            }
+        }
+
+        if let Some(scale) = patch.bubble_scale {
+            if scale.is_finite() {
+                let clamped = scale.clamp(0.70, 1.50);
+                if (clamped - self.cfg.bubble_scale).abs() > 0.005 {
+                    self.cfg.bubble_scale = clamped;
+                    config_dirty = true;
+                    self.renderer.clear_word_cache();
+                    if !silent {
+                        self.show_toast(format!("Cỡ chữ: {}%", (clamped * 100.0).round() as i32));
+                    }
+                }
+            }
+        }
+
+        if let Some(speed) = patch.float_speed {
+            if speed.is_finite() {
+                let clamped = speed.clamp(0.55, 1.80);
+                if (clamped - self.cfg.float_speed).abs() > 0.005 {
+                    self.cfg.float_speed = clamped;
+                    config_dirty = true;
+                    if !silent {
+                        self.show_toast(format!("Tốc độ bay: {:.2}x", clamped));
+                    }
+                }
+            }
+        }
+
+        if let Some(bg) = patch.backdrop_opacity {
+            if bg.is_finite() {
+                let clamped = bg.clamp(0.0, 0.75);
+                if (clamped - self.cfg.backdrop_opacity).abs() > 0.005 {
+                    self.cfg.backdrop_opacity = clamped;
+                    config_dirty = true;
+                }
+            }
+        }
+
+        if let Some(v) = patch.fx_enabled {
+            if v != self.cfg.fx_enabled {
+                self.cfg.fx_enabled = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.show_translation {
+            if v != self.cfg.show_translation {
+                self.cfg.show_translation = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.show_track_header {
+            if v != self.cfg.show_track_header {
+                self.cfg.show_track_header = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.auto_hide_when_paused {
+            if v != self.cfg.auto_hide_when_paused {
+                self.cfg.auto_hide_when_paused = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.fade_on_hover_locked {
+            if v != self.cfg.fade_on_hover_locked {
+                self.cfg.fade_on_hover_locked = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.auto_hide_fullscreen {
+            if v != self.cfg.auto_hide_fullscreen {
+                self.cfg.auto_hide_fullscreen = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.exclude_from_capture {
+            if v != self.cfg.exclude_from_capture {
+                self.cfg.exclude_from_capture = v;
+                config_dirty = true;
+                actions.push(WindowAction::SetDisplayAffinity(v));
+            }
+        }
+        if let Some(v) = patch.low_ram_mode {
+            if v != self.cfg.low_ram_mode {
+                self.cfg.low_ram_mode = v;
+                config_dirty = true;
+                self.pacer.set_cap_60fps(v);
+                self.renderer.set_low_ram_mode(v);
+            }
+        }
+        if let Some(v) = patch.autostart {
+            if v != is_autostart_enabled() {
+                if let Err(e) = set_autostart_enabled(v) {
+                    logger::log_warn(&format!("Remote autostart toggle failed: {e}"));
+                }
+            }
+        }
+        if let Some(v) = patch.enable_amll {
+            if v != self.cfg.enable_amll {
+                self.cfg.enable_amll = v;
+                config_dirty = true;
+                if v {
+                    let _guard = self.rt.enter();
+                    self.fetcher.warmup_background(self.cfg.provider_config());
+                }
+            }
+        }
+        if let Some(v) = patch.enable_lrclib {
+            if v != self.cfg.enable_lrclib {
+                self.cfg.enable_lrclib = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.enable_qqmusic {
+            if v != self.cfg.enable_qqmusic {
+                self.cfg.enable_qqmusic = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.enable_netease {
+            if v != self.cfg.enable_netease {
+                self.cfg.enable_netease = v;
+                config_dirty = true;
+            }
+        }
+        if let Some(v) = patch.enable_kugou {
+            if v != self.cfg.enable_kugou {
+                self.cfg.enable_kugou = v;
+                config_dirty = true;
+            }
+        }
+
+        if config_dirty {
+            save_config(&self.cfg);
+        }
+        self.ensure_pacer();
+        actions
+    }
+
+    fn process_incoming_events(&mut self) -> Vec<WindowAction> {
+        let mut actions = Vec::new();
+
         // 0. Drain startup/background warning notices (e.g. port bind conflict)
         while let Ok(notice) = self.notice_rx.try_recv() {
             self.show_toast(notice);
+        }
+
+        // 0.5. Drain remote GET /state and POST /control requests from the companion extension
+        while let Ok(req) = self.control_rx.try_recv() {
+            if let Some(patch) = req.patch {
+                actions.extend(self.apply_remote_control(patch));
+            }
+            let _ = req.reply.send(self.build_remote_state());
         }
 
         // 1. Drain completed async lyric lookups
@@ -513,10 +879,21 @@ impl AppState {
         }
         for pkt in ext_packets {
             if self.showcase_active {
-                continue;
+                // If user explicitly starts a fresh TTS chapter while Showcase was left on, exit Showcase cleanly
+                let is_fresh_tts = pkt.video_id.starts_with("tts:")
+                    && pkt.captions.as_ref().is_some_and(|c| !c.is_empty());
+                if is_fresh_tts {
+                    self.showcase_active = false;
+                } else {
+                    continue;
+                }
             }
 
             if pkt.is_stopped {
+                // Ignore late tab-close/TTS-stop signals when SMTC (not the extension) is driving playback
+                if !self.ext_driving {
+                    continue;
+                }
                 let matches_active = pkt.tab_id.is_none()
                     || self.active_ext_tab_id.is_none()
                     || pkt.tab_id == self.active_ext_tab_id;
@@ -573,6 +950,7 @@ impl AppState {
             let video_changed = !pkt.video_id.is_empty() && pkt.video_id != self.last_ext_video_id;
             if video_changed {
                 self.last_ext_video_id = pkt.video_id.clone();
+                self.set_active_caption_video("");
                 self.ext_has_captions = false;
                 self.last_live_caption.clear();
                 self.is_live_wall_mode = false;
@@ -580,6 +958,9 @@ impl AppState {
                 self.track_artist = pkt.artist.clone();
                 self.track_sig = track_signature(&pkt.title, &pkt.artist);
                 self.has_manual_override = has_manual_override(&self.track_sig, pkt.duration);
+                if self.has_manual_override && !pkt.video_id.starts_with("tts:") {
+                    self.set_active_caption_video(&pkt.video_id);
+                }
                 self.current_offset_ms = self.cfg.get_track_offset(&self.track_sig, pkt.duration);
                 if let Some(ref site) = pkt.source_site {
                     if !site.is_empty() {
@@ -592,7 +973,8 @@ impl AppState {
                 self.clock
                     .reset(pkt.position, pkt.is_playing, pkt.duration, pkt.playback_rate);
 
-                if (self.has_manual_override || pkt.captions.as_ref().is_none_or(|c| c.is_empty()))
+                if !pkt.video_id.starts_with("tts:")
+                    && (self.has_manual_override || pkt.captions.as_ref().is_none_or(|c| c.is_empty()))
                     && !pkt.title.is_empty()
                 {
                     self.trigger_async_lyrics_lookup(
@@ -609,7 +991,8 @@ impl AppState {
                 }
                 self.clock.set_playback_rate(pkt.playback_rate);
                 self.clock.set_playing(pkt.is_playing);
-                self.clock.sync_position(pkt.position, None, exited_ad);
+                self.clock
+                    .sync_position(pkt.position, None, exited_ad || pkt.force_snap);
             }
 
             if !self.has_manual_override {
@@ -620,10 +1003,17 @@ impl AppState {
                             self.lookup_token += 1;
                             self.is_live_wall_mode = false;
                             self.ext_has_captions = true;
+                            if !pkt.video_id.starts_with("tts:") {
+                                self.set_active_caption_video(&pkt.video_id);
+                            }
                             self.bubbles = parsed.bubbles;
                             self.lines = parsed.lines;
                             self.renderer.clear_word_cache();
                             self.source_badge = match pkt.captions_lang.as_deref() {
+                                Some("tts") => match pkt.source_site.as_deref() {
+                                    Some(site) if !site.is_empty() => format!("TTS · {site}"),
+                                    _ => "TTS Đọc Trang".to_string(),
+                                },
                                 Some(lang) if !lang.is_empty() => format!("YouTube CC ({lang})"),
                                 _ => "YouTube CC".to_string(),
                             };
@@ -697,22 +1087,39 @@ impl AppState {
         }
 
         // 3. Drain Windows SMTC packets — ALWAYS cache latest_smtc_snapshot so Stop/Playing state stays fresh!
-        let ext_is_fresh = self
-            .last_ext_update
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(EXT_WATCHDOG_MS));
-
         let mut smtc_packets = Vec::new();
         while let Ok(s) = self.smtc_rx.try_recv() {
             smtc_packets.push(s);
         }
         for snap in smtc_packets {
             self.latest_smtc_snapshot = Some(snap.clone());
-            if self.showcase_active || ext_is_fresh {
+            if self.showcase_active {
+                continue;
+            }
+            let ext_is_fresh = self
+                .last_ext_update
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(EXT_WATCHDOG_MS));
+            let snap_sig = track_signature(&snap.title, &snap.artist);
+            let allow_smtc = should_smtc_preempt_extension(
+                ext_is_fresh,
+                self.clock.is_playing,
+                self.last_ext_video_id.starts_with("tts:"),
+                &self.track_sig,
+                snap.is_playing,
+                snap.is_stopped,
+                &snap_sig,
+            );
+            if !allow_smtc {
                 continue;
             }
             self.ext_driving = false;
+            self.last_ext_update = None;
+            self.active_ext_tab_id = None;
+            self.active_ext_playing_at = None;
             self.apply_smtc_snapshot(snap);
         }
+
+        actions
     }
 
     fn is_cursor_inside_window(&self) -> bool {
@@ -726,9 +1133,13 @@ impl AppState {
         false
     }
 
-    pub fn tick_and_render(&mut self) {
+    pub fn tick_and_render(&mut self) -> Vec<WindowAction> {
         self.pacer.mark_frame_started();
-        self.process_incoming_events();
+        let actions = self.process_incoming_events();
+
+        if !self.visible {
+            return actions;
+        }
 
         let now = Instant::now();
         let dt = (now - self.last_frame_instant)
@@ -738,24 +1149,28 @@ impl AppState {
         let now_sec = self.start_instant.elapsed().as_secs_f64();
 
         // Smart Extension Watchdog:
-        // If Chrome throttles a background YouTube tab past 5.2s while SMTC STILL shows Playing,
-        // hand off smoothly to SMTC (preserving captions if same song!) instead of killing lyrics!
-        if !self.showcase_active && self.ext_driving && self.clock.is_playing {
+        // If Chrome throttles a background YouTube tab or TTS stays paused past 5.2s while SMTC
+        // STILL shows Playing, hand off smoothly to SMTC instead of leaving lyrics blank/stuck!
+        if !self.showcase_active && self.ext_driving {
             let stale = self
                 .last_ext_update
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(EXT_WATCHDOG_MS));
             if stale {
+                let was_playing = self.clock.is_playing;
+                let was_tts = self.last_ext_video_id.starts_with("tts:");
                 self.ext_driving = false;
                 self.last_ext_update = None;
                 self.active_ext_tab_id = None;
+                self.active_ext_playing_at = None;
                 if let Some(smtc_snap) = self
                     .latest_smtc_snapshot
                     .clone()
                     .filter(|s| s.is_playing && !s.is_stopped)
                 {
                     let smtc_sig = track_signature(&smtc_snap.title, &smtc_snap.artist);
-                    if smtc_sig == self.track_sig {
+                    if !was_tts && smtc_sig == self.track_sig && !self.bubbles.is_empty() {
                         // Same song still playing in throttled browser tab -> keep lyrics & sync from SMTC!
+                        self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
                         self.clock.sync_position(
                             smtc_snap.position,
@@ -765,7 +1180,7 @@ impl AppState {
                     } else {
                         self.apply_smtc_snapshot(smtc_snap);
                     }
-                } else {
+                } else if was_playing {
                     self.clear_stopped_playback();
                 }
             }
@@ -856,6 +1271,8 @@ impl AppState {
         } else {
             self.was_idle_trimmed = false;
         }
+
+        actions
     }
 
     pub fn handle_menu_command(&mut self, cmd: usize) -> Vec<WindowAction> {
@@ -884,7 +1301,7 @@ impl AppState {
                     crate::smtc::toggle_play_pause(self.smtc_ctrl.filter.clone());
                 }
             }
-            CMD_TOGGLE_SHOWCASE => self.toggle_showcase(),
+            CMD_TOGGLE_SHOWCASE => actions.extend(self.toggle_showcase()),
             CMD_MODE_KINETIC => {
                 self.cfg.display_mode = DisplayMode::KineticBurst;
                 save_config(&self.cfg);
@@ -926,16 +1343,19 @@ impl AppState {
             CMD_CORNER_TL => actions.extend(self.snap_to_corner("top-left")),
             CMD_THEME_CLASSIC => {
                 self.cfg.theme = ThemeId::AuroraClassic;
+                self.cfg.custom_accent_color = None;
                 save_config(&self.cfg);
                 self.show_toast("Màu: Bắc Cực Quang");
             }
             CMD_THEME_TEAL => {
                 self.cfg.theme = ThemeId::DeepTeal;
+                self.cfg.custom_accent_color = None;
                 save_config(&self.cfg);
                 self.show_toast("Màu: Lam Ngọc Sâu");
             }
             CMD_THEME_TWILIGHT => {
                 self.cfg.theme = ThemeId::TwilightPrism;
+                self.cfg.custom_accent_color = None;
                 save_config(&self.cfg);
                 self.show_toast("Màu: Hoàng Hôn Cực Quang");
             }
@@ -1167,10 +1587,17 @@ impl AppState {
                 }
             }
             CMD_REFETCH_LYRICS => {
-                if !self.track_title.is_empty() && !self.showcase_active {
+                if !self.track_title.is_empty()
+                    && !self.showcase_active
+                    && !self.last_ext_video_id.starts_with("tts:")
+                {
                     let dur = self.clock.duration;
                     clear_cached_entry(&self.track_sig, dur, self.cfg.provider_config());
                     self.ext_has_captions = false;
+                    // Mark current YouTube video as handled so content.js doesn't immediately overwrite online lyrics
+                    if !self.last_ext_video_id.is_empty() {
+                        self.set_active_caption_video(&self.last_ext_video_id);
+                    }
                     let title = self.track_title.clone();
                     let artist = self.track_artist.clone();
                     self.trigger_async_lyrics_lookup(title, artist, String::new(), dur, true);
@@ -1243,5 +1670,61 @@ mod tests {
 
         let fresh = extract_new_live_caption_words(curr, "Completely new sentence");
         assert_eq!(fresh, vec!["Completely", "new", "sentence"]);
+    }
+
+    #[test]
+    fn test_smtc_preempts_paused_tts_but_respects_active_extension() {
+        // Active playing YouTube CC / TTS keeps priority over SMTC while fresh
+        assert!(!should_smtc_preempt_extension(
+            true,
+            true,
+            false,
+            "imagine dragons|sharks",
+            true,
+            false,
+            "imagine dragons|sharks"
+        ));
+        assert!(!should_smtc_preempt_extension(
+            true,
+            true,
+            true,
+            "royalroad|chapter 1",
+            true,
+            false,
+            "imagine dragons|sharks"
+        ));
+
+        // Paused TTS MUST immediately yield to actively playing music from SMTC!
+        assert!(should_smtc_preempt_extension(
+            true,
+            false,
+            true,
+            "royalroad|chapter 1",
+            true,
+            false,
+            "imagine dragons|sharks"
+        ));
+
+        // Paused YouTube tab yields to a DIFFERENT actively playing SMTC track (e.g. Spotify)
+        assert!(should_smtc_preempt_extension(
+            true,
+            false,
+            false,
+            "youtube|paused song",
+            true,
+            false,
+            "imagine dragons|sharks"
+        ));
+
+        // Stale extension (>5.2s) always lets SMTC take over
+        assert!(should_smtc_preempt_extension(
+            false,
+            true,
+            false,
+            "youtube|song",
+            true,
+            false,
+            "youtube|song"
+        ));
     }
 }

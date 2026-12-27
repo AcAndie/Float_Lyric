@@ -5,6 +5,7 @@
 
   const POST_SOURCE = 'FLOAT_LYRIC_YT_MAIN';
   let resolvedVideoId = '';
+  let lastEmitted = null;
   let retryTimer = null;
 
   function toUrlString(input) {
@@ -82,6 +83,7 @@
     const targetId = videoId || getCurrentVideoId();
     if (!targetId) return;
     resolvedVideoId = targetId;
+    lastEmitted = { videoId: targetId, lang: lang || '', cues };
     window.postMessage(
       {
         source: POST_SOURCE,
@@ -230,7 +232,13 @@
     if (!ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_CONTENT') return;
     if (ev.data.type === 'REQUEST_CAPTIONS') {
       const reqId = ev.data.videoId || getCurrentVideoId();
-      if (reqId && reqId !== resolvedVideoId) {
+      if (!reqId) return;
+      // If user navigated to YouTube Home and Back to the exact same video, re-emit cached cues immediately!
+      if (lastEmitted && lastEmitted.videoId === reqId && lastEmitted.cues.length > 0) {
+        emitCaptions(lastEmitted.videoId, lastEmitted.lang, lastEmitted.cues);
+        return;
+      }
+      if (reqId !== resolvedVideoId) {
         clearTimeout(retryTimer);
         void tryFetchPlayerCaptionTrack(reqId, 0);
       }

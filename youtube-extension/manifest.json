@@ -1,19 +1,43 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "111",
-  "name": "Float Lyric — YouTube & YouTube Music CC Bridge",
-  "version": "1.3.0",
-  "description": "Gửi phụ đề YouTube CC từng từ, tốc độ phát (playbackRate) & trạng thái bỏ qua quảng cáo từ YouTube / YouTube Music sang Float Lyric Windows.",
+  "name": "Float Lyric — Điều khiển App, YouTube CC & Đọc Trang",
+  "version": "1.5.0",
+  "description": "Gửi phụ đề YouTube CC, điều khiển trực tiếp thông số Float Lyric Windows (bù trễ, màu sắc, kiểu hiển thị...) và hỗ trợ Đọc truyện/báo TTS.",
   "icons": {
     "32": "icons/icon32.png",
     "128": "icons/icon128.png"
   },
   "permissions": [
-    "storage"
+    "storage",
+    "activeTab",
+    "scripting",
+    "tts",
+    "contextMenus"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "host_permissions": [
     "http://127.0.0.1:18973/*"
   ],
+  "action": {
+    "default_title": "Float Lyric — Đọc trang & YouTube CC",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icons/icon32.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "commands": {
+    "toggle-read-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+R"
+      },
+      "description": "Đọc / Tạm dừng đọc trang hiện tại với Float Lyric"
+    }
+  },
   "background": {
     "service_worker": "background.js"
   },

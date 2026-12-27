@@ -15,13 +15,18 @@
   let observedContainer = null;
   let boundVideoEl = null;
   let wasReportingActive = false;
+  let pausedAtMs = 0;
 
   function sendStopSignal() {
     if (!wasReportingActive) return;
     wasReportingActive = false;
     cachedVideoId = '';
     cachedCaptions = null;
+    cachedLang = '';
+    sentCaptionsForVideo = '';
+    lastLiveCaption = '';
     lastSentKey = '';
+    pausedAtMs = 0;
     try {
       chrome.runtime.sendMessage(
         {
@@ -103,7 +108,29 @@
   function bindVideoEvents(video) {
     if (!video || video === boundVideoEl) return;
     boundVideoEl = video;
-    for (const evName of ['play', 'pause', 'seeked', 'ratechange', 'ended']) {
+    video.addEventListener(
+      'pause',
+      () => {
+        pausedAtMs = Date.now();
+        pushUpdate(true);
+      },
+      { passive: true },
+    );
+    video.addEventListener(
+      'play',
+      () => {
+        // After a pause (e.g. user read a story with TTS or restarted the desktop app),
+        // allow re-attaching cached captions once on resume.
+        if (pausedAtMs > 0 && Date.now() - pausedAtMs > 2000) {
+          sentCaptionsForVideo = '';
+          lastSentKey = '';
+        }
+        pausedAtMs = 0;
+        pushUpdate(true);
+      },
+      { passive: true },
+    );
+    for (const evName of ['seeked', 'ratechange', 'ended']) {
       video.addEventListener(evName, () => pushUpdate(true), { passive: true });
     }
   }
@@ -211,8 +238,24 @@
     }
 
     try {
-      chrome.runtime.sendMessage({ type: 'FLOAT_LYRIC_UPDATE', payload }, () => {
-        void chrome.runtime.lastError;
+      chrome.runtime.sendMessage({ type: 'FLOAT_LYRIC_UPDATE', payload }, (resp) => {
+        if (chrome.runtime.lastError) return;
+        if (resp && resp.ok === false) {
+          // Desktop app closed or restarted -> re-send captions next time it connects
+          sentCaptionsForVideo = '';
+          lastSentKey = '';
+          return;
+        }
+        if (
+          resp &&
+          resp.needCaptions &&
+          Array.isArray(cachedCaptions) &&
+          cachedCaptions.length > 0 &&
+          sentCaptionsForVideo === state.videoId
+        ) {
+          sentCaptionsForVideo = '';
+          setTimeout(() => pushUpdate(true), 40);
+        }
       });
     } catch {
       // Extension context invalidated on reload
