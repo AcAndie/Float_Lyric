@@ -25,10 +25,10 @@ pub struct LyricWordBubble {
     pub start_time: f64,
     pub end_time: f64,
     pub line_index: usize,
-    /// Sequential 0-based position of this word within its line (enables left-to-right readable kinetic layout)
-    pub word_in_line: usize,
-    /// Total number of words in this word's line
-    pub words_in_line: usize,
+    /// Dynamic prosodic/rhythmic emphasis scale (0.76 = quick passing word, 1.0 = normal, 1.22..1.38 = stressed/held word)
+    pub emphasis: f32,
+    /// Organic anti-collision horizontal anchor in 0.18..0.82 (no rigid grid columns!)
+    pub flow_x: f32,
     pub seed: LaunchSeed,
     /// Used for real-time live caption DOM mode (wall-clock seconds)
     pub spawn_wall_sec: Option<f64>,
@@ -91,8 +91,141 @@ pub fn get_launch_seed(index: usize) -> LaunchSeed {
     let r2 = hash_float(idx * 2.91 + 17.0);
 
     LaunchSeed {
-        fan_dir: (r1 - 0.5) * 0.35,
-        tilt_deg: (r2 - 0.5) * 2.4,
+        fan_dir: (r1 - 0.5) * 0.42,
+        tilt_deg: (r2 - 0.5) * 3.0,
+    }
+}
+
+fn is_passing_function_word(word: &str) -> bool {
+    let trimmed = word
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    matches!(
+        trimmed.as_str(),
+        // Vietnamese unstressed connectors / passing words
+        "và" | "của" | "trong" | "là" | "thì" | "mà" | "như" | "cho" | "với" | "từ"
+            | "đến" | "ở" | "đã" | "đang" | "sẽ" | "cũng" | "rồi" | "lại" | "này" | "kia"
+            | "đó" | "ấy" | "một" | "những" | "các" | "về" | "qua" | "lên" | "xuống" | "ra"
+            | "vào" | "đi" | "làm" | "bị" | "được" | "hay" | "hoặc" | "vì" | "nên" | "nếu"
+            | "khi" | "lúc" | "trên" | "dưới" | "giữa" | "bên" | "theo" | "cùng" | "tại"
+            // English unstressed function words
+            | "the" | "a" | "an" | "of" | "to" | "in" | "on" | "at" | "for" | "and" | "or"
+            | "but" | "is" | "are" | "was" | "were" | "be" | "been" | "that" | "this" | "with"
+            | "as" | "by" | "from" | "it" | "its" | "so" | "if" | "into" | "than" | "then"
+            | "up" | "out" | "my" | "your" | "our" | "their" | "his" | "her"
+    )
+}
+
+/// Computes dynamic typography emphasis (`0.76..=1.38`) from vocal duration + prosodic cues:
+/// - Held / accented / exclamation / phrase-climax words grow larger (`1.18..1.38`)
+/// - Quick / passing connector words shrink gracefully (`0.76..0.88`)
+pub fn compute_word_emphasis(
+    word: &str,
+    word_dur: f64,
+    avg_line_dur: f64,
+    is_phrase_end: bool,
+) -> f32 {
+    let mut weight = 1.0f32;
+
+    // 1. Rhythm / duration ratio (strongest real musical signal in eLRC/YRC/KRC/TTML/CC!)
+    if avg_line_dur > 0.05 {
+        let ratio = (word_dur / avg_line_dur) as f32;
+        if ratio > 1.15 {
+            weight += ((ratio - 1.15) * 0.34).min(0.26);
+        } else if ratio < 0.80 {
+            weight -= ((0.80 - ratio) * 0.36).min(0.16);
+        }
+    }
+    if word_dur >= 0.72 {
+        weight += 0.10;
+    } else if word_dur < 0.24 {
+        weight -= 0.08;
+    }
+
+    // 2. Prosodic & punctuation stress cues
+    let passing = is_passing_function_word(word);
+    if passing {
+        weight -= 0.16;
+    } else {
+        let char_len = word.chars().filter(|c| c.is_alphanumeric()).count();
+        if char_len >= 5 {
+            weight += 0.05;
+        }
+    }
+
+    if word.ends_with(['!', '?']) {
+        weight += 0.16;
+    } else if word.ends_with([',', ';', '.', '…', '—']) && !passing {
+        weight += 0.06;
+    }
+
+    // ALL-CAPS shouting / chorus highlight (e.g. "YEAH", "LOVE", "MÃI")
+    let alpha_chars: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
+    if alpha_chars.len() >= 2 && alpha_chars.iter().all(|c| c.is_uppercase()) {
+        weight += 0.12;
+    }
+
+    // Phrase-final held content word often carries melodic sustain
+    if is_phrase_end && !passing && word_dur >= 0.45 {
+        weight += 0.09;
+    }
+
+    weight.clamp(0.76, 1.38)
+}
+
+/// Computes an organic, non-grid horizontal position (`0.18..0.82`) that flows naturally
+/// across the canvas while guaranteeing generous horizontal separation from recent words.
+/// Emphasized hero words gravitate closer to center stage; quick passing words dance softly wider.
+pub fn compute_organic_flow_x(global_idx: usize, emphasis: f32) -> f32 {
+    // Golden-ratio quasi-random sequence naturally avoids clumping & rigid column grids!
+    let frac = ((global_idx as f64) * 0.618_033_988_75 + 0.17).fract() as f32;
+    let jitter = (hash_float(global_idx as f64 * 3.71 + 11.0) - 0.5) * 0.08;
+    let raw = (frac + jitter).clamp(0.0, 1.0);
+
+    if emphasis >= 1.18 {
+        // Stressed/heroic words anchor near center stage (30%..70%) for dramatic focus
+        0.30 + raw * 0.40
+    } else if emphasis <= 0.88 {
+        // Passing/glossed words float softly across a wider natural band (16%..84%)
+        0.16 + raw * 0.68
+    } else {
+        0.20 + raw * 0.60
+    }
+}
+
+fn push_line_bubbles(
+    bubbles: &mut Vec<LyricWordBubble>,
+    global_idx: &mut usize,
+    line_idx: usize,
+    timed_words: Vec<(String, f64, f64)>,
+) {
+    let count = timed_words.len();
+    if count == 0 {
+        return;
+    }
+    let avg_dur = timed_words
+        .iter()
+        .map(|(_, s, e)| (e - s).max(0.12))
+        .sum::<f64>()
+        / (count as f64);
+
+    for (wi, (w_text, ws, we)) in timed_words.into_iter().enumerate() {
+        let w_dur = (we - ws).max(0.12);
+        let is_end = wi + 1 == count;
+        let emphasis = compute_word_emphasis(&w_text, w_dur, avg_dur, is_end);
+        let flow_x = compute_organic_flow_x(*global_idx, emphasis);
+        bubbles.push(LyricWordBubble {
+            id: (*global_idx + 1) as u64,
+            text: w_text,
+            start_time: ws,
+            end_time: we,
+            line_index: line_idx,
+            emphasis,
+            flow_x,
+            seed: get_launch_seed(*global_idx),
+            spawn_wall_sec: None,
+        });
+        *global_idx += 1;
     }
 }
 
@@ -408,22 +541,8 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
 
         let enhanced = parse_enhanced_line_words(text, line_end, offset_sec);
         if !enhanced.is_empty() {
-            let count = enhanced.len();
             let line_idx = lines.len();
-            for (wi, (w_text, w_start, w_end)) in enhanced.into_iter().enumerate() {
-                bubbles.push(LyricWordBubble {
-                    id: (global_idx + 1) as u64,
-                    text: w_text,
-                    start_time: w_start,
-                    end_time: w_end,
-                    line_index: line_idx,
-                    word_in_line: wi,
-                    words_in_line: count,
-                    seed: get_launch_seed(global_idx),
-                    spawn_wall_sec: None,
-                });
-                global_idx += 1;
-            }
+            push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, enhanced);
             let clean_primary = clean_display_line(text);
             let clean_sec = parsed[i]
                 .secondary
@@ -447,7 +566,6 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         if words.is_empty() {
             continue;
         }
-        let count = words.len();
         let line_idx = lines.len();
         let weights: Vec<f64> = words
             .iter()
@@ -464,22 +582,13 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         let total_w: f64 = weights.iter().sum();
 
         let mut cursor = start;
-        for (wi, (w, weight)) in words.into_iter().zip(weights).enumerate() {
+        let mut timed = Vec::with_capacity(words.len());
+        for (w, weight) in words.into_iter().zip(weights) {
             let share = ((weight / total_w) * line_vocal_span).max(0.18);
-            bubbles.push(LyricWordBubble {
-                id: (global_idx + 1) as u64,
-                text: w,
-                start_time: cursor,
-                end_time: cursor + share,
-                line_index: line_idx,
-                word_in_line: wi,
-                words_in_line: count,
-                seed: get_launch_seed(global_idx),
-                spawn_wall_sec: None,
-            });
+            timed.push((w, cursor, cursor + share));
             cursor += share;
-            global_idx += 1;
         }
+        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed);
 
         let clean_primary = clean_display_line(text);
         let clean_sec = parsed[i]
@@ -564,22 +673,8 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
                 }
             }
 
-            let count = timed_words.len();
-            if count > 0 {
-                for (wi, (w, st, en)) in timed_words.into_iter().enumerate() {
-                    bubbles.push(LyricWordBubble {
-                        id: (global_idx + 1) as u64,
-                        text: w,
-                        start_time: st,
-                        end_time: en,
-                        line_index: line_idx,
-                        word_in_line: wi,
-                        words_in_line: count,
-                        seed: get_launch_seed(global_idx),
-                        spawn_wall_sec: None,
-                    });
-                    global_idx += 1;
-                }
+            if !timed_words.is_empty() {
+                push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed_words);
                 let clean = clean_display_line(&cue.text);
                 if !clean.is_empty() {
                     lines.push(SyncedLine {
@@ -599,7 +694,6 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         if words.is_empty() {
             continue;
         }
-        let count = words.len();
         let weights: Vec<f64> = words
             .iter()
             .map(|w| (w.chars().count() as f64 * 0.85 + 1.5).max(2.0))
@@ -607,22 +701,13 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         let total_w: f64 = weights.iter().sum();
 
         let mut cursor = cue_start;
-        for (wi, (w, weight)) in words.into_iter().zip(weights).enumerate() {
+        let mut timed = Vec::with_capacity(words.len());
+        for (w, weight) in words.into_iter().zip(weights) {
             let share = ((weight / total_w) * bounded_dur).max(0.16);
-            bubbles.push(LyricWordBubble {
-                id: (global_idx + 1) as u64,
-                text: w,
-                start_time: cursor,
-                end_time: cursor + share,
-                line_index: line_idx,
-                word_in_line: wi,
-                words_in_line: count,
-                seed: get_launch_seed(global_idx),
-                spawn_wall_sec: None,
-            });
+            timed.push((w, cursor, cursor + share));
             cursor += share;
-            global_idx += 1;
         }
+        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed);
 
         let clean = clean_display_line(&cue.text);
         if !clean.is_empty() {
@@ -699,9 +784,9 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
     for (line_idx, (line_text, words)) in parsed_lines.into_iter().enumerate() {
         let word_start_idx = bubbles.len();
         let line_start = cursor;
-        let count = words.len();
+        let mut timed = Vec::with_capacity(words.len());
 
-        for (wi, word) in words.into_iter().enumerate() {
+        for word in words {
             let pause = if word.ends_with([',', ';', '.', '!', '?']) {
                 2.0
             } else {
@@ -709,20 +794,10 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
             };
             let weight = (word.chars().count() as f64 + 1.5 + pause).max(2.5);
             let seg_dur = ((weight / total_w) * active_span).max(0.20);
-            bubbles.push(LyricWordBubble {
-                id: (global_idx + 1) as u64,
-                text: word,
-                start_time: cursor,
-                end_time: cursor + seg_dur,
-                line_index: line_idx,
-                word_in_line: wi,
-                words_in_line: count,
-                seed: get_launch_seed(global_idx),
-                spawn_wall_sec: None,
-            });
+            timed.push((word, cursor, cursor + seg_dur));
             cursor += seg_dur;
-            global_idx += 1;
         }
+        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed);
 
         lines.push(SyncedLine {
             start_time: line_start,
@@ -887,21 +962,7 @@ pub fn parse_yrc_full(
         }
         let word_start_idx = bubbles.len();
         let line_idx = lines.len();
-        let count = words.len();
-        for (wi, (w_text, ws, we)) in words.into_iter().enumerate() {
-            bubbles.push(LyricWordBubble {
-                id: (global_idx + 1) as u64,
-                text: w_text,
-                start_time: ws,
-                end_time: we,
-                line_index: line_idx,
-                word_in_line: wi,
-                words_in_line: count,
-                seed: get_launch_seed(global_idx),
-                spawn_wall_sec: None,
-            });
-            global_idx += 1;
-        }
+        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
         let display = clean_display_line(&full_text);
         if !display.is_empty() {
@@ -1035,21 +1096,7 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
 
         let word_start_idx = bubbles.len();
         let line_idx = lines.len();
-        let count = words.len();
-        for (wi, (w_text, ws, we)) in words.into_iter().enumerate() {
-            bubbles.push(LyricWordBubble {
-                id: (global_idx + 1) as u64,
-                text: w_text,
-                start_time: ws,
-                end_time: we,
-                line_index: line_idx,
-                word_in_line: wi,
-                words_in_line: count,
-                seed: get_launch_seed(global_idx),
-                spawn_wall_sec: None,
-            });
-            global_idx += 1;
-        }
+        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
         let display = clean_display_line(&full_text);
         let secondary = lang_lines
@@ -1320,21 +1367,7 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
 
         let word_start_idx = bubbles.len();
         let line_idx = lines.len();
-        let count = words.len();
-        for (wi, (w_text, ws, we)) in words.into_iter().enumerate() {
-            bubbles.push(LyricWordBubble {
-                id: (global_idx + 1) as u64,
-                text: w_text,
-                start_time: ws,
-                end_time: we,
-                line_index: line_idx,
-                word_in_line: wi,
-                words_in_line: count,
-                seed: get_launch_seed(global_idx),
-                spawn_wall_sec: None,
-            });
-            global_idx += 1;
-        }
+        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
         let display = clean_display_line(&full_text);
         let secondary = translation.or(roman).filter(|s| *s != display);
@@ -1424,11 +1457,23 @@ mod tests {
         let synced = parse_lrc_full(lrc, 30.0);
         assert_eq!(synced.bubbles.len(), 2);
         assert_eq!(synced.lines.len(), 1);
-        assert_eq!(synced.bubbles[0].word_in_line, 0);
-        assert_eq!(synced.bubbles[1].word_in_line, 1);
-        assert_eq!(synced.bubbles[0].words_in_line, 2);
         assert!((synced.bubbles[0].start_time - 9.5).abs() < 0.01);
         assert!((synced.bubbles[1].start_time - 10.3).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_word_emphasis_stressed_vs_passing() {
+        // Quick Vietnamese/English passing connector words shrink gracefully
+        let e_passing_vn = compute_word_emphasis("trong", 0.22, 0.50, false);
+        let e_passing_en = compute_word_emphasis("the", 0.18, 0.45, false);
+        // Held / exclaimed / phrase-final stressed content words grow noticeably bigger
+        let e_stressed_vn = compute_word_emphasis("quang!", 0.95, 0.48, true);
+        let e_stressed_caps = compute_word_emphasis("LOVE", 0.80, 0.45, true);
+
+        assert!(e_passing_vn < 0.86, "passing VN word should be small, got {e_passing_vn}");
+        assert!(e_passing_en < 0.86, "passing EN word should be small, got {e_passing_en}");
+        assert!(e_stressed_vn > 1.25, "stressed word should be large, got {e_stressed_vn}");
+        assert!(e_stressed_caps > 1.25, "ALL-CAPS held word should be large, got {e_stressed_caps}");
     }
 
     #[test]

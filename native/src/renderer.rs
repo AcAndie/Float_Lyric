@@ -85,6 +85,7 @@ struct ActiveWordPos {
     scale: f32,
     rot_deg: f32,
     is_active: bool,
+    emphasis: f32,
     word_idx: usize,
     line_index: usize,
 }
@@ -116,11 +117,6 @@ fn ease_out_expo(t: f32) -> f32 {
     } else {
         1.0 - 2f32.powf(-10.0 * t)
     }
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
 }
 
 fn identity_matrix() -> Matrix3x2 {
@@ -704,47 +700,46 @@ impl Direct2DRenderer {
 
         if effective_mode == DisplayMode::KineticBurst {
             let font_px =
-                ((dip_w * 0.064).min(stage_h * 0.145) * cfg.bubble_scale).clamp(15.0, 42.0) as i32;
-            let recede_duration = (2.35 / cfg.float_speed as f64).max(1.15);
-            let base_focal_y = top_bar_h + stage_h * 0.68;
-            let launch_offset_y = (stage_h * 0.17).clamp(24.0, 44.0);
-            let rise_total = (stage_h * 0.56).clamp(72.0, 175.0);
+                ((dip_w * 0.062).min(stage_h * 0.145) * cfg.bubble_scale).clamp(15.0, 42.0) as i32;
+            let (lead_dur, hold_after, exit_dur) =
+                Self::kinetic_zone_timings(stage_h, cfg.float_speed);
+            let max_visible_words = ((stage_h / 7.0) as usize).clamp(24, 96);
 
             let list = snap.bubbles;
             if snap.is_live_wall_mode {
-                let start = list.len().saturating_sub(14);
+                let start = list.len().saturating_sub(max_visible_words.min(36));
                 if !list.is_empty() {
                     active_word_idx = Some(list.len() - 1);
                 }
                 for (idx, w) in list.iter().enumerate().skip(start) {
                     let age = snap.now_sec - w.spawn_wall_sec.unwrap_or(snap.now_sec);
-                    if age < -0.02 || age > 0.65 + recede_duration {
+                    if age < -0.02 || age > 0.45 + hold_after + exit_dur {
                         continue;
                     }
-                    if let Some(pos) = Self::compute_readable_word_pos(
+                    if let Some(pos) = Self::compute_three_zone_word_pos(
                         w,
                         idx,
-                        age.max(0.0) as f32,
-                        0.65,
+                        age as f32,
+                        0.45,
                         active_word_idx == Some(idx),
-                        recede_duration as f32,
-                        cfg,
+                        0.28,
+                        hold_after as f32,
+                        exit_dur as f32,
                         dip_w,
                         top_bar_h,
                         stage_h,
-                        base_focal_y,
-                        launch_offset_y,
-                        rise_total,
                     ) {
                         visible_positions.push(pos);
                     }
                 }
             } else if !list.is_empty() {
-                let min_time = snap.effective_time - recede_duration - 1.0;
-                let max_time = snap.effective_time + 0.10;
+                // Look-ahead into future (`+ lead_dur`) so upcoming lyrics shoot up into bottom 1/4!
+                let min_time = snap.effective_time - (hold_after + exit_dur + 1.5);
+                let max_time = snap.effective_time + lead_dur + 0.12;
                 let start_idx = list.partition_point(|b| b.end_time < min_time);
                 let end_idx = list.partition_point(|b| b.start_time <= max_time);
 
+                // Active word is strictly the word currently being sung (never jumps early to preview words!)
                 for idx in start_idx..end_idx {
                     let w = &list[idx];
                     if snap.effective_time >= w.start_time && snap.effective_time < w.end_time {
@@ -752,48 +747,47 @@ impl Direct2DRenderer {
                         break;
                     }
                     if snap.effective_time < w.start_time {
-                        if idx > 0 && snap.effective_time - list[idx - 1].end_time < 1.2 {
+                        if idx > 0 && snap.effective_time - list[idx - 1].end_time < 0.85 {
                             active_word_idx = Some(idx - 1);
                         }
                         break;
                     }
                 }
                 if active_word_idx.is_none() && end_idx > 0 {
-                    let last = end_idx - 1;
-                    if snap.effective_time >= list[last].start_time
-                        && snap.effective_time - list[last].end_time < 1.4
-                    {
-                        active_word_idx = Some(last);
+                    for idx in (start_idx..end_idx).rev() {
+                        let w = &list[idx];
+                        if snap.effective_time >= w.start_time {
+                            if snap.effective_time - w.end_time < 0.95 {
+                                active_word_idx = Some(idx);
+                            }
+                            break;
+                        }
                     }
                 }
 
-                // Cap simultaneously displayed words to keep the stage calm & readable
-                let capped_start = start_idx.max(end_idx.saturating_sub(14));
+                let capped_start = start_idx.max(end_idx.saturating_sub(max_visible_words));
                 for (idx, w) in list.iter().enumerate().take(end_idx).skip(capped_start) {
-                    let age = snap.effective_time - w.start_time;
-                    let word_dur = (w.end_time - w.start_time).max(0.22);
-                    let hold_dur = word_dur.clamp(0.45, 1.35);
-                    if age < -0.02 || age > hold_dur + recede_duration {
+                    let rel_t = snap.effective_time - w.start_time;
+                    let word_dur = (w.end_time - w.start_time).max(0.20);
+                    if rel_t < -lead_dur || rel_t > word_dur + hold_after + exit_dur {
                         continue;
                     }
                     let is_active = active_word_idx == Some(idx)
                         && snap.effective_time >= w.start_time
-                        && snap.effective_time <= w.end_time + 0.12;
+                        && snap.effective_time <= w.end_time + 0.10;
 
-                    if let Some(pos) = Self::compute_readable_word_pos(
+                    if let Some(pos) = Self::compute_three_zone_word_pos(
                         w,
                         idx,
-                        age.max(0.0) as f32,
-                        hold_dur as f32,
+                        rel_t as f32,
+                        word_dur as f32,
                         is_active,
-                        recede_duration as f32,
-                        cfg,
+                        lead_dur as f32,
+                        hold_after as f32,
+                        exit_dur as f32,
                         dip_w,
                         top_bar_h,
                         stage_h,
-                        base_focal_y,
-                        launch_offset_y,
-                        rise_total,
                     ) {
                         visible_positions.push(pos);
                     }
@@ -828,8 +822,9 @@ impl Direct2DRenderer {
                 } else if snap.is_playing {
                     let idle_x =
                         dip_w * 0.5 + (snap.now_sec as f32 * 0.85).sin() * (22.0 * fx_scale);
-                    let idle_y =
-                        base_focal_y + (snap.now_sec as f32 * 1.0).cos() * (6.0 * fx_scale);
+                    let idle_y = top_bar_h
+                        + stage_h * 0.58
+                        + (snap.now_sec as f32 * 1.0).cos() * (6.0 * fx_scale);
                     let k = (dt * 3.0).min(1.0);
                     self.orb_x += (idle_x - self.orb_x) * k;
                     self.orb_y += (idle_y - self.orb_y) * k;
@@ -956,10 +951,14 @@ impl Direct2DRenderer {
                     self.brush.SetColor(&rgba(0.02, 0.043, 0.094, 0.80 * chrome));
                     ctx.FillRectangle(&bar_rect, &self.brush);
 
+                    let lock_btn_w = 88.0f32;
+                    let lock_btn_x = (dip_w - lock_btn_w - 6.0).max(80.0);
+                    let header_w = (lock_btn_x - 14.0).max(40.0);
+
                     let header_text = if snap.track_title.is_empty() {
-                        "Float Lyric · Kéo đặt góc · Ctrl+Alt+L khóa & ẩn khung".to_string()
+                        "Float Lyric · Kéo đặt góc / Chuột phải".to_string()
                     } else if snap.source_badge.is_empty() {
-                        format!("{}  ·  Ctrl+Alt+L khóa", snap.track_title)
+                        snap.track_title.to_string()
                     } else {
                         format!("{}  ·  {}", snap.track_title, snap.source_badge)
                     };
@@ -967,10 +966,45 @@ impl Direct2DRenderer {
                         &header_text,
                         10.0,
                         2.0,
-                        dip_w - 20.0,
+                        header_w,
                         top_bar_h - 4.0,
                         rgba(0.92, 0.96, 1.0, 0.94 * chrome),
                         false,
+                    );
+
+                    // 1-click [Khóa & Ẩn] pill button on the top-right of the unlocked edit bar
+                    let lock_pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: lock_btn_x,
+                            top: 4.0,
+                            right: lock_btn_x + lock_btn_w,
+                            bottom: top_bar_h - 4.0,
+                        },
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    };
+                    self.brush.SetColor(&rgba(
+                        palette.accent_rgb[0],
+                        palette.accent_rgb[1],
+                        palette.accent_rgb[2],
+                        0.26 * chrome,
+                    ));
+                    ctx.FillRoundedRectangle(&lock_pill, &self.brush);
+                    self.brush.SetColor(&rgba(
+                        palette.accent_rgb[0],
+                        palette.accent_rgb[1],
+                        palette.accent_rgb[2],
+                        0.72 * chrome,
+                    ));
+                    ctx.DrawRoundedRectangle(&lock_pill, &self.brush, 1.0, None);
+                    self.draw_ui_text(
+                        "Khóa & Ẩn",
+                        lock_btn_x,
+                        3.5,
+                        lock_btn_w,
+                        top_bar_h - 7.0,
+                        rgba(0.95, 1.0, 0.99, 0.98 * chrome),
+                        true,
                     );
                 }
             }
@@ -1273,9 +1307,10 @@ impl Direct2DRenderer {
             }
 
             if pos.is_active {
+                let glow_boost = (0.36 + (pos.emphasis - 0.8).max(0.0) * 0.45).min(0.65);
                 self.brush
-                    .SetColor(&rgba(ar, ag, ab, alpha * 0.42 * cfg.orb_intensity));
-                for &(ox, oy) in &[(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                    .SetColor(&rgba(ar, ag, ab, alpha * glow_boost * cfg.orb_intensity));
+                for &(ox, oy) in &[(-1.6, 0.0), (1.6, 0.0), (0.0, -1.6), (0.0, 1.6)] {
                     ctx.DrawTextLayout(
                         D2D_POINT_2F { x: ox, y: oy },
                         layout,
@@ -1285,7 +1320,15 @@ impl Direct2DRenderer {
                 }
                 self.brush.SetColor(&rgba(1.0, 1.0, 1.0, alpha));
             } else {
-                self.brush.SetColor(&rgba(0.95, 0.98, 1.0, alpha * 0.94));
+                // Slightly softer tone for quick passing words, extra crisp for emphasized words
+                let tone = if pos.emphasis < 0.88 {
+                    0.86
+                } else if pos.emphasis > 1.15 {
+                    0.98
+                } else {
+                    0.93
+                };
+                self.brush.SetColor(&rgba(0.95, 0.98, 1.0, alpha * tone));
             }
 
             ctx.DrawTextLayout(
@@ -1643,101 +1686,131 @@ impl Direct2DRenderer {
         (done_chars / total_chars.max(1.0)).clamp(0.0, 1.0) as f32
     }
 
-    /// Upgraded Readable Kinetic Burst physics:
-    /// - Flows cleanly left -> right in calm rows of up to 4 words per phrase (no erratic random X teleporting!)
-    /// - Launches smoothly from just below the focal line, holds completely upright & steady during reading
-    /// - Rises upward together in coherent formation and fades cleanly in ~2.35s so words never pile up!
-    #[allow(clippy::too_many_arguments)]
-    fn compute_readable_word_pos(
-        w: &LyricWordBubble,
-        idx: usize,
-        safe_age: f32,
-        hold_dur: f32,
+    /// Computes phase durations for the 3-zone one-by-one kinetic choreography:
+    /// - `lead_dur`: ALWAYS short (~0.34..0.46s, ~1 beat) so words shoot up ONE BY ONE right on cue
+    ///   without ever queuing up in rows at the bottom!
+    /// - `hold_after`: post-sing clear linger in middle 1/2 (1.3s..2.8s, scales longer when box is taller!)
+    /// - `exit_dur`: accelerating fade-out whisk through top 1/4 (0.85s..2.2s, scales longer when box is taller!)
+    pub fn kinetic_zone_timings(stage_h: f32, float_speed: f32) -> (f64, f64, f64) {
+        let speed = float_speed.clamp(0.4, 2.5) as f64;
+        let h_scale = (stage_h as f64 / 235.0).clamp(0.75, 2.6) / speed;
+        // Keep lead_dur crisp (~1 beat) so only the immediately upcoming word rockets up from the bottom!
+        let lead_dur = (0.38 / speed).clamp(0.28, 0.48);
+        let hold_after = (1.55 * h_scale).clamp(1.20, 2.80);
+        let exit_dur = (1.05 * h_scale).clamp(0.75, 2.30);
+        (lead_dur, hold_after, exit_dur)
+    }
+
+    /// Evaluates the 3-zone vertical progress `p` (0.0 = bottom edge, 1.0 = top edge)
+    /// and target opacity for a word at relative time `rel_t = effective_time - start_time`:
+    /// - Bottom 1/4 (`p: 0.00..0.25`): FAST single-word launch up from bottom, soft upcoming preview (`0.0..0.44`)
+    /// - Middle 1/2 (`p: 0.25..0.75`): SLOWEST calm reading zone, sharpest opacity (`0.88..1.0`) from right before
+    ///   singing through `1.2..2.8s` after singing finishes
+    /// - Top 1/4 (`p: 0.75..1.00`): ACCELERATES upward as it fades out ("càng mờ càng nhanh")
+    pub fn evaluate_three_zone_motion(
+        rel_t: f32,
+        word_dur: f32,
         is_active: bool,
-        recede_duration: f32,
-        cfg: &AppConfig,
-        dip_w: f32,
-        top_bar_h: f32,
-        stage_h: f32,
-        base_focal_y: f32,
-        launch_offset_y: f32,
-        rise_total: f32,
-    ) -> Option<ActiveWordPos> {
-        const WORDS_PER_ROW: usize = 4;
+        lead_dur: f32,
+        hold_after: f32,
+        exit_dur: f32,
+    ) -> Option<(f32, f32, f32)> {
+        if rel_t < -lead_dur || rel_t > word_dur + hold_after + exit_dur {
+            return None;
+        }
 
-        let total_in_line = w.words_in_line.max(1);
-        let pos_in_line = w.word_in_line.min(total_in_line - 1);
-        let row_idx = pos_in_line / WORDS_PER_ROW;
-        let col_in_row = pos_in_line % WORDS_PER_ROW;
-        let row_len = (total_in_line - row_idx * WORDS_PER_ROW).clamp(1, WORDS_PER_ROW);
-
-        // Clean left-to-right horizontal layout across 18%..82% of stage width
-        let col_norm = if row_len == 1 {
-            0.5
-        } else {
-            let frac = (col_in_row as f32) / ((row_len - 1) as f32);
-            let span = match row_len {
-                2 => 0.36,
-                3 => 0.54,
-                _ => 0.66,
+        let (p, opacity, scale_factor) = if rel_t < 0.0 {
+            // Zone 1 + entry into Zone 2: crisp one-by-one rocket launch from bottom edge!
+            let a = ((rel_t + lead_dur) / lead_dur.max(0.1)).clamp(0.0, 1.0);
+            let p = 0.36 * (1.0 - (1.0 - a).powf(2.6));
+            let op = if p < 0.25 {
+                let z = (p / 0.25).clamp(0.0, 1.0);
+                z.powf(0.85) * 0.44
+            } else {
+                let z = ((p - 0.25) / 0.11).clamp(0.0, 1.0);
+                0.44 + z * 0.52
             };
-            (0.5 - span * 0.5) + frac * span
-        };
-
-        let pad_x = (dip_w * 0.14).max(36.0);
-        let base_x = (dip_w * col_norm).clamp(pad_x, (dip_w - pad_x).max(pad_x));
-
-        // Gentle subtle visual arc across the phrase (max ±5px, zero jarring leaps)
-        let arc_y = -((col_norm - 0.5).abs() * 8.0);
-        let focal_y = base_focal_y + arc_y;
-
-        // Phase 1: Crisp, calm elastic rise into reading position (0 .. 0.22s)
-        let launch_span = 0.22f32;
-        let launch_t = ease_out_cubic((safe_age / launch_span).min(1.0));
-        let launch_y = focal_y + launch_offset_y * (1.0 - launch_t);
-
-        // Phase 2: Steady reading hold -> smooth coherent upward drift
-        let drift_age = (safe_age - hold_dur * 0.75).max(0.0);
-        let drift_norm = (drift_age / recede_duration).min(1.0);
-
-        // Tiny slow upward glide during hold, then smooth uniform float up
-        let hold_glide = (safe_age.min(hold_dur) * 10.0) * cfg.float_speed;
-        let rise_dist = drift_norm.powf(0.92) * rise_total + hold_glide;
-        let y = launch_y - rise_dist;
-
-        // Subtle horizontal calm drift only near tail of fade
-        let micro_x = w.seed.fan_dir * drift_norm * 10.0;
-        let x = (base_x + micro_x).clamp(pad_x, (dip_w - pad_x).max(pad_x));
-
-        // Completely upright while being read; barely-perceptible tilt only while fading out
-        let rot_deg = w.seed.tilt_deg * drift_norm * 0.6;
-
-        let active_boost = if is_active { 0.08 } else { 0.0 };
-        let scale = ((0.92 + launch_t * 0.08 + active_boost) * (1.0 - drift_norm * 0.18))
-            .max(0.68);
-
-        let fade_in = (safe_age / 0.10).min(1.0);
-        let distance_fade = (1.0 - drift_norm).powf(1.35);
-        let top_fade_band = (stage_h * 0.22).max(28.0);
-        let top_edge_fade = ((y - top_bar_h + 6.0) / top_fade_band).clamp(0.0, 1.0);
-        let opacity = if is_active {
-            fade_in.max(0.96)
+            let sc = 0.78 + 0.22 * (p / 0.36).clamp(0.0, 1.0);
+            (p, op, sc)
+        } else if rel_t <= word_dur + hold_after {
+            // Zone 2 (Middle 1/2): active word + 1.2–2.8s post-sing clear linger at SLOWEST calm speed!
+            let mid_span = (word_dur + hold_after).max(0.35);
+            let b = (rel_t / mid_span).clamp(0.0, 1.0);
+            let p = 0.36 + 0.39 * (0.60 * b + 0.40 * b * b);
+            let op = if is_active {
+                1.0
+            } else {
+                let after_sing = ((rel_t - word_dur) / hold_after.max(0.2)).clamp(0.0, 1.0);
+                0.96 - after_sing * 0.10
+            };
+            let sc = if is_active { 1.08 } else { 1.0 - b * 0.04 };
+            (p, op, sc)
         } else {
-            fade_in * distance_fade * top_edge_fade * 0.92
+            // Zone 3 (Top 1/4): "càng mờ càng nhanh" — accelerates upward while fading out cleanly!
+            let c = ((rel_t - (word_dur + hold_after)) / exit_dur.max(0.1)).clamp(0.0, 1.0);
+            let p = 0.75 + 0.32 * (0.24 * c + 0.76 * c.powf(2.6));
+            let op = 0.86 * (1.0 - c).powf(1.45);
+            let sc = 0.96 - c * 0.20;
+            (p, op, sc)
         };
 
         if opacity <= 0.01 {
             return None;
         }
+        Some((p, opacity, scale_factor))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_three_zone_word_pos(
+        w: &LyricWordBubble,
+        idx: usize,
+        rel_t: f32,
+        word_dur: f32,
+        is_active: bool,
+        lead_dur: f32,
+        hold_after: f32,
+        exit_dur: f32,
+        dip_w: f32,
+        top_bar_h: f32,
+        stage_h: f32,
+    ) -> Option<ActiveWordPos> {
+        let (p, opacity, motion_scale) = Self::evaluate_three_zone_motion(
+            rel_t, word_dur, is_active, lead_dur, hold_after, exit_dur,
+        )?;
+
+        // Organic, non-grid horizontal position (golden-ratio spaced, stressed words closer to center!)
+        let pad_x = (dip_w * 0.14).max(40.0);
+        let base_x = (dip_w * w.flow_x).clamp(pad_x, (dip_w - pad_x).max(pad_x));
+
+        // Map p=0.0 (just below bottom edge) -> p=1.0 (top edge of stage)
+        let bottom_y = top_bar_h + stage_h + 14.0;
+        let span_y = stage_h + 18.0;
+        let y = bottom_y - p * span_y;
+
+        // Subtle horizontal breath only in outer dim quarters; steady & upright in the clear middle 1/2!
+        let outer_factor = if p < 0.25 {
+            (0.25 - p) / 0.25
+        } else if p > 0.75 {
+            (p - 0.75) / 0.25
+        } else {
+            0.0
+        };
+        let x = (base_x + w.seed.fan_dir * outer_factor * 18.0)
+            .clamp(pad_x, (dip_w - pad_x).max(pad_x));
+        let rot_deg = w.seed.tilt_deg * outer_factor * 0.70;
+
+        // Combine motion scale with dynamic prosodic/rhythmic word emphasis (stressed=BIG, passing=small)!
+        let final_scale = (motion_scale * w.emphasis).clamp(0.56, 1.55);
 
         Some(ActiveWordPos {
             id: w.id,
             x,
             y,
             opacity,
-            scale,
+            scale: final_scale,
             rot_deg,
             is_active,
+            emphasis: w.emphasis,
             word_idx: idx,
             line_index: w.line_index,
         })

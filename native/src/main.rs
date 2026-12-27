@@ -16,9 +16,9 @@ use config::{
     set_autostart_enabled, AppConfig, DisplayMode, ThemeId,
 };
 use lrc::{
-    detect_lyric_format, get_launch_seed, parse_any_lyrics, parse_lrc_full,
-    parse_youtube_captions_full, split_line_into_words, LyricFormat, LyricWordBubble, SyncedLine,
-    SHOWCASE_ENHANCED_LRC,
+    compute_organic_flow_x, compute_word_emphasis, detect_lyric_format, get_launch_seed,
+    parse_any_lyrics, parse_lrc_full, parse_youtube_captions_full, split_line_into_words,
+    LyricFormat, LyricWordBubble, SyncedLine, SHOWCASE_ENHANCED_LRC,
 };
 use lyrics::{
     clear_cached_entry, clear_manual_override, has_manual_override, save_manual_override,
@@ -48,8 +48,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHQueryUserNotificationState, ShellExecuteW,
@@ -62,17 +61,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCHITTEST, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_NULL,
-    WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_LBUTTONUP, WM_MOVING, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 const MIN_WIN_W: i32 = 240;
@@ -84,7 +81,6 @@ const EDGE_SNAP_MARGIN: i32 = 10;
 const EXT_WATCHDOG_MS: u64 = 2800;
 
 const TIMER_FRAME: usize = 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_WAKE_EVENT: u32 = WM_APP + 2;
 const WM_SHOW_EXISTING: u32 = WM_APP + 3;
@@ -281,11 +277,10 @@ struct AppState {
     current_smtc_app_id: String,
     menu_smtc_apps: Vec<String>,
 
-    // Smooth pause fade, hover-to-reveal chrome, locked hover-dim, fullscreen auto-hide & toast
+    // Smooth pause fade, locked hover-dim, fullscreen auto-hide & toast
     paused_since: Option<Instant>,
     paused_fade_alpha: f32,
     hover_dim_alpha: f32,
-    is_sizing_moving: bool,
     chrome_alpha: f32,
     last_fs_check: Instant,
     in_fullscreen_app: bool,
@@ -339,9 +334,9 @@ impl AppState {
         unsafe {
             let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             if locked {
-                ex |= (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as isize;
+                ex |= (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0) as isize;
             } else {
-                ex &= !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as isize;
+                ex &= !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0) as isize;
             }
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
             let _ = SetWindowPos(
@@ -850,14 +845,17 @@ impl AppState {
                             for (i, w_text) in words.into_iter().enumerate() {
                                 self.live_seq += 1;
                                 let seq = self.live_seq;
+                                let emphasis =
+                                    compute_word_emphasis(&w_text, 0.45, 0.45, i + 1 == w_count);
+                                let flow_x = compute_organic_flow_x(seq as usize, emphasis);
                                 self.bubbles.push(LyricWordBubble {
                                     id: 1_000_000 + seq,
                                     text: w_text,
                                     start_time: now_sec + i as f64 * 0.16,
                                     end_time: now_sec + 3.0,
                                     line_index: line_idx,
-                                    word_in_line: i,
-                                    words_in_line: w_count,
+                                    emphasis,
+                                    flow_x,
                                     seed: get_launch_seed(seq as usize),
                                     spawn_wall_sec: Some(now_sec + i as f64 * 0.14),
                                 });
@@ -902,13 +900,6 @@ impl AppState {
             }
         }
         false
-    }
-
-    fn check_cursor_hover(&self) -> bool {
-        if self.cfg.locked {
-            return false;
-        }
-        self.is_cursor_inside_window()
     }
 
     fn tick_and_render(&mut self) {
@@ -968,22 +959,10 @@ impl AppState {
             self.in_fullscreen_app = false;
         }
 
-        // Smooth hover-to-reveal edit chrome when unlocked (always 0.0 when locked!)
-        let chrome_target = if self.cfg.locked {
-            0.0
-        } else if self.is_sizing_moving || self.check_cursor_hover() {
-            1.0
-        } else if self.bubbles.is_empty() && self.lines.is_empty() && self.track_title.is_empty() {
-            // Show subtle guide frame when first opened before any music starts so user can position it
-            0.85
-        } else {
-            0.0
-        };
-        let chrome_step = (dt * 6.5).min(1.0);
-        self.chrome_alpha += (chrome_target - self.chrome_alpha) * chrome_step;
-        if (self.chrome_alpha - chrome_target).abs() < 0.005 {
-            self.chrome_alpha = chrome_target;
-        }
+        // Unambiguous edit chrome:
+        // - LOCKED (`cfg.locked == true`): 0.0 ALWAYS — pure floating lyrics, 100% click-through, NEVER pops up on hover!
+        // - UNLOCKED (`cfg.locked == false`): 1.0 ALWAYS — shows edit frame + 1-click [Khóa & Ẩn] button so user knows it is in edit mode!
+        self.chrome_alpha = if self.cfg.locked { 0.0 } else { 1.0 };
 
         // Smooth auto-hide fade when paused, stopped, or in exclusive fullscreen game
         if self.in_fullscreen_app && self.cfg.locked {
@@ -1147,7 +1126,7 @@ impl AppState {
             CMD_BG_0 => {
                 self.cfg.backdrop_opacity = 0.0;
                 save_config(&self.cfg);
-                self.show_toast("Đã ẩn nền (Rê chuột để kéo · Ctrl+Alt+L khóa hẳn)");
+                self.show_toast("Nền trong suốt 100% · Bấm 'Khóa & Ẩn' (Ctrl+Alt+L) để xuyên chuột");
             }
             CMD_BG_20 => {
                 self.cfg.backdrop_opacity = 0.22;
@@ -1863,8 +1842,46 @@ unsafe extern "system" fn wnd_proc(
                 if bottom {
                     return LRESULT(HTBOTTOM as isize);
                 }
+
+                // Make the top-right [Khóa & Ẩn] pill button directly clickable!
+                let scale_dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
+                let local_x = (x - rc.left) as f32 / scale_dpi;
+                let local_y = (y - rc.top) as f32 / scale_dpi;
+                let dip_w = (rc.right - rc.left) as f32 / scale_dpi;
+                let lock_btn_x = (dip_w - 94.0).max(80.0);
+                if (2.0..=26.0).contains(&local_y)
+                    && local_x >= lock_btn_x
+                    && local_x <= dip_w - 4.0
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
             }
             LRESULT(HTCAPTION as isize)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let scale_dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
+                let dip_w = (rc.right - rc.left) as f32 / scale_dpi;
+                let local_x = x as f32 / scale_dpi;
+                let local_y = y as f32 / scale_dpi;
+                let lock_btn_x = (dip_w - 94.0).max(80.0);
+                if (2.0..=26.0).contains(&local_y)
+                    && local_x >= lock_btn_x
+                    && local_x <= dip_w - 4.0
+                {
+                    APP_STATE.with(|s| {
+                        if let Some(app) = s.borrow_mut().as_mut() {
+                            if !app.cfg.locked {
+                                app.apply_lock_style(true, true);
+                            }
+                        }
+                    });
+                }
+            }
+            LRESULT(0)
         }
         WM_CONTEXTMENU => {
             APP_STATE.with(|s| {
@@ -1965,37 +1982,6 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: if msg == WM_NCMOUSEMOVE {
-                    TME_LEAVE | TME_NONCLIENT
-                } else {
-                    TME_LEAVE
-                },
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
-            APP_STATE.with(|s| {
-                if let Some(app) = s.borrow_mut().as_mut() {
-                    if !app.cfg.locked {
-                        app.ensure_timer();
-                    }
-                }
-            });
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
-            APP_STATE.with(|s| {
-                if let Some(app) = s.borrow_mut().as_mut() {
-                    if !app.cfg.locked {
-                        app.ensure_timer();
-                    }
-                }
-            });
-            LRESULT(0)
-        }
         WM_GETMINMAXINFO => {
             let mmi = lparam.0 as *mut MINMAXINFO;
             if !mmi.is_null() {
@@ -2008,15 +1994,6 @@ unsafe extern "system" fn wnd_proc(
                     y: MAX_WIN_H,
                 };
             }
-            LRESULT(0)
-        }
-        WM_ENTERSIZEMOVE => {
-            APP_STATE.with(|s| {
-                if let Some(app) = s.borrow_mut().as_mut() {
-                    app.is_sizing_moving = true;
-                    app.ensure_timer();
-                }
-            });
             LRESULT(0)
         }
         WM_MOVING => {
@@ -2042,7 +2019,6 @@ unsafe extern "system" fn wnd_proc(
             if GetWindowRect(hwnd, &mut rc).is_ok() {
                 APP_STATE.with(|s| {
                     if let Some(app) = s.borrow_mut().as_mut() {
-                        app.is_sizing_moving = false;
                         app.cfg.x = rc.left;
                         app.cfg.y = rc.top;
                         app.cfg.width = (rc.right - rc.left).clamp(MIN_WIN_W, MAX_WIN_W);
@@ -2137,7 +2113,7 @@ fn main() -> windows::core::Result<()> {
             ex_style |= WS_EX_TOPMOST;
         }
         if cfg.locked {
-            ex_style |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            ex_style |= WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
         }
 
         let hwnd = CreateWindowExW(
@@ -2262,8 +2238,7 @@ fn main() -> windows::core::Result<()> {
             paused_since: None,
             paused_fade_alpha: 1.0,
             hover_dim_alpha: 1.0,
-            is_sizing_moving: false,
-            chrome_alpha: if locked_at_start { 0.0 } else { 0.85 },
+            chrome_alpha: if locked_at_start { 0.0 } else { 1.0 },
             last_fs_check: now,
             in_fullscreen_app: false,
             toast_text: String::new(),
@@ -2378,5 +2353,64 @@ mod clock_tests {
         clamp_moving_rect(&mut tl, work);
         assert_eq!(tl.left, EDGE_SNAP_MARGIN);
         assert_eq!(tl.top, EDGE_SNAP_MARGIN);
+    }
+
+    #[test]
+    fn test_three_zone_kinetic_fast_slow_fast_and_height_scaling() {
+        let (lead_s, hold_s, exit_s) = Direct2DRenderer::kinetic_zone_timings(235.0, 1.0);
+        let (lead_t, hold_t, exit_t) = Direct2DRenderer::kinetic_zone_timings(560.0, 1.0);
+
+        // Lead-in stays crisp (<0.5s) so words launch ONE BY ONE without queuing in rows!
+        assert!(lead_s <= 0.48 && lead_t <= 0.48);
+        // Taller box gives proportionally longer middle linger & top exit
+        assert!(hold_t + exit_t > (hold_s + exit_s) * 1.6);
+
+        let lead = lead_s as f32;
+        let hold = hold_s as f32;
+        let exit = exit_s as f32;
+        let wdur = 0.5f32;
+
+        // 1. Bottom 1/4: upcoming word shoots up FAST right before its beat!
+        let (p_b0, op_b0, _) =
+            Direct2DRenderer::evaluate_three_zone_motion(-lead + 0.03, wdur, false, lead, hold, exit)
+                .unwrap();
+        let (p_b1, _, _) =
+            Direct2DRenderer::evaluate_three_zone_motion(-lead + 0.08, wdur, false, lead, hold, exit)
+                .unwrap();
+        let v_bottom = (p_b1 - p_b0) / 0.05;
+        assert!(p_b0 < 0.25 && op_b0 < 0.44);
+
+        // 2. Middle 1/2: active & 1.2s post-sing linger are BRIGHTEST and SLOWEST!
+        let (p_m0, op_act, _) =
+            Direct2DRenderer::evaluate_three_zone_motion(0.10, wdur, true, lead, hold, exit)
+                .unwrap();
+        let (p_m1, _, _) =
+            Direct2DRenderer::evaluate_three_zone_motion(0.20, wdur, true, lead, hold, exit)
+                .unwrap();
+        let v_mid = (p_m1 - p_m0) / 0.10;
+        let (p_linger, op_linger, _) =
+            Direct2DRenderer::evaluate_three_zone_motion(wdur + 1.1, wdur, false, lead, hold, exit)
+                .unwrap();
+        assert!((0.25..=0.75).contains(&p_m0) && op_act >= 0.99);
+        assert!((0.25..=0.75).contains(&p_linger) && op_linger >= 0.85);
+        assert!(v_bottom > v_mid * 2.0, "Bottom entry must be much faster than calm middle");
+
+        // 3. Top 1/4: fades dimmer AND accelerates FASTER as it exits ("càng mờ càng nhanh")!
+        let t_top_late = wdur + hold + exit * 0.80;
+        let (p_t0, op_t0, _) =
+            Direct2DRenderer::evaluate_three_zone_motion(t_top_late, wdur, false, lead, hold, exit)
+                .unwrap();
+        let (p_t1, op_t1, _) = Direct2DRenderer::evaluate_three_zone_motion(
+            t_top_late + 0.10,
+            wdur,
+            false,
+            lead,
+            hold,
+            exit,
+        )
+        .unwrap();
+        let v_top_late = (p_t1 - p_t0) / 0.10;
+        assert!(p_t0 > 0.75 && op_t1 < op_t0);
+        assert!(v_top_late > v_mid * 2.0, "Dim top exit must accelerate faster than calm middle");
     }
 }
