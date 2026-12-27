@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Float Lyric — Universal Web & YouTube CC Bridge",
+  "version": "1.1.0",
+  "description": "Gửi phụ đề YouTube CC & vị trí phát mili-giây từ YouTube, Spotify Web, Zing MP3, NhacCuaTui, SoundCloud, Apple Music, Bilibili sang Float Lyric Windows.",
+  "permissions": [],
+  "host_permissions": [
+    "http://127.0.0.1:18973/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": ["injected.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://open.spotify.com/*",
+        "https://soundcloud.com/*",
+        "https://zingmp3.vn/*",
+        "https://www.nhaccuatui.com/*",
+        "https://nhaccuatui.com/*",
+        "https://music.apple.com/*",
+        "https://www.bilibili.com/*"
+      ],
+      "js": ["web_bridge.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

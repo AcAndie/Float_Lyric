@@ -49,9 +49,12 @@ export function isWallpaperEngineEnvironment(): boolean {
 
 /**
  * 60fps Local Interpolated Clock:
- * Windows SMTC and browser bridges typically push `position` once per second or on seek.
- * This clock anchors `(basePosition, receivedAtMs)` and smoothly interpolates every animation frame
- * while resisting small jitter and resyncing instantaneously on seeks or pause/resume.
+ * Windows SMTC and browser bridges typically push `position` once per 0.5-1s or on seek,
+ * often paired with an OS `LastUpdatedTime` timestamp.
+ *
+ * When `lastUpdatedUnixMs` is supplied while playing, we extrapolate:
+ *   estimatedPos = positionSec + (Date.now() - lastUpdatedUnixMs) / 1000
+ * and smoothly damp small jitter while snapping immediately on seeks or pause/resume.
  */
 export class InterpolatedMediaClock {
   private state: InterpolatedClockState = {
@@ -80,19 +83,43 @@ export class InterpolatedMediaClock {
     return interpolated;
   }
 
-  public syncPosition(positionSec: number, forceSnap = false, nowMs = performance.now()) {
+  public syncPosition(
+    positionSec: number,
+    forceSnap = false,
+    nowMs = performance.now(),
+    lastUpdatedUnixMs?: number,
+    nowUnixMs = Date.now(),
+  ) {
     if (!Number.isFinite(positionSec) || positionSec < 0) return;
 
-    const current = this.getCurrentTime(nowMs);
-    const drift = Math.abs(positionSec - current);
+    // Compensate for OS SMTC reporting age using LastUpdatedTime when actively playing
+    let targetPos = positionSec;
+    if (
+      this.state.isPlaying &&
+      typeof lastUpdatedUnixMs === 'number' &&
+      Number.isFinite(lastUpdatedUnixMs) &&
+      lastUpdatedUnixMs > 1_000_000_000_000
+    ) {
+      const lagSec = (nowUnixMs - lastUpdatedUnixMs) / 1000;
+      // Guard against crazy clock skew; SMTC position timestamps can be stale up to ~120s on some players
+      if (lagSec > 0 && lagSec < 180) {
+        targetPos = positionSec + lagSec * this.state.playbackRate;
+      }
+    }
+    if (this.duration > 0) {
+      targetPos = Math.min(this.duration, targetPos);
+    }
 
-    // Snap immediately if paused, forced (track change / seek), or drift exceeds 0.35s
-    if (forceSnap || !this.state.isPlaying || drift > 0.35) {
-      this.state.basePosition = positionSec;
+    const current = this.getCurrentTime(nowMs);
+    const drift = Math.abs(targetPos - current);
+
+    // Snap immediately if paused, forced (track change / seek), or drift exceeds 0.45s
+    if (forceSnap || !this.state.isPlaying || drift > 0.45) {
+      this.state.basePosition = targetPos;
       this.state.receivedAtMs = nowMs;
-    } else if (drift > 0.08) {
+    } else if (drift > 0.09) {
       // Gentle micro-correction to stay phase-locked without visual stutter
-      this.state.basePosition = current + (positionSec - current) * 0.35;
+      this.state.basePosition = current + (targetPos - current) * 0.35;
       this.state.receivedAtMs = nowMs;
     }
   }
@@ -147,7 +174,6 @@ export function attachWallpaperEngineListeners(
 
   let prevBass = 0;
 
-  // 1. SMTC Media Properties (Title, Artist, Album)
   if (typeof window.wallpaperRegisterMediaPropertiesListener === 'function') {
     window.wallpaperRegisterMediaPropertiesListener((ev) => {
       if (!ev || !ev.title) return;
@@ -160,7 +186,6 @@ export function attachWallpaperEngineListeners(
     });
   }
 
-  // 2. SMTC Album Thumbnail
   if (typeof window.wallpaperRegisterMediaThumbnailListener === 'function') {
     window.wallpaperRegisterMediaThumbnailListener((ev) => {
       if (ev?.thumbnail) {
@@ -172,7 +197,6 @@ export function attachWallpaperEngineListeners(
     });
   }
 
-  // 3. SMTC Playback State (0 = STOPPED, 1 = PLAYING, 2 = PAUSED)
   if (typeof window.wallpaperRegisterMediaPlaybackListener === 'function') {
     window.wallpaperRegisterMediaPlaybackListener((ev) => {
       const state: ExternalPlaybackState =
@@ -184,7 +208,6 @@ export function attachWallpaperEngineListeners(
     });
   }
 
-  // 4. SMTC Timeline (Position & Duration in seconds)
   if (typeof window.wallpaperRegisterMediaTimelineListener === 'function') {
     window.wallpaperRegisterMediaTimelineListener((ev) => {
       if (!ev) return;
@@ -196,7 +219,6 @@ export function attachWallpaperEngineListeners(
     });
   }
 
-  // 5. WASAPI Loopback Audio Visualizer (128 floats: 0..63 Left, 64..127 Right)
   if (typeof window.wallpaperRegisterAudioListener === 'function') {
     window.wallpaperRegisterAudioListener((audioArray) => {
       if (!Array.isArray(audioArray) || audioArray.length < 64) return;
@@ -237,7 +259,6 @@ export function attachWallpaperEngineListeners(
     });
   }
 
-  // 6. Wallpaper Engine desktop sidebar user properties (from project.json)
   window.wallpaperPropertyListener = {
     applyUserProperties: (props) => {
       if (!callbacks.onUserPropertyChange) return;
@@ -269,7 +290,6 @@ export function attachWallpaperEngineListeners(
   };
 
   return () => {
-    // Wallpaper Engine does not provide unregister functions, clear property listener safely
     if (window.wallpaperPropertyListener) {
       window.wallpaperPropertyListener = undefined;
     }
@@ -280,7 +300,7 @@ export function attachWallpaperEngineListeners(
  * Normalizes incoming Local WebSocket Bridge JSON payloads from LumiLyric Bridge,
  * Browser Userscript, Spicetify, or WebNowPlaying into a unified ExternalMediaPacket.
  */
-function normalizeBridgePayload(raw: Record<string, unknown>): ExternalMediaPacket | null {
+export function normalizeBridgePayload(raw: Record<string, unknown>): ExternalMediaPacket | null {
   const title =
     typeof raw.title === 'string'
       ? raw.title
@@ -304,7 +324,6 @@ function normalizeBridgePayload(raw: Record<string, unknown>): ExternalMediaPack
         ? raw.albumTitle
         : undefined;
 
-  // Support both seconds (`position`, `duration`) and milliseconds (`positionMs`, `durationMs`, `progress_ms`)
   let position: number | undefined;
   if (typeof raw.position === 'number' && Number.isFinite(raw.position)) {
     position = raw.position;
@@ -355,6 +374,11 @@ function normalizeBridgePayload(raw: Record<string, unknown>): ExternalMediaPack
           ? raw.lyrics
           : undefined;
 
+  const lastUpdatedUnixMs =
+    typeof raw.lastUpdatedUnixMs === 'number' && Number.isFinite(raw.lastUpdatedUnixMs)
+      ? raw.lastUpdatedUnixMs
+      : undefined;
+
   if (
     title === undefined &&
     artist === undefined &&
@@ -373,6 +397,7 @@ function normalizeBridgePayload(raw: Record<string, unknown>): ExternalMediaPack
     album: album?.trim(),
     duration,
     position,
+    lastUpdatedUnixMs,
     state,
     thumbnail,
     rawLyrics,
@@ -402,7 +427,6 @@ export class LocalWsBridgeClient {
     const openSocket = () => {
       if (this.disposed) return;
 
-      // Validate ws:// or wss:// protocol
       if (!/^wss?:\/\//i.test(this.url)) {
         onStatus('error', 'Địa chỉ Bridge phải bắt đầu bằng ws:// hoặc wss://');
         return;
