@@ -232,6 +232,81 @@ pub fn token_similarity(a: &str, b: &str) -> f64 {
     }
 }
 
+/// Multi-artist-aware similarity (e.g. `"DH, 151 GDucky, Minh"` vs `"GDucky"` or `"DH & GDucky"`).
+/// Prevents featured-artist lists from being penalized down to 0.25 Jaccard while keeping unrelated
+/// artists (`"Dove Cameron"`) strictly at 0.0!
+pub fn artist_similarity(query_artist: &str, cand_artist: &str) -> f64 {
+    let base = token_similarity(query_artist, cand_artist);
+    if base >= 0.85 || query_artist.trim().is_empty() || cand_artist.trim().is_empty() {
+        return base;
+    }
+
+    let split_parts = |s: &str| -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for chunk in s.split([',', '&', '、', '/', ';', '+']) {
+            for sub in chunk.split(" x ") {
+                for sub2 in sub.split(" X ") {
+                    let clean = sub2.trim();
+                    if clean.chars().count() >= 2 {
+                        parts.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        if parts.is_empty() && !s.trim().is_empty() {
+            parts.push(s.trim().to_string());
+        }
+        parts
+    };
+
+    let q_parts = split_parts(query_artist);
+    let c_parts = split_parts(cand_artist);
+    if q_parts.len() <= 1 && c_parts.len() <= 1 {
+        return base;
+    }
+
+    let mut matched_count = 0usize;
+    let mut best_part_sim = 0.0f64;
+    for qp in &q_parts {
+        let qt = tokenize(qp);
+        if qt.is_empty() {
+            continue;
+        }
+        let mut best_for_q = 0.0f64;
+        for cp in &c_parts {
+            let ct = tokenize(cp);
+            if ct.is_empty() {
+                continue;
+            }
+            let mut s = token_similarity(qp, cp);
+            // Also match `"151 GDucky"` vs `"GDucky"` when a non-numeric distinctive token (>=3 chars) matches!
+            let shared_distinctive = qt
+                .intersection(&ct)
+                .any(|tok| tok.chars().count() >= 3 && !tok.chars().all(|ch| ch.is_ascii_digit()));
+            if shared_distinctive && s < 0.72 {
+                s = 0.72;
+            }
+            if s > best_for_q {
+                best_for_q = s;
+            }
+        }
+        if best_for_q >= 0.70 {
+            matched_count += 1;
+            if best_for_q > best_part_sim {
+                best_part_sim = best_for_q;
+            }
+        }
+    }
+
+    if matched_count >= 2 {
+        base.max(0.86)
+    } else if matched_count == 1 {
+        base.max(best_part_sim.clamp(0.70, 0.78))
+    } else {
+        base
+    }
+}
+
 fn extract_bracket_segments(s: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let pairs = [('(', ')'), ('[', ']'), ('【', '】'), ('「', '」')];
@@ -675,8 +750,11 @@ pub fn is_likely_reup_channel(raw_artist: &str) -> bool {
         " top music ",
         " vibe ",
         " vibes ",
-        " daily music ",
-        " sub team ",
+        "daily music",
+        "sub team",
+        "musicchannel",
+        "ehpmusicchannel",
+        "tieng viet",
     ];
     reup_phrases.iter().any(|p| padded.contains(p))
 }
@@ -772,13 +850,49 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         push_unique(quoted_title, String::new());
     }
 
-    // 2. Pipe-separated segments (`Artist | TITLE | OFFICIAL MV` or `Title | Artist`)
+    // 2. Pipe-separated segments (`Artist | TITLE | OFFICIAL MV`, `Title | Artist`,
+    //    or bilingual Vietsub pipes like `[Vietsub+Pinyin] Biển, Đảo Và Em - Mã Dã | 马也_Crabbit - 海屿你`)
     let raw_pipe_parts: Vec<&str> = raw_trimmed.split(['|', '｜']).collect();
-    let meaningful_pipes: Vec<String> = raw_pipe_parts
+    let raw_meaningful_pipes: Vec<&str> = raw_pipe_parts
+        .iter()
+        .copied()
+        .filter(|p| {
+            let c = clean_single_text(p);
+            !c.is_empty() && !metadata::is_pure_noise_segment(&c)
+        })
+        .collect();
+    let meaningful_pipes: Vec<String> = raw_meaningful_pipes
         .iter()
         .map(|p| clean_single_text(p))
-        .filter(|p| !p.is_empty() && !metadata::is_pure_noise_segment(p))
         .collect();
+
+    // If a bilingual Vietsub pipe contains a native CJK/Kana/Hangul segment AFTER a Latin/Vietnamese
+    // segment (e.g. `Biển, Đảo Và Em - Mã Dã | 马也_Crabbit - 海屿你`), prioritize the native segment FIRST!
+    if raw_meaningful_pipes.len() >= 2
+        && !metadata::has_cjk_or_kana_or_hangul(&meaningful_pipes[0])
+    {
+        if let Some(&native_raw) = raw_meaningful_pipes
+            .iter()
+            .skip(1)
+            .find(|p| metadata::has_cjk_or_kana_or_hangul(p))
+        {
+            let native_dash = split_meaningful_segments(native_raw, &[" - ", " – ", " — "]);
+            if native_dash.len() >= 2 {
+                // CJK pipe halves are almost universally `Artist - Song` (e.g. `马也_Crabbit - 海屿你`, `阿冗 - 你的答案`)
+                let n_left = native_dash[0].clone();
+                let n_right = native_dash[1].clone();
+                push_unique(n_right.clone(), n_left.clone());
+                push_unique(n_left.clone(), n_right.clone());
+                push_unique(n_right, String::new());
+                push_unique(n_left, String::new());
+            } else {
+                let n_clean = clean_single_text(native_raw);
+                if !n_clean.is_empty() {
+                    push_unique(n_clean, String::new());
+                }
+            }
+        }
+    }
 
     let mut handled_pair = false;
 
@@ -789,11 +903,7 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         .unwrap_or_else(|| clean_single_text(raw_trimmed));
 
     let dash_parts = split_meaningful_segments(
-        raw_pipe_parts
-            .iter()
-            .find(|p| !clean_single_text(p).is_empty() && !metadata::is_pure_noise_segment(&clean_single_text(p)))
-            .copied()
-            .unwrap_or(raw_trimmed),
+        raw_meaningful_pipes.first().copied().unwrap_or(raw_trimmed),
         &[" - ", " – ", " — "],
     );
 

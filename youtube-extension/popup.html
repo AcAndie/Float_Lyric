@@ -4,881 +4,183 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Float Lyric — Điều khiển &amp; Đọc Trang</title>
-  <style>
-    :root {
-      --bg: #0b1120;
-      --card: #111c33;
-      --card-soft: #0e172b;
-      --border: rgba(125, 211, 252, 0.18);
-      --accent: #5eead4;
-      --accent-2: #38bdf8;
-      --app-accent: #5eead4;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --danger: #fb7185;
-      --warn: #fbbf24;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      width: 344px;
-      max-height: 585px;
-      overflow-y: auto;
-      padding: 12px 13px 13px;
-      background: var(--bg);
-      color: var(--text);
-      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-      font-size: 12.8px;
-      scrollbar-width: thin;
-      scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
-    }
-    body::-webkit-scrollbar { width: 6px; }
-    body::-webkit-scrollbar-thumb {
-      background: rgba(148, 163, 184, 0.28);
-      border-radius: 999px;
-    }
-
-    /* Header */
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 10px;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-weight: 600;
-      font-size: 14px;
-      letter-spacing: 0.2px;
-    }
-    .brand img { width: 20px; height: 20px; border-radius: 5px; }
-    .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 11px;
-      padding: 4px 9px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.12);
-      color: var(--muted);
-      border: 1px solid transparent;
-      cursor: pointer;
-      transition: background 0.15s, border-color 0.15s;
-    }
-    .pill:hover {
-      border-color: rgba(148, 163, 184, 0.35);
-    }
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: #64748b;
-      flex-shrink: 0;
-    }
-    .pill.online {
-      background: rgba(45, 212, 191, 0.14);
-      color: var(--app-accent);
-      border-color: rgba(94, 234, 212, 0.25);
-    }
-    .pill.online .dot {
-      background: var(--app-accent);
-      box-shadow: 0 0 6px var(--app-accent);
-    }
-
-    /* 2-Page Switcher */
-    .page-tabs {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 5px;
-      background: var(--card-soft);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 3px;
-      margin-bottom: 10px;
-    }
-    .tab-btn {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      border-radius: 7px;
-      padding: 6px 8px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.15s;
-    }
-    .tab-btn:hover { color: var(--text); background: rgba(148, 163, 184, 0.08); }
-    .tab-btn.active {
-      background: linear-gradient(135deg, rgba(20, 184, 166, 0.22), rgba(56, 189, 248, 0.22));
-      border-color: rgba(94, 234, 212, 0.42);
-      color: #f0fdfa;
-    }
-    .tab-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #475569;
-    }
-    .tab-dot.online {
-      background: var(--app-accent);
-      box-shadow: 0 0 5px var(--app-accent);
-    }
-
-    .page { display: none; }
-    .page.active { display: block; }
-
-    /* Shared cards & controls */
-    .status-box, .section {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 11px;
-      margin-bottom: 9px;
-    }
-    .section:last-child { margin-bottom: 0; }
-    .status-title {
-      font-weight: 600;
-      font-size: 12.6px;
-      color: #e0f2fe;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .status-sub {
-      margin-top: 3px;
-      font-size: 11.4px;
-      color: var(--muted);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-    }
-    .status-sub-left {
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .badge {
-      font-size: 10.5px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(56, 189, 248, 0.14);
-      color: #bae6fd;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-    .error-msg {
-      margin-top: 6px;
-      font-size: 11.5px;
-      color: var(--danger);
-      line-height: 1.35;
-      display: none;
-    }
-    .app-hint {
-      margin-top: 6px;
-      font-size: 11.2px;
-      color: #fde68a;
-      line-height: 1.35;
-      display: none;
-    }
-    .matched-info {
-      margin-top: 5px;
-      font-size: 11px;
-      color: #7dd3fc;
-      line-height: 1.35;
-      display: none;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .sync-status-pill {
-      margin-top: 5px;
-      padding: 4px 8px;
-      border-radius: 7px;
-      font-size: 11px;
-      line-height: 1.35;
-      display: none;
-      background: rgba(94, 234, 212, 0.11);
-      border: 1px solid rgba(94, 234, 212, 0.28);
-      color: #99f6e4;
-    }
-    .sync-status-pill.warn {
-      background: rgba(251, 191, 36, 0.11);
-      border-color: rgba(251, 191, 36, 0.34);
-      color: #fde68a;
-    }
-    .cand-meta {
-      font-size: 10.3px;
-      color: var(--muted);
-      flex-shrink: 0;
-      font-variant-numeric: tabular-nums;
-    }
-    .cand-cc-pct {
-      font-size: 10px;
-      padding: 1px 5px;
-      border-radius: 999px;
-      background: rgba(94, 234, 212, 0.14);
-      color: #5eead4;
-      flex-shrink: 0;
-    }
-    .update-banner {
-      background: linear-gradient(135deg, rgba(20, 184, 166, 0.18), rgba(56, 189, 248, 0.16));
-      border: 1px solid rgba(94, 234, 212, 0.45);
-      border-radius: 10px;
-      padding: 9px 11px;
-      margin-bottom: 9px;
-    }
-    .update-banner-title {
-      font-weight: 600;
-      font-size: 12.2px;
-      color: #f0fdfa;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 6px;
-    }
-    .update-banner-notes {
-      margin-top: 5px;
-      font-size: 11px;
-      color: #cbd5e1;
-      line-height: 1.4;
-      white-space: pre-line;
-      max-height: 68px;
-      overflow-y: auto;
-    }
-    .feedback-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 11px;
-      color: var(--muted);
-      margin-bottom: 7px;
-    }
-    .ai-plan-box {
-      margin-top: 6px;
-      padding: 6px 8px;
-      border-radius: 7px;
-      background: rgba(56, 189, 248, 0.08);
-      border: 1px solid rgba(125, 211, 252, 0.22);
-      font-size: 10.9px;
-      color: #cbd5e1;
-      line-height: 1.4;
-      display: none;
-    }
-    .ai-plan-row {
-      margin-bottom: 2px;
-      word-break: break-word;
-    }
-    .ai-plan-row:last-child { margin-bottom: 0; }
-    .ai-plan-lbl { color: #7dd3fc; font-weight: 600; }
-    .inline-select-row {
-      display: flex;
-      gap: 5px;
-      align-items: center;
-    }
-    .inline-select-row select { flex: 1; min-width: 0; }
-    .inline-select-row button { flex: 0 0 auto; white-space: nowrap; }
-    .ok-msg {
-      margin-top: 5px;
-      font-size: 11px;
-      color: #4ade80;
-      line-height: 1.35;
-      display: none;
-    }
-    .text-input {
-      width: 100%;
-      background: #0b1326;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 8px;
-      font-size: 11.8px;
-      outline: none;
-      font-family: inherit;
-    }
-    .text-input:focus { border-color: var(--accent-2); }
-
-    .btn-row {
-      display: flex;
-      gap: 6px;
-      margin-bottom: 8px;
-    }
-    .btn-row:last-child { margin-bottom: 0; }
-    button {
-      flex: 1;
-      border: 1px solid var(--border);
-      background: var(--card);
-      color: var(--text);
-      border-radius: 8px;
-      padding: 7px 9px;
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background 0.15s, border-color 0.15s, opacity 0.15s, transform 0.08s;
-      font-family: inherit;
-    }
-    button:hover:not(:disabled) {
-      background: #182745;
-      border-color: rgba(125, 211, 252, 0.48);
-    }
-    button:active:not(:disabled) { transform: scale(0.98); }
-    button:disabled { opacity: 0.42; cursor: not-allowed; }
-    button.primary {
-      background: linear-gradient(135deg, rgba(20, 184, 166, 0.28), rgba(56, 189, 248, 0.28));
-      border-color: rgba(94, 234, 212, 0.55);
-      color: #ecfeff;
-      font-weight: 600;
-    }
-    button.primary:hover:not(:disabled) {
-      background: linear-gradient(135deg, rgba(20, 184, 166, 0.42), rgba(56, 189, 248, 0.42));
-    }
-    button.active-pill {
-      background: rgba(94, 234, 212, 0.18);
-      border-color: var(--app-accent);
-      color: #f0fdfa;
-      font-weight: 600;
-    }
-    button.danger {
-      color: #fecdd3;
-      border-color: rgba(251, 113, 133, 0.30);
-    }
-    button.compact { padding: 6px 7px; font-size: 11.6px; }
-    button.micro { padding: 5px 6px; font-size: 11.3px; }
-
-    .section-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 8px;
-    }
-    .section-title {
-      font-size: 12px;
-      font-weight: 600;
-      color: #cbd5e1;
-      letter-spacing: 0.15px;
-    }
-    .section-meta {
-      font-size: 11px;
-      color: var(--muted);
-    }
-
-    .field { margin-bottom: 9px; }
-    .field:last-child { margin-bottom: 0; }
-    .label-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 11.5px;
-      color: var(--muted);
-      margin-bottom: 5px;
-    }
-    .val-readout {
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      color: var(--app-accent);
-    }
-    select {
-      width: 100%;
-      background: #0b1326;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 8px;
-      font-size: 12px;
-      outline: none;
-    }
-    select:focus { border-color: var(--accent-2); }
-    input[type="range"] {
-      width: 100%;
-      accent-color: var(--app-accent);
-      margin: 0;
-      cursor: pointer;
-    }
-
-    .toggle {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 4px 0;
-      cursor: pointer;
-      user-select: none;
-      font-size: 12px;
-    }
-    .toggle input {
-      width: 15px;
-      height: 15px;
-      accent-color: var(--app-accent);
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-
-    /* Offset panel */
-    .offset-value {
-      font-size: 15px;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-      color: var(--app-accent);
-      letter-spacing: 0.2px;
-    }
-    .offset-value.neg { color: var(--warn); }
-    .offset-value.zero { color: #cbd5e1; }
-    .offset-btns {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 4px;
-      margin-bottom: 6px;
-    }
-    .offset-btns.wide {
-      grid-template-columns: repeat(4, 1fr);
-      margin-bottom: 6px;
-    }
-    .offset-btns button {
-      padding: 5px 2px;
-      font-size: 11.1px;
-      font-variant-numeric: tabular-nums;
-      background: #0d172c;
-    }
-    .offset-btns button.reset-btn {
-      font-weight: 600;
-      color: #cbd5e1;
-    }
-
-    /* Remix / Tap-Sync panel */
-    .remix-panel {
-      border-color: rgba(94, 234, 212, 0.24);
-    }
-    .remix-panel.highlighted {
-      border-color: rgba(251, 191, 36, 0.58);
-      box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.16) inset;
-    }
-    .remix-badge {
-      font-size: 10.3px;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(251, 191, 36, 0.16);
-      color: #fde68a;
-      white-space: nowrap;
-    }
-    .remix-rate-btns {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 4px;
-      margin-bottom: 7px;
-    }
-    .remix-rate-btns button {
-      padding: 5px 3px;
-      font-size: 11px;
-      background: #0d172c;
-    }
-    .sync-search {
-      width: 100%;
-      background: #0b1326;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 5px 8px;
-      font-size: 11.4px;
-      outline: none;
-      margin-bottom: 6px;
-    }
-    .sync-search:focus { border-color: var(--accent-2); }
-    .sync-line-list {
-      max-height: 138px;
-      overflow-y: auto;
-      background: #091122;
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      border-radius: 7px;
-      padding: 3px;
-      margin-bottom: 7px;
-      scrollbar-width: thin;
-    }
-    .sync-line-item {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      width: 100%;
-      text-align: left;
-      padding: 4px 6px;
-      border: 1px solid transparent;
-      border-radius: 5px;
-      background: transparent;
-      color: #cbd5e1;
-      font-size: 11.2px;
-      cursor: pointer;
-    }
-    .sync-line-item:hover {
-      background: rgba(56, 189, 248, 0.14);
-      border-color: rgba(125, 211, 252, 0.35);
-      color: #ffffff;
-    }
-    .sync-line-item.active {
-      background: rgba(94, 234, 212, 0.16);
-      border-color: rgba(94, 234, 212, 0.45);
-      color: #f0fdfa;
-      font-weight: 600;
-    }
-    .sync-line-ts {
-      font-size: 10.2px;
-      color: var(--muted);
-      font-variant-numeric: tabular-nums;
-      flex-shrink: 0;
-    }
-    .sync-line-txt {
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    /* Color swatches */
-    .color-row {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      flex-wrap: wrap;
-    }
-    .swatch {
-      width: 24px;
-      height: 24px;
-      border-radius: 999px;
-      border: 2px solid rgba(255, 255, 255, 0.16);
-      padding: 0;
-      flex: 0 0 auto;
-      cursor: pointer;
-      position: relative;
-      transition: transform 0.12s, box-shadow 0.15s, border-color 0.15s;
-    }
-    .swatch:hover { transform: scale(1.12); border-color: rgba(255, 255, 255, 0.7); }
-    .swatch.selected {
-      border-color: #ffffff;
-      box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--app-accent);
-      transform: scale(1.06);
-    }
-    .color-picker-wrap {
-      position: relative;
-      width: 24px;
-      height: 24px;
-      border-radius: 999px;
-      background: conic-gradient(#f43f5e, #f59e0b, #22c55e, #38bdf8, #a855f7, #f43f5e);
-      border: 2px solid rgba(255, 255, 255, 0.35);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      flex: 0 0 auto;
-      overflow: hidden;
-      transition: transform 0.12s, box-shadow 0.15s;
-    }
-    .color-picker-wrap:hover { transform: scale(1.12); }
-    .color-picker-wrap.selected {
-      border-color: #ffffff;
-      box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--app-accent);
-    }
-    .color-picker-wrap input[type="color"] {
-      position: absolute;
-      inset: -6px;
-      width: 36px;
-      height: 36px;
-      opacity: 0;
-      cursor: pointer;
-      border: none;
-      padding: 0;
-    }
-    .color-picker-plus {
-      font-size: 12px;
-      font-weight: 700;
-      color: #0b1120;
-      text-shadow: 0 0 3px rgba(255, 255, 255, 0.9);
-      pointer-events: none;
-    }
-
-    /* Segmented mode & corner buttons */
-    .seg-3 {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 5px;
-    }
-    .seg-4 {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 5px;
-    }
-    .quick-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 6px;
-      margin-top: 8px;
-    }
-
-    /* Collapsible details */
-    details.acc {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      margin-bottom: 8px;
-      overflow: hidden;
-    }
-    details.acc:last-child { margin-bottom: 0; }
-    details.acc > summary {
-      list-style: none;
-      padding: 9px 11px;
-      font-size: 12px;
-      font-weight: 600;
-      color: #cbd5e1;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      user-select: none;
-    }
-    details.acc > summary::-webkit-details-marker { display: none; }
-    details.acc > summary::after {
-      content: "▾";
-      font-size: 11px;
-      color: var(--muted);
-      transition: transform 0.15s;
-    }
-    details.acc[open] > summary::after { transform: rotate(180deg); }
-    .acc-body {
-      padding: 2px 11px 10px;
-      border-top: 1px solid rgba(148, 163, 184, 0.12);
-    }
-
-    /* Offline panel */
-    .offline-card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 18px 14px;
-      text-align: center;
-    }
-    .offline-icon {
-      font-size: 26px;
-      margin-bottom: 6px;
-    }
-    .offline-title {
-      font-weight: 600;
-      font-size: 13.2px;
-      color: #e2e8f0;
-      margin-bottom: 5px;
-    }
-    .offline-desc {
-      font-size: 11.6px;
-      color: var(--muted);
-      line-height: 1.45;
-      margin-bottom: 12px;
-    }
-
-    .hint {
-      margin-top: 8px;
-      font-size: 11px;
-      color: var(--muted);
-      line-height: 1.4;
-      text-align: center;
-    }
-    .voice-warn {
-      margin-top: 6px;
-      font-size: 11px;
-      color: #fde68a;
-      line-height: 1.35;
-      display: none;
-    }
-    .hidden { display: none !important; }
-  </style>
+  <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="header">
-    <div class="brand">
-      <img src="icons/icon32.png" alt="Float Lyric" />
-      <span>Float Lyric</span>
-    </div>
-    <button id="bridgePill" class="pill" title="Bấm để mở trang Chỉnh App hoặc thử kết nối lại">
-      <span class="dot"></span>
-      <span id="bridgeText">Đang kiểm tra</span>
-    </button>
-  </div>
+  <!-- Crisp Lucide-style SVG Icon Sprite -->
+  <svg class="hidden" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="ic-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+      <symbol id="ic-palette" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5-4.5-8.6-10-8.6Z"/></symbol>
+      <symbol id="ic-book" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></symbol>
+      <symbol id="ic-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></symbol>
+      <symbol id="ic-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="ic-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="ic-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+      <symbol id="ic-unlock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/></symbol>
+      <symbol id="ic-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="ic-eye-off" viewBox="0 0 24 24"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.1 9.1 0 0 1 12 4c6.5 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="2" y1="2" x2="22" y2="22"/></symbol>
+      <symbol id="ic-sparkles" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></symbol>
+      <symbol id="ic-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></symbol>
+      <symbol id="ic-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></symbol>
+      <symbol id="ic-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></symbol>
+      <symbol id="ic-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></symbol>
+      <symbol id="ic-layers" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></symbol>
+      <symbol id="ic-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
+      <symbol id="ic-list" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></symbol>
+      <symbol id="ic-bot" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="3"/><path d="M12 8V4H9"/><circle cx="9" cy="14" r="1" fill="currentColor"/><circle cx="15" cy="14" r="1" fill="currentColor"/></symbol>
+      <symbol id="ic-scroll" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="17" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/></symbol>
+      <symbol id="ic-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/></symbol>
+      <symbol id="ic-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/></symbol>
+      <symbol id="ic-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></symbol>
+      <symbol id="ic-bug" viewBox="0 0 24 24"><rect x="8" y="6" width="8" height="14" rx="4"/><path d="m19 7-3 2"/><path d="m5 7 3 2"/><path d="m19 19-3-2"/><path d="m5 19 3-2"/><path d="M20 13h-4"/><path d="M4 13h4"/><path d="m10 4 1 2"/><path d="m14 4-1 2"/></symbol>
+      <symbol id="ic-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+      <symbol id="ic-trash" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+      <symbol id="ic-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></symbol>
+      <symbol id="ic-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
+      <symbol id="ic-prev" viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20" fill="currentColor" stroke="none"/><line x1="5" y1="19" x2="5" y2="5"/></symbol>
+      <symbol id="ic-next" viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"/><line x1="19" y1="5" x2="19" y2="19"/></symbol>
+      <symbol id="ic-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="ic-fast-fwd" viewBox="0 0 24 24"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></symbol>
+      <symbol id="ic-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></symbol>
+    </defs>
+  </svg>
 
-  <!-- 2-Page Navigation -->
-  <div class="page-tabs" role="tablist">
-    <button id="tabReader" class="tab-btn active" role="tab" aria-selected="true">
-      <span>📖 Đọc trang</span>
-    </button>
-    <button id="tabApp" class="tab-btn" role="tab" aria-selected="false">
-      <span id="tabAppDot" class="tab-dot"></span>
-      <span>🎛️ Chỉnh App</span>
-    </button>
-  </div>
-
-  <!-- ==================== PAGE 1: WEB STORY TTS READER ==================== -->
-  <div id="pageReader" class="page active">
-    <div class="status-box">
-      <div id="statusTitle" class="status-title">Sẵn sàng đọc trang hiện tại</div>
-      <div class="status-sub">
-        <span id="statusSite" class="status-sub-left">Mở trang truyện hoặc báo rồi bấm Đọc</span>
-        <span id="statusProgress"></span>
+  <!-- ==================== PINNED HEADER & 4-TAB NAVIGATION ==================== -->
+  <header class="topbar-wrap">
+    <div class="header">
+      <div class="brand">
+        <img src="icons/icon32.png" alt="Float Lyric" />
+        <span class="brand-name">Float Lyric</span>
       </div>
-      <div id="errorMsg" class="error-msg"></div>
+      <button id="bridgePill" class="pill" title="Bấm để kiểm tra lại kết nối hoặc mở điều khiển App">
+        <span class="dot"></span>
+        <span id="bridgeText">Đang kiểm tra</span>
+      </button>
     </div>
 
-    <div class="btn-row">
-      <button id="btnPlayPause" class="primary">▶ Đọc trang này</button>
-      <button id="btnNextChapter">⏩ Đọc chương sau</button>
-    </div>
+    <nav class="nav-tabs" role="tablist" aria-label="Điều hướng chính">
+      <button id="tabMusic" class="tab-btn active" role="tab" aria-selected="true" data-page="music">
+        <svg class="ic ic-sm"><use href="#ic-music" /></svg>
+        <span>Nhạc</span>
+        <span id="tabMusicDot" class="tab-dot"></span>
+      </button>
+      <button id="tabStyle" class="tab-btn" role="tab" aria-selected="false" data-page="style">
+        <svg class="ic ic-sm"><use href="#ic-palette" /></svg>
+        <span>Giao diện</span>
+      </button>
+      <button id="tabReader" class="tab-btn" role="tab" aria-selected="false" data-page="reader">
+        <svg class="ic ic-sm"><use href="#ic-book" /></svg>
+        <span>Đọc trang</span>
+        <span id="tabReaderDot" class="tab-dot"></span>
+      </button>
+      <button id="tabSettings" class="tab-btn" role="tab" aria-selected="false" data-page="settings">
+        <svg class="ic ic-sm"><use href="#ic-settings" /></svg>
+        <span>Cài đặt</span>
+        <span id="tabSettingsDot" class="tab-dot"></span>
+      </button>
+    </nav>
+  </header>
 
-    <div class="btn-row">
-      <button id="btnPrev" class="compact" disabled>⏮ Câu trước</button>
-      <button id="btnNext" class="compact" disabled>⏭ Câu sau</button>
-      <button id="btnStop" class="compact danger">⏹ Dừng &amp; Xóa khung</button>
-    </div>
-
-    <div class="section">
-      <div class="field">
-        <div class="label-row">
-          <span>Giọng đọc (chrome.tts)</span>
-        </div>
-        <select id="voiceSelect">
-          <option value="">Tự động theo ngôn ngữ trang</option>
-        </select>
-        <div id="voiceWarn" class="voice-warn">
-          Chưa thấy giọng Tiếng Việt trên Windows. Cài miễn phí tại: Settings → Time &amp; language → Language → Tiếng Việt → Text-to-speech (hoặc dùng Edge để có giọng HoaiMy/NamMinh).
-        </div>
+  <!-- ==================== SCROLLABLE VIEWPORT ==================== -->
+  <main class="content-scroll">
+    <!-- Auto-Update / Post-Update Extension Reload Banner -->
+    <div id="updateBanner" class="update-banner hidden">
+      <div class="update-banner-head">
+        <span id="updateBannerTitle">Có bản cập nhật mới</span>
+        <span id="updateBannerTag" class="badge badge-accent"></span>
       </div>
-
-      <div class="field">
-        <div class="label-row">
-          <span>Tốc độ đọc</span>
-          <strong id="rateLabel" class="val-readout">1.1x</strong>
-        </div>
-        <input id="rateRange" type="range" min="0.7" max="2.2" step="0.1" value="1.1" />
-      </div>
-
-      <div class="field" style="padding-top:3px;border-top:1px solid rgba(148,163,184,0.12);">
-        <label class="toggle">
-          <span>Tô khung đoạn đang đọc trên web</span>
-          <input id="chkHighlightPage" type="checkbox" checked />
-        </label>
-        <label class="toggle">
-          <span>Mở Read Mode sạch (ẩn quảng cáo)</span>
-          <input id="chkReadMode" type="checkbox" />
-        </label>
-        <label class="toggle">
-          <span>Tự động đọc chương sau</span>
-          <input id="chkAutoNext" type="checkbox" />
-        </label>
+      <div id="updateBannerNotes" class="update-banner-notes hidden"></div>
+      <div class="btn-row">
+        <button id="btnInstallUpdate" class="btn btn-sm btn-primary">
+          <svg class="ic ic-sm"><use href="#ic-download" /></svg>
+          <span id="btnInstallUpdateLabel">Cập nhật 1-click</span>
+        </button>
+        <button id="btnReloadExt" class="btn btn-sm btn-primary hidden">
+          <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
+          <span>Nạp lại Extension</span>
+        </button>
+        <button id="btnOpenRelease" class="btn btn-sm btn-auto">Chi tiết</button>
       </div>
     </div>
 
-    <div class="hint">
-      Phím tắt: <strong>Alt+Shift+R</strong> · Chuột phải đoạn chữ để đọc từ đó
-    </div>
-  </div>
-
-  <!-- ==================== PAGE 2: DESKTOP APP CONTROLS ==================== -->
-  <div id="pageApp" class="page">
-    <!-- Offline fallback -->
-    <div id="appOfflineView" class="offline-card">
-      <div class="offline-icon">🔌</div>
+    <!-- Shared Desktop Offline View (shown on Nhạc / Giao diện / Cài đặt when App is closed) -->
+    <div id="appOfflineView" class="offline-card hidden">
+      <div class="offline-icon-wrap">
+        <svg class="ic ic-lg"><use href="#ic-plug" /></svg>
+      </div>
       <div id="appOfflineTitle" class="offline-title">Chưa kết nối với Float Lyric Desktop</div>
       <div id="appOfflineDesc" class="offline-desc">
-        Hãy mở ứng dụng <strong>float-lyric.exe</strong> trên Windows để chỉnh trực tiếp bù trễ lời, màu sắc, cỡ chữ và các thông số khác ngay tại đây.
+        Hãy mở ứng dụng <strong>float-lyric.exe</strong> trên Windows để điều khiển lời nhạc, màu sắc và cài đặt ngay tại đây.
       </div>
-      <button id="btnRetryApp" class="primary">↻ Thử kết nối lại</button>
+      <button id="btnRetryApp" class="btn btn-primary" style="width:100%;">
+        <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
+        <span>Thử kết nối lại</span>
+      </button>
     </div>
 
-    <!-- Connected control panel -->
-    <div id="appOnlineView" class="hidden">
-      <!-- 0. Auto-Update & Post-Update Extension Reload Banner -->
-      <div id="updateBanner" class="update-banner hidden">
-        <div class="update-banner-title">
-          <span id="updateBannerTitle">⬆ Có bản cập nhật mới</span>
-          <span id="updateBannerTag" class="badge"></span>
-        </div>
-        <div id="updateBannerNotes" class="update-banner-notes hidden"></div>
-        <div class="btn-row" style="margin-top:7px;">
-          <button id="btnInstallUpdate" class="micro primary">⬇ Cập nhật 1-click</button>
-          <button id="btnReloadExt" class="micro primary hidden">↻ Nạp lại Extension</button>
-          <button id="btnOpenRelease" class="micro" style="flex:0 0 auto;">Chi tiết</button>
-        </div>
-      </div>
-
-      <!-- 1. Now Playing & Quick Actions -->
-      <div class="status-box">
-        <div id="appTrackTitle" class="status-title">Đang chờ nhạc...</div>
-        <div class="status-sub">
-          <span id="appTrackArtist" class="status-sub-left">Mở YouTube, Spotify hoặc bấm Chạy thử</span>
+    <!-- ==================== TAB 1: NHẠC & ĐỒNG BỘ ==================== -->
+    <section id="pageMusic" class="page" data-requires-app="true">
+      <!-- Hero Now Playing + 4 Quick Controls -->
+      <div class="card card-hero">
+        <div class="track-head">
+          <div class="track-meta">
+            <div id="appTrackTitle" class="track-title">Đang chờ nhạc...</div>
+            <div id="appTrackArtist" class="track-artist">Mở YouTube, Spotify hoặc bấm Chạy thử</div>
+          </div>
           <span id="appSourceBadge" class="badge">SMTC</span>
         </div>
-        <div id="appMatchedInfo" class="matched-info"></div>
-        <div id="appSyncStatus" class="sync-status-pill"></div>
-        <div id="appAiPlanBox" class="ai-plan-box"></div>
-        <div id="appLyricHint" class="app-hint"></div>
-        <div class="quick-grid">
-          <button id="btnAppLock" class="compact">🔓 Khóa khung</button>
-          <button id="btnAppVisible" class="compact">👁 Đang hiện</button>
-          <button id="btnAppPlayPause" class="compact">⏯ Phát / Dừng</button>
-          <button id="btnAppShowcase" class="compact">✨ Chạy thử</button>
+
+        <div class="meta-stack">
+          <div id="appMatchedInfo" class="matched-info"></div>
+          <div id="appSyncStatus" class="sync-status-pill"></div>
+          <div id="appAiPlanBox" class="ai-plan-box"></div>
+          <div id="appLyricHint" class="app-hint"></div>
+        </div>
+
+        <div class="quick-dock">
+          <button id="btnAppPlayPause" class="dock-btn" title="Phát hoặc tạm dừng nhạc">
+            <svg class="ic"><use id="icPlayPauseUse" href="#ic-play" /></svg>
+            <span id="btnAppPlayPauseLabel">Phát nhạc</span>
+          </button>
+          <button id="btnAppLock" class="dock-btn" title="Khóa xuyên chuột & ẩn viền (Ctrl+Alt+L)">
+            <svg class="ic"><use id="icLockUse" href="#ic-unlock" /></svg>
+            <span id="btnAppLockLabel">Mở khóa</span>
+          </button>
+          <button id="btnAppVisible" class="dock-btn" title="Ẩn hoặc hiện khung lời (Ctrl+Alt+H)">
+            <svg class="ic"><use id="icVisibleUse" href="#ic-eye" /></svg>
+            <span id="btnAppVisibleLabel">Đang hiện</span>
+          </button>
+          <button id="btnAppShowcase" class="dock-btn" title="Chạy thử mẫu hiệu ứng lời nhạc">
+            <svg class="ic"><use href="#ic-sparkles" /></svg>
+            <span id="btnAppShowcaseLabel">Chạy thử</span>
+          </button>
         </div>
       </div>
 
-      <!-- 1.5. Fix Song Title / Manual Search & AI Trigger -->
-      <details id="fixTitleDetails" class="acc">
-        <summary>
-          <span>🔍 Sửa tên bài / Tìm bằng AI</span>
-          <span id="fixTitleBadge" class="badge hidden">Đã sửa tay</span>
-        </summary>
-        <div class="acc-body" style="padding-top:8px;">
-          <div class="field">
-            <input id="inpFixTitle" class="text-input" type="text" placeholder="Tên bài hát chuẩn (VD: 你的答案 hoặc Nơi Này Có Anh)" />
+      <!-- Sync Offset Control -->
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title-wrap">
+            <svg class="ic ic-sm" style="color:var(--app-accent);"><use href="#ic-clock" /></svg>
+            <div>
+              <div class="card-title">Bù trễ lời</div>
+              <div class="card-sub">+ sớm hơn · − lùi lại</div>
+            </div>
           </div>
-          <div class="field">
-            <input id="inpFixArtist" class="text-input" type="text" placeholder="Ca sĩ (tùy chọn — để trống nếu không chắc)" />
-          </div>
-          <div class="btn-row">
-            <button id="btnFixSearch" class="micro primary">🔎 Tìm &amp; Lưu</button>
-            <button id="btnAiIdentify" class="micro" title="Dùng AI phân tích tiêu đề + mô tả + keywords để chọn đúng tên gốc & nguồn lời">🤖 Dùng AI</button>
-            <button id="btnFixClear" class="micro danger hidden">↺ Mặc định</button>
+          <div class="offset-readout">
+            <span id="appOffsetValue" class="offset-value zero">0.00s</span>
           </div>
         </div>
-      </details>
 
-      <!-- 1.6. Multi-Provider 1-Click Candidate Switcher -->
-      <details id="candidateDetails" class="acc hidden">
-        <summary>
-          <span>📚 Đổi bản lời khác</span>
-          <span id="candidateCountBadge" class="badge">0 nguồn</span>
-        </summary>
-        <div class="acc-body" style="padding-top:8px;">
-          <div class="hint" style="margin:0 0 6px;text-align:left;">
-            Nếu bài có nhiều bản cover/MV hoặc lời chưa đúng ý, bấm 1 click để đổi nguồn khác:
-          </div>
-          <div id="candidateList" class="sync-line-list" style="margin-bottom:0;"></div>
-        </div>
-      </details>
-
-      <!-- 2. Sync Offset (Tăng sớm / Giảm lại · ±60s cho Intro MV / DJ) -->
-      <div class="section">
-        <div class="section-head">
-          <div>
-            <div class="section-title">⏱️ Bù trễ lời (±60s)</div>
-            <div class="section-meta">＋ sớm hơn · − lùi lại</div>
-          </div>
-          <div id="appOffsetValue" class="offset-value zero">0.00s</div>
+        <input id="appOffsetRange" type="range" min="-30000" max="30000" step="100" value="0" />
+        <div class="slider-ticks">
+          <span>−30s</span>
+          <span>0s</span>
+          <span>+30s</span>
         </div>
 
-        <div class="offset-btns wide">
-          <button id="btnOffM5000" title="Lùi lời 5 giây (Intro MV / DJ)">−5s</button>
-          <button id="btnOffM1000" title="Lùi lời 1 giây">−1s</button>
-          <button id="btnOffP1000" title="Sớm lời 1 giây">+1s</button>
-          <button id="btnOffP5000" title="Sớm lời 5 giây">+5s</button>
-        </div>
-
-        <div class="offset-btns">
+        <div class="seg-bar">
           <button id="btnOffM500" title="Lùi lời 0.5 giây">−0.5s</button>
           <button id="btnOffM100" title="Lùi lời 0.1 giây">−0.1s</button>
           <button id="btnOffReset" class="reset-btn" title="Đặt về 0.00s">0.00s</button>
@@ -886,78 +188,194 @@
           <button id="btnOffP500" title="Sớm lời 0.5 giây">+0.5s</button>
         </div>
 
-        <input id="appOffsetRange" type="range" min="-30000" max="30000" step="100" value="0" />
+        <div class="seg-bar coarse">
+          <button id="btnOffM5000" title="Lùi lời 5 giây (Intro MV / DJ)">−5s</button>
+          <button id="btnOffM1000" title="Lùi lời 1 giây">−1s</button>
+          <button id="btnOffP1000" title="Sớm lời 1 giây">+1s</button>
+          <button id="btnOffP5000" title="Sớm lời 5 giây">+5s</button>
+        </div>
 
-        <div class="btn-row" style="margin-top:8px;">
-          <button id="btnAppResyncCc" class="micro primary" title="Dùng YouTube CC / Auto-ASR để tự tính lại offset, tốc độ và các đoạn cắt MV">🎯 Tự căn giờ (CC)</button>
-          <button id="btnAppRefetch" class="micro">↻ Tìm lại lời</button>
-          <button id="btnAppClearOverride" class="micro danger hidden">✕ Xóa .lrc đã gán</button>
+        <div class="btn-row">
+          <button id="btnAppResyncCc" class="btn btn-sm btn-primary" title="Dùng YouTube CC / Auto-ASR để tự tính lại offset, tốc độ và các đoạn cắt MV">
+            <svg class="ic ic-sm"><use href="#ic-target" /></svg>
+            <span>Tự căn CC</span>
+          </button>
+          <button id="btnAppRefetch" class="btn btn-sm">
+            <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
+            <span>Tìm lại lời</span>
+          </button>
+          <button id="btnAppClearOverride" class="btn btn-sm btn-danger btn-auto hidden" title="Xóa file .lrc đã gán cho bài này">
+            <svg class="ic ic-sm"><use href="#ic-trash" /></svg>
+            <span>Xóa .lrc</span>
+          </button>
         </div>
       </div>
 
-      <!-- 2.5. Remix / Speed Up / Tap-Sync 2 điểm & Nhảy DJ Drop -->
-      <details id="remixDetails" class="acc remix-panel">
-        <summary>
-          <span>🎛️ Đồng bộ Remix / Speed Up</span>
-          <span id="remixStatusBadge" class="remix-badge hidden">Remix</span>
-        </summary>
-        <div class="acc-body" style="padding-top:8px;">
-          <div class="field">
-            <div class="label-row">
-              <span>Tốc độ lời (Speed Up / Slowed)</span>
-              <strong id="appLyricRateLabel" class="val-readout">1.00x</strong>
+      <!-- Unified Contextual Lyric & Sync Tools Accordion -->
+      <div class="acc-stack">
+        <!-- YouTube Description Tracklist (Auto-shown for Mix / Nonstop / Long Videos) -->
+        <details id="ytTracklistDetails" class="acc-item hidden">
+          <summary>
+            <span class="acc-sum-left">
+              <svg class="ic ic-sm"><use href="#ic-list" /></svg>
+              <span id="ytTracklistTitle">List nhạc trong mô tả</span>
+            </span>
+            <span class="acc-sum-right">
+              <span id="ytTracklistBadge" class="badge badge-warn">0 bài</span>
+              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
+            </span>
+          </summary>
+          <div class="acc-body">
+            <div class="label-row" style="margin-bottom:7px;">
+              <span id="ytTracklistHint">Bấm bài đang phát để tìm &amp; khớp lời ngay</span>
+              <div style="display:flex;gap:4px;flex-shrink:0;">
+                <button id="btnYtAiTracklist" class="btn btn-xs hidden" title="Nhờ AI tách danh sách bài + mốc giờ từ mô tả video dài">
+                  <svg class="ic ic-sm"><use href="#ic-bot" /></svg>
+                  <span id="btnYtAiTracklistLabel">AI tách list</span>
+                </button>
+                <button id="btnYtTracklistAuto" class="btn btn-xs hidden">Tự động</button>
+              </div>
             </div>
-            <div class="remix-rate-btns">
-              <button class="rate-preset" data-rate="0.85">0.85x Slow</button>
-              <button class="rate-preset" data-rate="1.00">1.00x Chuẩn</button>
-              <button class="rate-preset" data-rate="1.20">1.20x Fast</button>
-              <button class="rate-preset" data-rate="1.25">1.25x NC</button>
-            </div>
-            <input id="appLyricRateRange" type="range" min="0.70" max="1.50" step="0.01" value="1.00" />
+            <div id="ytTracklistError" class="error-msg" style="margin-top:0;margin-bottom:6px;"></div>
+            <div id="ytTracklistList" class="sync-line-list"></div>
           </div>
+        </details>
 
-          <div class="field" style="padding-top:6px;border-top:1px solid rgba(148,163,184,0.12);">
-            <div class="label-row">
-              <span>Tap-Sync / Bấm câu đang hát để neo</span>
-              <strong id="remixAnchorsLabel" class="val-readout">0 neo</strong>
+        <!-- Multi-Provider Candidate Switcher (Shown when 2+ candidates found) -->
+        <details id="candidateDetails" class="acc-item hidden">
+          <summary>
+            <span class="acc-sum-left">
+              <svg class="ic ic-sm"><use href="#ic-layers" /></svg>
+              <span>Đổi bản lời khác</span>
+            </span>
+            <span class="acc-sum-right">
+              <span id="candidateCountBadge" class="badge">0 bản</span>
+              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
+            </span>
+          </summary>
+          <div class="acc-body">
+            <div class="hint-note" style="margin-top:0;margin-bottom:6px;">
+              Chọn nhanh bản lời từ nguồn khác nếu bản hiện tại chưa khớp ý:
             </div>
-            <div class="btn-row" style="margin-bottom:6px;">
-              <button id="btnTapSyncFirst" class="micro primary" title="Bấm khi ca sĩ bắt đầu hát câu đầu tiên (Ctrl+Alt+T)">🎯 Neo câu đầu</button>
-              <button id="btnSaveWarpedLrc" class="micro" title="Lưu kết quả căn chỉnh thành file .lrc cố định">💾 Lưu .lrc</button>
-              <button id="btnResetTimeMap" class="micro danger" title="Xóa hết điểm neo & đưa tốc độ về 1.00x">↺ Đặt lại</button>
+            <div id="candidateList" class="sync-line-list"></div>
+          </div>
+        </details>
+
+        <!-- Fix Song Title / Manual Search & AI Trigger -->
+        <details id="fixTitleDetails" class="acc-item">
+          <summary>
+            <span class="acc-sum-left">
+              <svg class="ic ic-sm"><use href="#ic-search" /></svg>
+              <span>Sửa tên bài / Tìm bằng AI</span>
+            </span>
+            <span class="acc-sum-right">
+              <span id="fixTitleBadge" class="badge badge-accent hidden">Đã sửa tay</span>
+              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
+            </span>
+          </summary>
+          <div class="acc-body">
+            <div class="field">
+              <input id="inpFixTitle" class="text-input" type="text" placeholder="Tên bài hát chuẩn (VD: 你的答案 hoặc Nơi Này Có Anh)" />
             </div>
-            <input id="syncLineFilter" class="sync-search" type="text" placeholder="Lọc nhanh lời bài hát rồi bấm câu đang hát..." />
-            <div id="syncLineList" class="sync-line-list">
-              <div class="hint" style="margin:6px 0;">Chưa có câu lời nào để neo</div>
+            <div class="field">
+              <input id="inpFixArtist" class="text-input" type="text" placeholder="Ca sĩ (tùy chọn — để trống nếu không chắc)" />
             </div>
+            <div class="btn-row">
+              <button id="btnFixSearch" class="btn btn-sm btn-primary">
+                <svg class="ic ic-sm"><use href="#ic-search" /></svg>
+                <span>Tìm &amp; Lưu</span>
+              </button>
+              <button id="btnAiIdentify" class="btn btn-sm" title="Dùng AI phân tích tiêu đề + mô tả + keywords để chọn đúng tên gốc & nguồn lời">
+                <svg class="ic ic-sm"><use href="#ic-bot" /></svg>
+                <span id="btnAiIdentifyLabel">Dùng AI</span>
+              </button>
+              <button id="btnFixClear" class="btn btn-sm btn-danger btn-auto hidden" title="Khôi phục tên mặc định">Mặc định</button>
+            </div>
+          </div>
+        </details>
+
+        <!-- Remix / Speed Up / Tap-Sync -->
+        <details id="remixDetails" class="acc-item">
+          <summary>
+            <span class="acc-sum-left">
+              <svg class="ic ic-sm"><use href="#ic-sliders" /></svg>
+              <span>Đồng bộ Remix / Speed Up</span>
+            </span>
+            <span class="acc-sum-right">
+              <span id="remixStatusBadge" class="badge badge-warn hidden">Remix</span>
+              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
+            </span>
+          </summary>
+          <div class="acc-body">
+            <div class="field">
+              <div class="label-row">
+                <span>Tốc độ lời (Speed Up / Slowed)</span>
+                <strong id="appLyricRateLabel" class="val-readout">1.00x</strong>
+              </div>
+              <div class="seg-bar" style="margin-bottom:6px;">
+                <button class="rate-preset" data-rate="0.85">0.85x</button>
+                <button class="rate-preset" data-rate="1.00">1.00x</button>
+                <button class="rate-preset" data-rate="1.20">1.20x</button>
+                <button class="rate-preset" data-rate="1.25">1.25x</button>
+              </div>
+              <input id="appLyricRateRange" type="range" min="0.70" max="1.50" step="0.01" value="1.00" />
+            </div>
+
+            <div class="divider-soft"></div>
+
+            <div class="field">
+              <div class="label-row">
+                <span>Tap-Sync · Bấm câu đang hát để neo</span>
+                <strong id="remixAnchorsLabel" class="val-readout">0 neo</strong>
+              </div>
+              <div class="btn-row" style="margin-top:0;margin-bottom:7px;">
+                <button id="btnTapSyncFirst" class="btn btn-sm btn-primary" title="Bấm khi ca sĩ bắt đầu hát câu đầu tiên (Ctrl+Alt+T)">
+                  <svg class="ic ic-sm"><use href="#ic-target" /></svg>
+                  <span>Neo câu đầu</span>
+                </button>
+                <button id="btnSaveWarpedLrc" class="btn btn-sm" title="Lưu kết quả căn chỉnh thành file .lrc cố định">
+                  <svg class="ic ic-sm"><use href="#ic-save" /></svg>
+                  <span>Lưu .lrc</span>
+                </button>
+                <button id="btnResetTimeMap" class="btn btn-sm btn-danger btn-auto" title="Xóa hết điểm neo & đưa tốc độ về 1.00x">Đặt lại</button>
+              </div>
+              <input id="syncLineFilter" class="text-input" style="margin-bottom:6px;" type="text" placeholder="Lọc nhanh lời bài hát rồi bấm câu đang hát..." />
+              <div id="syncLineList" class="sync-line-list">
+                <div class="hint-note" style="text-align:center;margin:8px 0;">Chưa có câu lời nào để neo</div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: GIAO DIỆN LỜI NHẠC ==================== -->
+    <section id="pageStyle" class="page" data-requires-app="true">
+      <!-- Display Mode & Accent Color -->
+      <div class="card">
+        <div class="field">
+          <div class="label-row"><span>Kiểu hiển thị lời</span></div>
+          <div class="mode-grid">
+            <button class="mode-card mode-btn" data-mode="kinetic_burst">
+              <svg class="ic"><use href="#ic-sparkles" /></svg>
+              <span>Bắn chữ</span>
+            </button>
+            <button class="mode-card mode-btn" data-mode="soft_scroll">
+              <svg class="ic"><use href="#ic-scroll" /></svg>
+              <span>Cuộn 3 dòng</span>
+            </button>
+            <button class="mode-card mode-btn" data-mode="karaoke_line">
+              <svg class="ic"><use href="#ic-mic" /></svg>
+              <span>Karaoke</span>
+            </button>
           </div>
         </div>
-      </details>
 
-      <!-- 2.6. YouTube Description Tracklist (Auto for Nonstop/Mix & 1-click picker for untimed lists) -->
-      <details id="ytTracklistDetails" class="acc remix-panel hidden">
-        <summary>
-          <span id="ytTracklistTitle">🎵 List nhạc trong mô tả</span>
-          <span id="ytTracklistBadge" class="remix-badge">0 bài</span>
-        </summary>
-        <div class="acc-body" style="padding-top:8px;">
-          <div class="label-row" style="margin-bottom:6px;gap:6px;">
-            <span id="ytTracklistHint">Bấm bài đang phát để tìm &amp; khớp lời ngay</span>
-            <div style="display:flex;gap:4px;flex-shrink:0;">
-              <button id="btnYtAiTracklist" class="micro hidden" style="flex:0 0 auto;padding:3px 7px;" title="Nhờ AI tách danh sách bài + mốc giờ + nguồn lời từ mô tả video dài">🤖 AI tách list</button>
-              <button id="btnYtTracklistAuto" class="micro hidden" style="flex:0 0 auto;padding:3px 7px;">↺ Tự động</button>
-            </div>
-          </div>
-          <div id="ytTracklistError" class="error-msg" style="margin-bottom:6px;"></div>
-          <div id="ytTracklistList" class="sync-line-list"></div>
-        </div>
-      </details>
+        <div class="divider-soft"></div>
 
-      <!-- 3. Color & Appearance -->
-      <div class="section">
         <div class="field">
           <div class="label-row">
-            <span>🎨 Màu ánh sáng</span>
+            <span>Màu ánh sáng</span>
             <strong id="appColorHex" class="val-readout">#5EEAD4</strong>
           </div>
           <div class="color-row">
@@ -975,16 +393,10 @@
             </label>
           </div>
         </div>
+      </div>
 
-        <div class="field">
-          <div class="label-row"><span>Kiểu hiển thị lời</span></div>
-          <div class="seg-3">
-            <button class="micro mode-btn" data-mode="kinetic_burst">✨ Bắn chữ</button>
-            <button class="micro mode-btn" data-mode="soft_scroll">📜 Cuộn 3 dòng</button>
-            <button class="micro mode-btn" data-mode="karaoke_line">🎤 Karaoke</button>
-          </div>
-        </div>
-
+      <!-- Typography, Motion & Screen Position -->
+      <div class="card">
         <div class="field">
           <div class="label-row">
             <span>Cỡ chữ lời nhạc</span>
@@ -1009,123 +421,324 @@
           <input id="appBgRange" type="range" min="0" max="0.70" step="0.02" value="0" />
         </div>
 
+        <div class="divider-soft"></div>
+
         <div class="field">
           <div class="label-row"><span>Ghim góc màn hình</span></div>
-          <div class="seg-4">
-            <button class="micro corner-btn" data-corner="top-left">↖ Trên trái</button>
-            <button class="micro corner-btn" data-corner="top-right">↗ Trên phải</button>
-            <button class="micro corner-btn" data-corner="bottom-left">↙ Dưới trái</button>
-            <button class="micro corner-btn" data-corner="bottom-right">↘ Dưới phải</button>
+          <div class="screen-picker">
+            <button class="corner-btn" data-corner="top-left">↖ Trên trái</button>
+            <button class="corner-btn" data-corner="top-right">↗ Trên phải</button>
+            <button class="corner-btn" data-corner="bottom-left">↙ Dưới trái</button>
+            <button class="corner-btn" data-corner="bottom-right">↘ Dưới phải</button>
           </div>
         </div>
       </div>
 
-      <!-- 4. Behavior & System (Collapsible) -->
-      <details class="acc">
-        <summary>⚙️ Hiển thị &amp; Hành vi App</summary>
-        <div class="acc-body">
-          <label class="toggle"><span>Hiệu ứng hạt sáng &amp; cực quang</span><input id="chkAppFx" type="checkbox" /></label>
-          <label class="toggle"><span>Hiện dòng dịch / phiên âm (Song ngữ)</span><input id="chkAppTrans" type="checkbox" /></label>
-          <label class="toggle"><span>Hiện tên bài hát mờ ở đáy</span><input id="chkAppHeader" type="checkbox" /></label>
-          <label class="toggle"><span>Tự mờ ẩn khi tạm dừng nhạc</span><input id="chkAppAutoHide" type="checkbox" /></label>
-          <label class="toggle"><span>Làm mờ khi rê chuột qua lúc khóa</span><input id="chkAppHoverFade" type="checkbox" /></label>
-          <label class="toggle"><span>Luôn nổi trên cùng</span><input id="chkAppTopmost" type="checkbox" /></label>
-          <label class="toggle"><span>Tự ẩn khi Fullscreen (Game/Phim)</span><input id="chkAppFullscreen" type="checkbox" /></label>
-          <label class="toggle"><span>Ẩn khỏi quay/chia sẻ màn hình (OBS)</span><input id="chkAppExcludeCap" type="checkbox" /></label>
-          <label class="toggle"><span>Tiết kiệm RAM (CPU/WARP ~60 FPS)</span><input id="chkAppLowRam" type="checkbox" /></label>
-          <label class="toggle"><span>Khởi động cùng Windows</span><input id="chkAppAutostart" type="checkbox" /></label>
-        </div>
-      </details>
-
-      <!-- 5. Lyrics Providers & Maintenance (Collapsible) -->
-      <details class="acc">
-        <summary>🌐 Nguồn lời &amp; Bộ nhớ đệm</summary>
-        <div class="acc-body">
-          <label class="toggle" style="border-bottom:1px solid rgba(148,163,184,0.14);padding-bottom:6px;margin-bottom:4px;">
-            <span>🎯 Tự động căn giờ bằng YouTube CC</span>
-            <input id="chkAutoSyncCc" type="checkbox" checked />
+      <!-- Visual Element Toggles -->
+      <div class="card">
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <span class="toggle-label">Hiệu ứng hạt sáng &amp; cực quang</span>
+            <span class="switch"><input id="chkAppFx" type="checkbox" /><span class="switch-track"></span></span>
           </label>
-          <label class="toggle"><span>AMLL TTML (Karaoke từng chữ)</span><input id="chkProvAmll" type="checkbox" /></label>
-          <label class="toggle"><span>LRCLIB (Kho cộng đồng)</span><input id="chkProvLrclib" type="checkbox" /></label>
-          <label class="toggle"><span>QQ Music (LRC + Dịch)</span><input id="chkProvQq" type="checkbox" /></label>
-          <label class="toggle"><span>NetEase (YRC từng chữ + Romaji)</span><input id="chkProvNetease" type="checkbox" /></label>
-          <label class="toggle"><span>Kugou (KRC từng chữ)</span><input id="chkProvKugou" type="checkbox" /></label>
-          <div class="btn-row" style="margin-top:8px;">
-            <button id="btnAppClearCache" class="micro">🧹 Xóa cache lời</button>
-            <button id="btnAppOpenDir" class="micro">📂 Thư mục dữ liệu</button>
-          </div>
+          <label class="toggle-row">
+            <span class="toggle-label">Hiện dòng dịch / phiên âm (Song ngữ)</span>
+            <span class="switch"><input id="chkAppTrans" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Hiện tên bài hát mờ ở đáy</span>
+            <span class="switch"><input id="chkAppHeader" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
         </div>
-      </details>
+      </div>
+    </section>
 
-      <!-- 6. Optional AI Song Identifier & Provider Router -->
-      <details id="aiSettingsDetails" class="acc">
-        <summary>
-          <span>🤖 AI nhận diện bài &amp; chọn nguồn</span>
-          <span id="aiStatusBadge" class="badge">Đang tắt</span>
-        </summary>
-        <div class="acc-body" style="padding-top:8px;">
-          <div class="field">
-            <div class="label-row"><span>Nhà cung cấp AI</span></div>
-            <select id="selAiPreset">
-              <option value="disabled">Tắt (Chỉ dùng Content ID + iTunes/Deezer)</option>
-              <option value="gemini">Google Gemini (Miễn phí · AI Studio)</option>
-              <option value="groq">Groq (Miễn phí · Siêu nhanh)</option>
-              <option value="openai">OpenAI (GPT-4o mini / GPT-4.1)</option>
-              <option value="deepseek">DeepSeek (Mạnh nhạc Hoa / Việt)</option>
-              <option value="openrouter">OpenRouter (Nhiều model · Có Free)</option>
-              <option value="ollama">Ollama (Chạy cục bộ · Không cần key)</option>
-              <option value="custom">Tùy chỉnh (OpenAI-compatible khác)</option>
-            </select>
+    <!-- ==================== TAB 3: ĐỌC TRANG (WEB TTS READER) ==================== -->
+    <section id="pageReader" class="page">
+      <!-- Reader Hero Status & Transport -->
+      <div class="card card-hero">
+        <div class="track-head">
+          <div class="track-meta">
+            <div id="statusTitle" class="track-title">Sẵn sàng đọc trang hiện tại</div>
+            <div id="statusSite" class="track-artist">Mở trang truyện hoặc báo rồi bấm Đọc</div>
           </div>
-          <div id="aiKeyField" class="field hidden">
-            <div class="label-row">
-              <span>API Key</span>
-              <span id="aiKeyState" class="section-meta"></span>
-            </div>
-            <input id="inpAiApiKey" class="text-input" type="password" autocomplete="off" placeholder="Dán API key vào đây" />
-          </div>
-          <div id="aiBaseUrlField" class="field hidden">
-            <div class="label-row"><span>Endpoint URL</span></div>
-            <input id="inpAiBaseUrl" class="text-input" type="text" placeholder="http://localhost:11434/v1" />
-          </div>
-          <div id="aiModelField" class="field hidden">
-            <div class="label-row"><span>Chọn Model AI</span></div>
-            <div class="inline-select-row">
-              <select id="selAiModel"></select>
-              <button id="btnLoadAiModels" class="micro" type="button" title="Tải danh sách model khả dụng thực tế từ nhà cung cấp / Ollama">↻ Tải</button>
-            </div>
-            <input id="inpAiModelCustom" class="text-input hidden" style="margin-top:6px;" type="text" placeholder="Nhập tên model tùy chỉnh..." />
-            <div id="aiModelsOk" class="ok-msg"></div>
-            <div id="aiModelsErr" class="error-msg"></div>
-          </div>
-          <div class="btn-row" style="margin-top:8px;">
-            <button id="btnSaveAiSettings" class="micro primary">💾 Lưu cài đặt AI</button>
-          </div>
-          <div class="hint" style="text-align:left;margin-top:6px;">
-            Khi chạy, app gửi đầy đủ <strong>YouTube ID, tiêu đề, mốc giờ đang phát, Content ID, chapters, list tự trích &amp; mô tả</strong> để AI trả tên bài + từ khóa + nền tảng tìm, sau đó app <strong>tự tìm theo đúng thứ tự AI chọn</strong> (cache 30 ngày).
-          </div>
+          <span id="statusProgress" class="badge badge-muted hidden"></span>
         </div>
-      </details>
 
-      <!-- 7. Updates & Tester Feedback -->
-      <div class="section" style="margin-top:8px;">
-        <div class="feedback-row">
-          <span>🚀 Cập nhật &amp; Góp ý</span>
-          <span id="appVersionMeta">v0.4.0</span>
+        <div id="errorMsg" class="error-msg"></div>
+
+        <div class="btn-row" style="margin-top:10px;">
+          <button id="btnPlayPause" class="btn btn-primary">
+            <svg class="ic ic-sm"><use id="icReaderPlayUse" href="#ic-play" /></svg>
+            <span id="btnPlayPauseLabel">Đọc trang này</span>
+          </button>
+          <button id="btnNextChapter" class="btn btn-auto">
+            <svg class="ic ic-sm"><use href="#ic-fast-fwd" /></svg>
+            <span>Chương sau</span>
+          </button>
         </div>
-        <div class="btn-row">
-          <button id="btnCheckUpdate" class="micro">↻ Kiểm tra cập nhật</button>
-          <button id="btnCopyFeedback" class="micro" title="Tự gom thông tin bài đang phát + trạng thái đồng bộ + log lỗi gần nhất (không chứa API key) để dán gửi góp ý">🐞 Copy báo lỗi / Góp ý</button>
+
+        <div class="reader-transport">
+          <button id="btnPrev" class="btn btn-sm" disabled>
+            <svg class="ic ic-sm"><use href="#ic-prev" /></svg>
+            <span>Câu trước</span>
+          </button>
+          <button id="btnNext" class="btn btn-sm" disabled>
+            <svg class="ic ic-sm"><use href="#ic-next" /></svg>
+            <span>Câu sau</span>
+          </button>
+          <button id="btnStop" class="btn btn-sm btn-danger">
+            <svg class="ic ic-sm"><use href="#ic-stop" /></svg>
+            <span>Dừng</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Voice & Speed -->
+      <div class="card">
+        <div class="field">
+          <div class="label-row"><span>Giọng đọc (chrome.tts)</span></div>
+          <select id="voiceSelect">
+            <option value="">Tự động theo ngôn ngữ trang</option>
+          </select>
+          <div id="voiceWarn" class="voice-warn">
+            Chưa thấy giọng Tiếng Việt trên Windows. Cài miễn phí tại: Settings → Time &amp; language → Language → Tiếng Việt → Text-to-speech (hoặc dùng Edge để có giọng HoaiMy/NamMinh).
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <span>Tốc độ đọc</span>
+            <strong id="rateLabel" class="val-readout">1.1x</strong>
+          </div>
+          <input id="rateRange" type="range" min="0.7" max="2.2" step="0.1" value="1.1" />
+        </div>
+      </div>
+
+      <!-- Reading Preferences -->
+      <div class="card">
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <span class="toggle-label">Tô khung đoạn đang đọc trên web</span>
+            <span class="switch"><input id="chkHighlightPage" type="checkbox" checked /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Mở Read Mode sạch (ẩn quảng cáo)</span>
+            <span class="switch"><input id="chkReadMode" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Tự động đọc chương sau</span>
+            <span class="switch"><input id="chkAutoNext" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="shortcut-bar">
+        <span class="shortcut-item"><kbd>Alt+Shift+R</kbd> đọc/dừng</span>
+        <span class="shortcut-item">· Chuột phải đoạn chữ để đọc từ đó</span>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: CÀI ĐẶT APP, NGUỒN LỜI & AI ==================== -->
+    <section id="pageSettings" class="page" data-requires-app="true">
+      <!-- Window & System Behavior -->
+      <div class="card">
+        <div class="card-head" style="margin-bottom:6px;">
+          <span class="card-title">Hành vi cửa sổ &amp; Hệ thống</span>
+        </div>
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <span class="toggle-label">Tự mờ ẩn khi tạm dừng nhạc</span>
+            <span class="switch"><input id="chkAppAutoHide" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Làm mờ khi rê chuột qua lúc khóa</span>
+            <span class="switch"><input id="chkAppHoverFade" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Luôn nổi trên cùng</span>
+            <span class="switch"><input id="chkAppTopmost" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Tự ẩn khi Fullscreen (Game / Phim)</span>
+            <span class="switch"><input id="chkAppFullscreen" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Ẩn khỏi quay / chia sẻ màn hình (OBS)</span>
+            <span class="switch"><input id="chkAppExcludeCap" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Tiết kiệm RAM (CPU/WARP ~60 FPS)</span>
+            <span class="switch"><input id="chkAppLowRam" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Khởi động cùng Windows</span>
+            <span class="switch"><input id="chkAppAutostart" type="checkbox" /><span class="switch-track"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Collapsible Advanced Groups: Lyrics Sources & AI Config -->
+      <div class="acc-stack">
+        <!-- Lyrics Providers & Maintenance -->
+        <details class="acc-item">
+          <summary>
+            <span class="acc-sum-left">
+              <svg class="ic ic-sm"><use href="#ic-globe" /></svg>
+              <span>Nguồn lời &amp; Bộ nhớ đệm</span>
+            </span>
+            <span class="acc-sum-right">
+              <span id="provCountBadge" class="badge badge-muted">5/5 nguồn</span>
+              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
+            </span>
+          </summary>
+          <div class="acc-body">
+            <div class="toggle-list">
+              <label class="toggle-row">
+                <span class="toggle-label">Tự động căn giờ bằng YouTube CC</span>
+                <span class="switch"><input id="chkAutoSyncCc" type="checkbox" checked /><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-label">AMLL TTML<span class="toggle-sub">Karaoke từng chữ</span></span>
+                <span class="switch"><input id="chkProvAmll" type="checkbox" /><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-label">LRCLIB<span class="toggle-sub">Kho cộng đồng</span></span>
+                <span class="switch"><input id="chkProvLrclib" type="checkbox" /><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-label">QQ Music<span class="toggle-sub">LRC + Bản dịch</span></span>
+                <span class="switch"><input id="chkProvQq" type="checkbox" /><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-label">NetEase<span class="toggle-sub">YRC từng chữ + Romaji</span></span>
+                <span class="switch"><input id="chkProvNetease" type="checkbox" /><span class="switch-track"></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-label">Kugou<span class="toggle-sub">KRC từng chữ</span></span>
+                <span class="switch"><input id="chkProvKugou" type="checkbox" /><span class="switch-track"></span></span>
+              </label>
+            </div>
+            <div class="btn-row" style="margin-top:9px;">
+              <button id="btnAppClearCache" class="btn btn-sm">
+                <svg class="ic ic-sm"><use href="#ic-trash" /></svg>
+                <span>Xóa cache lời</span>
+              </button>
+              <button id="btnAppOpenDir" class="btn btn-sm">
+                <svg class="ic ic-sm"><use href="#ic-folder" /></svg>
+                <span>Thư mục dữ liệu</span>
+              </button>
+            </div>
+          </div>
+        </details>
+
+        <!-- Optional AI Song Identifier & Provider Router -->
+        <details id="aiSettingsDetails" class="acc-item">
+          <summary>
+            <span class="acc-sum-left">
+              <svg class="ic ic-sm"><use href="#ic-bot" /></svg>
+              <span>AI nhận diện bài &amp; chọn nguồn</span>
+            </span>
+            <span class="acc-sum-right">
+              <span id="aiStatusBadge" class="badge badge-muted">Đang tắt</span>
+              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
+            </span>
+          </summary>
+          <div class="acc-body">
+            <div class="field">
+              <div class="label-row"><span>Nhà cung cấp AI</span></div>
+              <select id="selAiPreset">
+                <option value="disabled">Tắt (Chỉ dùng Content ID + iTunes/Deezer)</option>
+                <option value="gemini">Google Gemini (Miễn phí · AI Studio)</option>
+                <option value="groq">Groq (Miễn phí · Siêu nhanh)</option>
+                <option value="openai">OpenAI (GPT-4o mini / GPT-4.1)</option>
+                <option value="deepseek">DeepSeek (Mạnh nhạc Hoa / Việt)</option>
+                <option value="openrouter">OpenRouter (Nhiều model · Có Free)</option>
+                <option value="ollama">Ollama (Chạy cục bộ · Không cần key)</option>
+                <option value="custom">Tùy chỉnh (OpenAI-compatible khác)</option>
+              </select>
+            </div>
+
+            <div id="aiKeyField" class="field hidden">
+              <div class="label-row">
+                <span>API Key</span>
+                <span id="aiKeyState" class="card-sub" style="color:var(--ok);"></span>
+              </div>
+              <input id="inpAiApiKey" class="text-input" type="password" autocomplete="off" placeholder="Dán API key vào đây" />
+            </div>
+
+            <div id="aiBaseUrlField" class="field hidden">
+              <div class="label-row"><span>Endpoint URL</span></div>
+              <input id="inpAiBaseUrl" class="text-input" type="text" placeholder="http://localhost:11434/v1" />
+            </div>
+
+            <div id="aiModelField" class="field hidden">
+              <div class="label-row"><span>Model AI</span></div>
+              <div class="inline-select-row">
+                <select id="selAiModel"></select>
+                <button id="btnLoadAiModels" class="btn btn-sm btn-auto" type="button" title="Tải danh sách model khả dụng thực tế từ nhà cung cấp / Ollama">
+                  <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
+                  <span>Tải</span>
+                </button>
+              </div>
+              <input id="inpAiModelCustom" class="text-input hidden" style="margin-top:6px;" type="text" placeholder="Nhập tên model tùy chỉnh..." />
+              <div id="aiModelsOk" class="ok-msg"></div>
+              <div id="aiModelsErr" class="error-msg"></div>
+            </div>
+
+            <div id="aiOptionsField" class="field hidden" style="padding-top:4px;border-top:1px solid rgba(148,163,184,0.10);">
+              <div class="toggle-list">
+                <label class="toggle-row">
+                  <span class="toggle-label">Tự hỏi AI khi chuyển bài<span class="toggle-sub">Chủ động cho YouTube &amp; SoundCloud (cache 30 ngày)</span></span>
+                  <span class="switch"><input id="chkAiAutoVerify" type="checkbox" checked /><span class="switch-track"></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-label">Gửi ảnh bìa &amp; khung hình video<span class="toggle-sub">Đọc tên bài in trên thumbnail hoặc trong video (Vision)</span></span>
+                  <span class="switch"><input id="chkAiSendImages" type="checkbox" checked /><span class="switch-track"></span></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button id="btnSaveAiSettings" class="btn btn-sm btn-primary">
+                <svg class="ic ic-sm"><use href="#ic-save" /></svg>
+                <span>Lưu cài đặt AI</span>
+              </button>
+            </div>
+            <div class="hint-note">
+              Khi chuyển bài YouTube/SoundCloud, app gửi tiêu đề, mô tả, chapters, đoạn CC đầu cùng ảnh bìa &amp; khung hình video để AI xác nhận chuẩn tên bài (cache 30 ngày).
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- Updates & Feedback -->
+      <div class="card">
+        <div class="card-head" style="margin-bottom:8px;">
+          <span class="card-title">Cập nhật &amp; Góp ý</span>
+          <span id="appVersionMeta" class="badge badge-muted">v0.4.0</span>
+        </div>
+        <div class="btn-row" style="margin-top:0;">
+          <button id="btnCheckUpdate" class="btn btn-sm">
+            <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
+            <span id="btnCheckUpdateLabel">Kiểm tra cập nhật</span>
+          </button>
+          <button id="btnCopyFeedback" class="btn btn-sm" title="Tự gom thông tin bài đang phát + trạng thái đồng bộ + log lỗi gần nhất (không chứa API key) để dán gửi góp ý">
+            <svg class="ic ic-sm"><use href="#ic-bug" /></svg>
+            <span>Copy báo lỗi</span>
+          </button>
         </div>
         <div id="updateInlineMsg" class="ok-msg"></div>
         <div id="feedbackInlineMsg" class="ok-msg"></div>
       </div>
 
-      <div class="hint">
-        Phím tắt: <strong>Ctrl+Alt+L</strong> khóa · <strong>Ctrl+Alt+[ / ]</strong> bù trễ · <strong>Ctrl+Alt+T</strong> neo nhịp Remix
+      <div class="shortcut-bar">
+        <span class="shortcut-item"><kbd>Ctrl+Alt+L</kbd> khóa</span>
+        <span class="shortcut-item"><kbd>Ctrl+Alt+[ / ]</kbd> bù trễ</span>
+        <span class="shortcut-item"><kbd>Ctrl+Alt+T</kbd> neo Remix</span>
       </div>
-    </div>
-  </div>
+    </section>
+  </main>
 
   <script src="popup.js"></script>
 </body>

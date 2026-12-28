@@ -92,6 +92,8 @@ impl ProviderId {
 #[derive(Debug, Clone, Default)]
 pub struct TrackContext {
     pub video_id: String,
+    /// Source site or SMTC app identifier (e.g. "www.youtube.com", "soundcloud.com", "Spotify.exe", "Chrome")
+    pub source_site: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -109,6 +111,12 @@ pub struct TrackContext {
     pub preferred_iso_lang: Option<String>,
     pub preferred_providers: Vec<ProviderId>,
     pub search_keywords: Vec<String>,
+    /// Best YouTube cover/thumbnail URL for Vision AI OCR
+    pub thumbnail_url: Option<String>,
+    /// Lightweight base64 JPEG captured from `<video>` for Vision AI OCR
+    pub video_frame_jpeg: Option<String>,
+    /// First few meaningful caption/Auto-ASR lyric lines (helps AI identify untitled videos)
+    pub caption_excerpt: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,6 +137,7 @@ pub struct ResolvedTrack {
     pub resolve_source: String,
     pub provider_priority: Vec<ProviderId>,
     pub ai_reason: String,
+    pub ai_ocr_text: String,
     pub ai_directed: bool,
     pub is_non_music: bool,
 }
@@ -905,7 +914,13 @@ pub fn lyric_language_penalty(
             pen += 880.0;
         }
         (ScriptLang::EnglishLatin, ScriptLang::Vietnamese) => {
-            pen += 480.0;
+            // Only penalize Vietnamese lyrics when the song was EXPLICITLY identified as a Western
+            // language (e.g. AI or diacritics confirmed "en"/"fr"/"es"/"de"). When `exp_iso` is empty,
+            // an ASCII title like "Breakfast", "Simple Love", "Waiting For You", or unaccented V-Pop
+            // can genuinely have Vietnamese lyrics!
+            if matches!(exp_iso, "en" | "fr" | "es" | "de" | "it" | "pt") {
+                pen += 480.0;
+            }
         }
         // CJK tracks: reject Cyrillic or Vietnamese cover when original is Chinese/Japanese/Korean
         (ScriptLang::Chinese, ScriptLang::Vietnamese | ScriptLang::Cyrillic | ScriptLang::Korean) => {

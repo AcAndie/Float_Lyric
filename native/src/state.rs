@@ -362,13 +362,14 @@ enum ExtMetaUpgrade {
 }
 
 /// Classifies whether a follow-up packet for the SAME `video_id` carries upgraded metadata
-/// (e.g. SPA title caught up after navigation, or delayed Content ID / description / keywords arrived).
+/// (e.g. SPA title caught up after navigation, or delayed Content ID / description / keywords / video frame arrived).
 fn classify_ext_meta_upgrade(
     prev_title: &str,
     prev_ctx: &TrackContext,
     pkt: &ExtensionMediaPacket,
     has_online_lyrics: bool,
     resolved_source: &str,
+    lookup_in_debounce: bool,
 ) -> ExtMetaUpgrade {
     if pkt.video_id.starts_with("tts:") {
         return ExtMetaUpgrade::None;
@@ -381,12 +382,33 @@ fn classify_ext_meta_upgrade(
     if pkt.music_attribution.is_some() && prev_ctx.music_attribution != pkt.music_attribution {
         return ExtMetaUpgrade::IdentityChanged;
     }
-    // 3. Description / keywords arrived after initial lookup while we still have no lyrics or low-signal title-only match
+    // 3. Description / keywords / thumbnail / video frame arrived after initial packet
     let got_new_desc = pkt.description.as_ref().is_some_and(|d| !d.trim().is_empty())
         && prev_ctx.description.is_none();
     let got_new_kws = !pkt.keywords.is_empty() && prev_ctx.keywords.is_empty();
-    if (got_new_desc || got_new_kws) && (!has_online_lyrics || resolved_source == "Tiêu đề") {
-        return ExtMetaUpgrade::RichMetaAdded;
+    let got_new_frame = pkt
+        .video_frame_jpeg
+        .as_ref()
+        .is_some_and(|f| !f.trim().is_empty())
+        && prev_ctx.video_frame_jpeg.is_none();
+    let got_new_thumb = pkt
+        .thumbnail_url
+        .as_ref()
+        .is_some_and(|u| !u.trim().is_empty())
+        && prev_ctx.thumbnail_url.is_none();
+
+    if got_new_desc || got_new_kws || got_new_frame || got_new_thumb {
+        // If the first lookup is still sleeping in its debounce window, upgrade it cleanly
+        // so the single AI Vision request gets ALL metadata + BOTH images (0 duplicate API calls)!
+        if lookup_in_debounce {
+            return ExtMetaUpgrade::RichMetaAdded;
+        }
+        // Otherwise only re-run if we still have no online lyrics or had a non-authoritative guess
+        let is_authoritative = matches!(resolved_source, "YouTube Music ID" | "Sửa tay")
+            || resolved_source.starts_with("AI");
+        if !has_online_lyrics || (!is_authoritative && (got_new_desc || got_new_kws || got_new_frame)) {
+            return ExtMetaUpgrade::RichMetaAdded;
+        }
     }
     ExtMetaUpgrade::None
 }
@@ -445,6 +467,18 @@ fn apply_ai_config_patch(cfg: &mut AppConfig, patch: &RemoteControlPatch) -> boo
             changed = true;
         }
     }
+    if let Some(v) = patch.ai_auto_verify {
+        if v != cfg.ai_auto_verify {
+            cfg.ai_auto_verify = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.ai_send_images {
+        if v != cfg.ai_send_images {
+            cfg.ai_send_images = v;
+            changed = true;
+        }
+    }
 
     if let Some(ref k) = patch.ai_api_key {
         let trimmed = k.trim().to_string();
@@ -489,6 +523,7 @@ pub struct AppState {
     pub resolved_keywords: Vec<String>,
     pub resolved_iso_lang: String,
     pub ai_reason: String,
+    pub ai_ocr_text: String,
     pub matched_title: String,
     pub matched_artist: String,
     pub current_track_ctx: TrackContext,
@@ -522,7 +557,12 @@ pub struct AppState {
     pub is_reference_fallback: bool,
     pub reference_orig_duration: Option<f64>,
     pub lookup_token: u64,
+    pub active_lookup_handle: Option<tokio::task::JoinHandle<()>>,
+    pub lookup_in_flight: bool,
+    pub lookup_started_at: Option<Instant>,
     pub showcase_active: bool,
+    pub showcase_prev_video_id: String,
+    pub showcase_prev_sig: String,
     pub has_manual_override: bool,
     pub playback_stopped: bool,
 
@@ -621,8 +661,43 @@ impl AppState {
         }]
     }
 
-    pub fn clear_stopped_playback(&mut self) {
+    fn cancel_active_lookup(&mut self) {
         self.lookup_token += 1;
+        self.lookup_in_flight = false;
+        self.lookup_started_at = None;
+        if let Some(handle) = self.active_lookup_handle.take() {
+            handle.abort();
+        }
+    }
+
+    fn extract_caption_excerpt(&self, video_id: &str) -> Vec<String> {
+        let Some(ref rcc) = self.ref_cc else {
+            return Vec::new();
+        };
+        if !video_id.is_empty() && rcc.video_id != video_id {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for cue in &rcc.cues {
+            let t = cue.text.trim();
+            if t.chars().count() < 3 {
+                continue;
+            }
+            if t.starts_with('[') && t.ends_with(']') {
+                continue;
+            }
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn clear_stopped_playback(&mut self) {
+        self.cancel_active_lookup();
         self.clock.reset(0.0, false, 0.0, 1.0);
         self.bubbles.clear();
         self.lines.clear();
@@ -637,6 +712,7 @@ impl AppState {
         self.resolved_keywords.clear();
         self.resolved_iso_lang.clear();
         self.ai_reason.clear();
+        self.ai_ocr_text.clear();
         self.matched_title.clear();
         self.matched_artist.clear();
         self.current_track_ctx = TrackContext::default();
@@ -703,6 +779,7 @@ impl AppState {
             self.resolved_keywords.clear();
             self.resolved_iso_lang.clear();
             self.ai_reason.clear();
+            self.ai_ocr_text.clear();
             self.matched_title.clear();
             self.matched_artist.clear();
             self.pending_fallback_cc = None;
@@ -741,6 +818,7 @@ impl AppState {
                     .sync_position(snap.position, Some(snap.last_updated_unix_ms), true);
             }
             let ctx = TrackContext {
+                source_site: snap.source_app_id.clone(),
                 title: snap.title,
                 artist: snap.artist,
                 album: snap.album,
@@ -941,20 +1019,23 @@ impl AppState {
         let mut actions = Vec::new();
         if self.showcase_active {
             self.showcase_active = false;
+            self.showcase_prev_video_id.clear();
+            self.showcase_prev_sig.clear();
             self.has_online_lyrics = false;
             self.pending_fallback_cc = None;
             self.suppress_cc_for_video.clear();
             self.resolved_iso_lang.clear();
             self.ai_reason.clear();
+            self.ai_ocr_text.clear();
             self.set_active_caption_video("");
             self.set_preferred_cc_lang("", "");
+            self.track_sig.clear();
+            self.last_ext_video_id.clear();
             if let Some(smtc_snap) = self
                 .latest_smtc_snapshot
                 .clone()
                 .filter(|s| s.is_playing && !s.is_stopped)
             {
-                self.track_sig.clear();
-                self.last_ext_video_id.clear();
                 self.ext_driving = false;
                 self.last_ext_update = None;
                 self.apply_smtc_snapshot(smtc_snap);
@@ -963,7 +1044,10 @@ impl AppState {
             }
             self.show_toast("Đã tắt chạy thử · Quay lại tự bắt nhạc");
         } else {
+            self.showcase_prev_video_id = self.last_ext_video_id.clone();
+            self.showcase_prev_sig = self.track_sig.clone();
             self.showcase_active = true;
+            self.cancel_active_lookup();
             self.has_online_lyrics = false;
             self.pending_fallback_cc = None;
             self.suppress_cc_for_video.clear();
@@ -974,6 +1058,7 @@ impl AppState {
             self.resolved_keywords.clear();
             self.resolved_iso_lang.clear();
             self.ai_reason.clear();
+            self.ai_ocr_text.clear();
             self.matched_title.clear();
             self.matched_artist.clear();
             self.set_active_caption_video("");
@@ -1020,27 +1105,57 @@ impl AppState {
         bypass_cache: bool,
         force_ai: bool,
     ) {
-        self.lookup_token += 1;
+        let ai_cfg = self.cfg.ai_config();
+        let proactive_ai = crate::lyrics::should_run_proactive_ai(&ctx, &ai_cfg);
+        let debounce_ms = if force_ai || !proactive_ai {
+            0
+        } else if ctx.video_frame_jpeg.is_some() || ctx.video_id.is_empty() {
+            450
+        } else {
+            750
+        };
+        self.trigger_async_lyrics_lookup_with_debounce(ctx, bypass_cache, force_ai, debounce_ms);
+    }
+
+    pub fn trigger_async_lyrics_lookup_with_debounce(
+        &mut self,
+        mut ctx: TrackContext,
+        bypass_cache: bool,
+        force_ai: bool,
+        debounce_ms: u64,
+    ) {
+        self.cancel_active_lookup();
         let token = self.lookup_token;
+        if ctx.caption_excerpt.is_empty() {
+            ctx.caption_excerpt = self.extract_caption_excerpt(&ctx.video_id);
+        }
         let fetcher = self.fetcher.clone();
         let pcfg = self.cfg.provider_config();
         let ai_cfg = self.cfg.ai_config();
+        let proactive_ai = crate::lyrics::should_run_proactive_ai(&ctx, &ai_cfg);
         let tx = self.lyrics_tx.clone();
-        self.status_hint = if force_ai {
-            format!("🤖 AI đang nhận diện bài: {}...", ctx.title)
+        self.status_hint = if force_ai || proactive_ai {
+            if ai_cfg.send_images {
+                format!("🤖 AI đang phân tích bài & ảnh video: {}...", ctx.title)
+            } else {
+                format!("🤖 AI đang nhận diện bài: {}...", ctx.title)
+            }
         } else {
             format!("Đang tìm lời: {}...", ctx.title)
         };
 
-        self.rt.spawn(async move {
+        self.lookup_in_flight = true;
+        self.lookup_started_at = Some(Instant::now());
+        let handle = self.rt.spawn(async move {
             let outcome = fetcher
-                .match_track_with_context(ctx, bypass_cache, force_ai, pcfg, ai_cfg)
+                .match_track_with_context(ctx, bypass_cache, force_ai, debounce_ms, pcfg, ai_cfg)
                 .await;
             let _ = tx.send(LyricsReadyMsg {
                 lookup_token: token,
                 outcome,
             });
         });
+        self.active_lookup_handle = Some(handle);
     }
 
     fn apply_youtube_captions(
@@ -1059,7 +1174,7 @@ impl AppState {
             return false;
         }
         if cancel_online_lookup {
-            self.lookup_token += 1;
+            self.cancel_active_lookup();
         }
         self.is_live_wall_mode = false;
         self.ext_has_captions = true;
@@ -1135,7 +1250,7 @@ impl AppState {
         if !self.track_sig.is_empty() {
             save_manual_override(&self.track_sig, self.clock.duration, cleaned);
         }
-        self.lookup_token += 1;
+        self.cancel_active_lookup();
         self.showcase_active = false;
         self.is_live_wall_mode = false;
         self.ext_has_captions = false;
@@ -1149,6 +1264,7 @@ impl AppState {
         self.resolved_keywords.clear();
         self.resolved_iso_lang.clear();
         self.ai_reason.clear();
+        self.ai_ocr_text.clear();
         self.matched_title.clear();
         self.matched_artist.clear();
         self.set_preferred_cc_lang("", "");
@@ -1783,6 +1899,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             resolved_providers: self.resolved_providers.clone(),
             resolved_keywords: self.resolved_keywords.clone(),
             ai_reason: self.ai_reason.clone(),
+            ai_ocr_text: self.ai_ocr_text.clone(),
             matched_title: self.matched_title.clone(),
             matched_artist: self.matched_artist.clone(),
             has_query_override: self
@@ -1793,6 +1910,8 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             ai_model: self.cfg.ai_model.clone(),
             ai_base_url: self.cfg.ai_base_url.clone(),
             ai_has_api_key: !self.cfg.ai_api_key.trim().is_empty(),
+            ai_auto_verify: self.cfg.ai_auto_verify,
+            ai_send_images: self.cfg.ai_send_images,
             update_status: self.update_status.clone(),
         }
     }
@@ -1843,6 +1962,13 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                         }
                         ctx.current_position = self.clock.current_time();
                         ctx.manual_override = None;
+                        if let Some(ref fresh_frame) = patch.video_frame_jpeg {
+                            if !fresh_frame.trim().is_empty() {
+                                ctx.video_frame_jpeg = Some(fresh_frame.clone());
+                                self.current_track_ctx.video_frame_jpeg = Some(fresh_frame.clone());
+                            }
+                        }
+                        ctx.caption_excerpt = self.extract_caption_excerpt(&ctx.video_id);
                         self.ext_has_captions = false;
                         self.has_online_lyrics = false;
                         self.is_live_wall_mode = false;
@@ -2274,6 +2400,9 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             if msg.lookup_token != self.lookup_token || self.showcase_active {
                 continue;
             }
+            self.lookup_in_flight = false;
+            self.lookup_started_at = None;
+            self.active_lookup_handle = None;
             let outcome = msg.outcome;
             self.resolved_title = outcome.resolved_title;
             self.resolved_artist = outcome.resolved_artist;
@@ -2282,6 +2411,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             self.resolved_keywords = outcome.resolved_keywords;
             self.resolved_iso_lang = outcome.resolved_iso_lang;
             self.ai_reason = outcome.ai_reason;
+            self.ai_ocr_text = outcome.ai_ocr_text;
 
             if !self.resolved_iso_lang.is_empty() && !self.last_ext_video_id.is_empty() {
                 self.set_preferred_cc_lang(&self.last_ext_video_id, &self.resolved_iso_lang);
@@ -2417,11 +2547,27 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         }
         for pkt in ext_packets {
             if self.showcase_active {
-                // If user explicitly starts a fresh TTS chapter while Showcase was left on, exit Showcase cleanly
+                // Auto-exit Showcase cleanly whenever:
+                // 1) User starts TTS web reader, OR
+                // 2) User switches to a NEW YouTube song / starts playing music after entering Showcase while idle!
                 let is_fresh_tts = pkt.video_id.starts_with("tts:")
                     && pkt.captions.as_ref().is_some_and(|c| !c.is_empty());
-                if is_fresh_tts {
+                let is_new_real_play = !pkt.is_stopped
+                    && !pkt.is_ad
+                    && pkt.is_playing
+                    && !pkt.video_id.is_empty()
+                    && !pkt.video_id.starts_with("tts:")
+                    && (self.showcase_prev_video_id.is_empty()
+                        || pkt.video_id != self.showcase_prev_video_id);
+                if is_fresh_tts || is_new_real_play {
                     self.showcase_active = false;
+                    self.showcase_prev_video_id.clear();
+                    self.showcase_prev_sig.clear();
+                    self.last_ext_video_id.clear();
+                    self.track_sig.clear();
+                    if is_new_real_play {
+                        self.show_toast("Đã tự tắt Chạy thử · Đang bắt nhạc thật");
+                    }
                 } else {
                     continue;
                 }
@@ -2486,6 +2632,10 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             }
 
             let video_changed = !pkt.video_id.is_empty() && pkt.video_id != self.last_ext_video_id;
+            let lookup_in_debounce = self.lookup_in_flight
+                && self
+                    .lookup_started_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(720));
             let meta_upgrade = if !video_changed && !self.has_manual_override {
                 classify_ext_meta_upgrade(
                     &self.track_title,
@@ -2493,6 +2643,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                     &pkt,
                     self.has_online_lyrics,
                     &self.resolved_source,
+                    lookup_in_debounce,
                 )
             } else {
                 ExtMetaUpgrade::None
@@ -2528,6 +2679,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 self.resolved_keywords.clear();
                 self.resolved_iso_lang.clear();
                 self.ai_reason.clear();
+                self.ai_ocr_text.clear();
                 self.matched_title.clear();
                 self.matched_artist.clear();
                 self.current_version_kind = if pkt.video_id.starts_with("tts:") {
@@ -2567,6 +2719,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 let ov_key = self.current_query_override_key();
                 let ctx = TrackContext {
                     video_id: pkt.video_id.clone(),
+                    source_site: pkt.source_site.clone().unwrap_or_default(),
                     title: pkt.title.clone(),
                     artist: pkt.artist.clone(),
                     album: String::new(),
@@ -2600,6 +2753,9 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                         .filter_map(|p| ProviderId::from_str_loose(p))
                         .collect(),
                     search_keywords: pkt.search_keywords.clone(),
+                    thumbnail_url: pkt.thumbnail_url.clone(),
+                    video_frame_jpeg: pkt.video_frame_jpeg.clone(),
+                    caption_excerpt: Vec::new(),
                 };
                 self.current_track_ctx = ctx.clone();
 
@@ -2679,6 +2835,16 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 if pkt.video_category.is_some() {
                     self.current_track_ctx.video_category = pkt.video_category.clone();
                 }
+                if pkt.thumbnail_url.as_ref().is_some_and(|u| !u.trim().is_empty()) {
+                    self.current_track_ctx.thumbnail_url = pkt.thumbnail_url.clone();
+                }
+                if pkt
+                    .video_frame_jpeg
+                    .as_ref()
+                    .is_some_and(|f| !f.trim().is_empty())
+                {
+                    self.current_track_ctx.video_frame_jpeg = pkt.video_frame_jpeg.clone();
+                }
                 if pkt.duration > 5.0 {
                     self.current_track_ctx.duration = pkt.duration;
                 }
@@ -2696,13 +2862,21 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                         self.resolved_keywords.clear();
                         self.resolved_iso_lang.clear();
                         self.ai_reason.clear();
+                        self.ai_ocr_text.clear();
                         self.set_preferred_cc_lang("", "");
                         self.has_manual_override =
                             has_manual_override(&self.track_sig, self.clock.duration);
                     }
                     let ctx = self.current_track_ctx.clone();
-                    // Bypass cache so an earlier pre-meta NegativeHit never blocks description/ContentID/AI lookup!
-                    self.trigger_async_lyrics_lookup(ctx, true, false);
+                    // When upgrading during debounce with frame/meta already present, use a short 220ms wait
+                    // so we fire a single AI call with the complete bundle; otherwise run immediately!
+                    let up_debounce = if lookup_in_debounce { 220 } else { 0 };
+                    self.trigger_async_lyrics_lookup_with_debounce(
+                        ctx,
+                        !lookup_in_debounce,
+                        false,
+                        up_debounce,
+                    );
                 }
             }
 
@@ -2864,13 +3038,26 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         }
         for snap in smtc_packets {
             self.latest_smtc_snapshot = Some(snap.clone());
+            let snap_sig = track_signature(&snap.title, &snap.artist);
             if self.showcase_active {
-                continue;
+                let is_new_smtc_play = snap.is_playing
+                    && !snap.is_stopped
+                    && !snap_sig.is_empty()
+                    && (self.showcase_prev_sig.is_empty() || snap_sig != self.showcase_prev_sig);
+                if is_new_smtc_play {
+                    self.showcase_active = false;
+                    self.showcase_prev_video_id.clear();
+                    self.showcase_prev_sig.clear();
+                    self.track_sig.clear();
+                    self.last_ext_video_id.clear();
+                    self.show_toast("Đã tự tắt Chạy thử · Đang bắt nhạc thật");
+                } else {
+                    continue;
+                }
             }
             let ext_is_fresh = self
                 .last_ext_update
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(EXT_WATCHDOG_MS));
-            let snap_sig = track_signature(&snap.title, &snap.artist);
             let allow_smtc = should_smtc_preempt_extension(
                 ext_is_fresh,
                 self.clock.is_playing,
@@ -3658,10 +3845,12 @@ mod tests {
             preferred_language: None,
             preferred_providers: Vec::new(),
             search_keywords: Vec::new(),
+            thumbnail_url: None,
+            video_frame_jpeg: None,
         };
         // Even if the stale title already hit disk cache (`has_online_lyrics == true`), real title MUST retrigger!
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_title_fixed, true, "Cache"),
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_title_fixed, true, "Cache", false),
             ExtMetaUpgrade::IdentityChanged
         );
 
@@ -3673,16 +3862,30 @@ mod tests {
             album: String::new(),
         });
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_cid, true, "Tiêu đề"),
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_cid, true, "Tiêu đề", false),
             ExtMetaUpgrade::IdentityChanged
         );
 
-        let mut pkt_desc = pkt_title_fixed;
+        let mut pkt_desc = pkt_title_fixed.clone();
         pkt_desc.title = "Old Stale Song".into();
         pkt_desc.description = Some("Bài hát: 你的答案\nNguyên xướng: 阿冗".into());
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_desc, false, "Tiêu đề"),
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_desc, false, "Tiêu đề", false),
             ExtMetaUpgrade::RichMetaAdded
+        );
+
+        // Video frame arriving while lookup is in debounce window upgrades without waiting for failure
+        let mut pkt_frame = pkt_title_fixed;
+        pkt_frame.title = "Old Stale Song".into();
+        pkt_frame.video_frame_jpeg = Some("AAAA".repeat(60));
+        assert_eq!(
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_frame, false, "", true),
+            ExtMetaUpgrade::RichMetaAdded
+        );
+        // Once AI already resolved & loaded lyrics, a late frame does not re-trigger duplicate AI call
+        assert_eq!(
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_frame, true, "AI", false),
+            ExtMetaUpgrade::None
         );
     }
 

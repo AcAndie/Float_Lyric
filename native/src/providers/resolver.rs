@@ -15,10 +15,11 @@ use crate::providers::metadata::{
     split_bilingual_pair, ProviderId, ResolvedTrack, ScriptLang, TrackContext,
 };
 use crate::providers::{
-    classify_version_kind, clean_artist_text, clean_single_text, detect_version_tags,
-    generate_search_plan, is_likely_reup_channel, strip_vietnamese_diacritics, token_similarity,
-    version_tag_penalty, VersionKind,
+    artist_similarity, classify_version_kind, clean_artist_text, clean_single_text,
+    detect_version_tags, generate_search_plan, is_likely_reup_channel, strip_vietnamese_diacritics,
+    token_similarity, version_tag_penalty, VersionKind,
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -26,8 +27,233 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RESOLVE_CACHE_TTL_SECS: i64 = 30 * 24 * 3600; // 30 days
 const CATALOG_TIMEOUT_MS: u64 = 2200;
+const THUMBNAIL_TIMEOUT_MS: u64 = 2200;
+const MAX_THUMBNAIL_BYTES: usize = 350 * 1024;
+const MAX_INLINE_FRAME_B64_CHARS: usize = 240_000;
 const AI_SINGLE_TIMEOUT_MS: u64 = 6500;
+const AI_VISION_TIMEOUT_MS: u64 = 10500;
 const AI_TRACKLIST_TIMEOUT_MS: u64 = 13500;
+
+#[derive(Debug, Clone)]
+pub struct AiImagePart {
+    pub mime_type: &'static str,
+    pub base64_data: String,
+    pub label: &'static str,
+}
+
+/// Returns true ONLY for YouTube (including YouTube Music & browser YouTube) and SoundCloud
+/// (SoundCloud app/web or browser SMTC sessions with no album metadata like SoundCloud web),
+/// so Spotify / Apple Music / local media players skip upfront AI and stay instant!
+pub fn is_youtube_or_soundcloud_track(ctx: &TrackContext) -> bool {
+    if !ctx.video_id.is_empty() && !ctx.video_id.starts_with("tts:") {
+        return true;
+    }
+    let site = ctx.source_site.trim().to_ascii_lowercase();
+    if site.contains("youtube") || site.contains("soundcloud") {
+        return true;
+    }
+    let artist_low = ctx.artist.trim().to_ascii_lowercase();
+    let album_low = ctx.album.trim().to_ascii_lowercase();
+    if artist_low.contains("soundcloud")
+        || album_low.contains("soundcloud")
+        || artist_low.contains("youtube")
+    {
+        return true;
+    }
+    // Browser SMTC (Chrome/Edge/Firefox/Brave/Opera/Vivaldi) playing SoundCloud web or YouTube
+    // without extension typically has an empty album field (unlike Spotify Web / Apple Music Web).
+    let is_browser = site.contains("chrome")
+        || site.contains("msedge")
+        || site.contains("edge")
+        || site.contains("firefox")
+        || site.contains("brave")
+        || site.contains("opera")
+        || site.contains("vivaldi");
+    is_browser && ctx.album.trim().is_empty()
+}
+
+/// Determines whether the configured AI provider + model is expected to accept multimodal images.
+/// Text-only models (e.g. DeepSeek, Groq Llama 3.3, text Ollama models) skip image upload upfront,
+/// while unknown OpenAI-compatible endpoints still have automatic HTTP 400/422 text-only fallback!
+pub fn model_likely_supports_vision(ai_cfg: &AiConfig) -> bool {
+    match ai_cfg.provider {
+        AiProvider::Disabled => false,
+        AiProvider::Gemini => true,
+        AiProvider::OpenAiCompatible => {
+            let base = ai_cfg.base_url.trim().to_ascii_lowercase();
+            let model = ai_cfg.effective_model().to_ascii_lowercase();
+            if base.contains("deepseek.com") || model.contains("deepseek") {
+                return false;
+            }
+            if base.contains("groq.com") {
+                return model.contains("llama-4")
+                    || model.contains("vision")
+                    || model.contains("scout")
+                    || model.contains("maverick");
+            }
+            if is_local_ai_url(&base) {
+                return model.contains("gemma3")
+                    || model.contains("gemma-3")
+                    || model.contains("-vl")
+                    || model.contains("vl:")
+                    || model.contains("llava")
+                    || model.contains("vision")
+                    || model.contains("minicpm-v")
+                    || model.contains("moondream")
+                    || model.contains("bakllava")
+                    || model.contains("llama4");
+            }
+            if base.contains("openrouter.ai") {
+                return model.contains("gemini")
+                    || model.contains("gpt-4o")
+                    || model.contains("gpt-4.1")
+                    || model.contains("gpt-5")
+                    || model.contains("claude")
+                    || model.contains("llama-4")
+                    || model.contains("vision")
+                    || model.contains("-vl")
+                    || model.contains("gemma-3")
+                    || model.contains("pixtral");
+            }
+            if base.contains("api.openai.com") {
+                return model.contains("gpt-4o")
+                    || model.contains("gpt-4.1")
+                    || model.contains("gpt-5")
+                    || model.starts_with("o3")
+                    || model.starts_with("o4");
+            }
+            // Custom OpenAI-compatible endpoints: try vision if model name suggests it, else text
+            model.contains("vision")
+                || model.contains("-vl")
+                || model.contains("vl")
+                || model.contains("gemini")
+                || model.contains("gpt-4")
+                || model.contains("gpt-5")
+                || model.contains("claude")
+                || model.contains("gemma3")
+                || model.contains("gemma-3")
+                || model.contains("llama-4")
+                || model.contains("llava")
+        }
+    }
+}
+
+fn extract_clean_yt_video_id(raw_video_id: &str) -> Option<&str> {
+    let clean = raw_video_id
+        .strip_prefix("yttrk:")
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(raw_video_id)
+        .trim();
+    if clean.len() == 11
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn is_allowed_thumbnail_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("https://i.ytimg.com/")
+        || low.starts_with("https://i9.ytimg.com/")
+        || low.starts_with("https://img.youtube.com/")
+        || low.starts_with("https://lh3.googleusercontent.com/")
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_inline_jpeg_b64(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let payload = trimmed
+        .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| trimmed.strip_prefix("data:image/jpg;base64,"))
+        .or_else(|| trimmed.strip_prefix("data:image/webp;base64,"))
+        .or_else(|| trimmed.strip_prefix("data:image/png;base64,"))
+        .unwrap_or(trimmed)
+        .trim();
+    if payload.len() < 128 || payload.len() > MAX_INLINE_FRAME_B64_CHARS {
+        return None;
+    }
+    if !payload
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(payload.to_string())
+}
+
+async fn fetch_youtube_thumbnail_image(
+    client: &reqwest::Client,
+    ctx: &TrackContext,
+) -> Option<AiImagePart> {
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(ref u) = ctx.thumbnail_url {
+        let trimmed = u.trim();
+        if is_allowed_thumbnail_url(trimmed) {
+            urls.push(trimmed.to_string());
+        }
+    }
+    if let Some(vid) = extract_clean_yt_video_id(&ctx.video_id) {
+        let hq720 = format!("https://i.ytimg.com/vi/{vid}/hq720.jpg");
+        let hqdef = format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+        if !urls.iter().any(|x| x == &hq720) {
+            urls.push(hq720);
+        }
+        if !urls.iter().any(|x| x == &hqdef) {
+            urls.push(hqdef);
+        }
+    }
+
+    for url in urls.into_iter().take(3) {
+        let Ok(res) = client
+            .get(&url)
+            .timeout(Duration::from_millis(THUMBNAIL_TIMEOUT_MS))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !res.status().is_success() {
+            continue;
+        }
+        if res
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_THUMBNAIL_BYTES)
+        {
+            continue;
+        }
+        let Ok(bytes) = res.bytes().await else {
+            continue;
+        };
+        if bytes.len() < 512 || bytes.len() > MAX_THUMBNAIL_BYTES {
+            continue;
+        }
+        let Some(mime_type) = detect_image_mime(&bytes) else {
+            continue;
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Some(AiImagePart {
+            mime_type,
+            base64_data: b64,
+            label: "YouTube Thumbnail (cover art)",
+        });
+    }
+    None
+}
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -69,6 +295,8 @@ pub struct AiSongIdentity {
     pub providers: Vec<String>,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, alias = "ocr_text")]
+    pub ocr_text: String,
 }
 
 fn default_true() -> bool {
@@ -216,6 +444,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
                 resolve_source: "Sửa tay".to_string(),
                 provider_priority,
                 ai_reason: String::new(),
+                ai_ocr_text: String::new(),
                 ai_directed: false,
                 is_non_music: false,
             };
@@ -384,6 +613,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         resolve_source,
         provider_priority,
         ai_reason: String::new(),
+        ai_ocr_text: String::new(),
         ai_directed,
         is_non_music: false,
     }
@@ -603,7 +833,7 @@ fn score_catalog_candidate(
         let asim = if ha.is_empty() {
             token_similarity(combined_context, &cand_artist_clean) * 0.75
         } else {
-            token_similarity(ha, &cand_artist_clean)
+            artist_similarity(ha, &cand_artist_clean)
         };
         let sc = ts * 620.0 + asim * 360.0;
         if sc > best_hyp_score {
@@ -914,11 +1144,12 @@ pub fn parse_openai_text_response(raw_json: &str) -> Option<String> {
         .content
 }
 
-async fn call_llm_json(
+async fn call_llm_json_multimodal(
     client: &reqwest::Client,
     ai_cfg: &AiConfig,
     system_prompt: &str,
     user_prompt: &str,
+    images: &[AiImagePart],
     timeout_ms: u64,
 ) -> Result<String, String> {
     if !ai_cfg.is_ready() {
@@ -931,9 +1162,18 @@ async fn call_llm_json(
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             );
+            let mut parts = vec![serde_json::json!({ "text": user_prompt })];
+            for img in images {
+                parts.push(serde_json::json!({
+                    "inline_data": {
+                        "mime_type": img.mime_type,
+                        "data": img.base64_data
+                    }
+                }));
+            }
             let body = serde_json::json!({
                 "system_instruction": { "parts": [{ "text": system_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+                "contents": [{ "role": "user", "parts": parts }],
                 "generationConfig": {
                     "temperature": 0.1,
                     "responseMimeType": "application/json"
@@ -953,6 +1193,19 @@ async fn call_llm_json(
                 .await
                 .map_err(|e| format!("Lỗi đọc phản hồi Gemini: {e}"))?;
             if !status.is_success() {
+                // If Gemini rejected an image part (HTTP 400), retry cleanly with text-only once
+                if !images.is_empty() && status.as_u16() == 400 {
+                    logger::log_warn("Gemini rejected multimodal image payload (HTTP 400), retrying text-only");
+                    return Box::pin(call_llm_json_multimodal(
+                        client,
+                        ai_cfg,
+                        system_prompt,
+                        user_prompt,
+                        &[],
+                        AI_SINGLE_TIMEOUT_MS,
+                    ))
+                    .await;
+                }
                 return Err(format!("Gemini trả lỗi HTTP {}", status.as_u16()));
             }
             parse_gemini_text_response(&txt)
@@ -965,12 +1218,30 @@ async fn call_llm_json(
             } else {
                 format!("{base}/chat/completions")
             };
+            let user_content = if images.is_empty() {
+                serde_json::Value::String(user_prompt.to_string())
+            } else {
+                let mut content_arr = vec![serde_json::json!({
+                    "type": "text",
+                    "text": user_prompt
+                })];
+                for img in images {
+                    content_arr.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.mime_type, img.base64_data),
+                            "detail": "auto"
+                        }
+                    }));
+                }
+                serde_json::Value::Array(content_arr)
+            };
             let mut body = serde_json::json!({
                 "model": model,
                 "temperature": 0.1,
                 "messages": [
                     { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_prompt }
+                    { "role": "user", "content": user_content }
                 ]
             });
             if !is_local_ai_url(base) {
@@ -993,6 +1264,22 @@ async fn call_llm_json(
                 .await
                 .map_err(|e| format!("Lỗi đọc phản hồi AI: {e}"))?;
             if !status.is_success() {
+                // Automatic graceful text-only fallback if an OpenAI-compatible model rejects image_url!
+                if !images.is_empty() && matches!(status.as_u16(), 400 | 422) {
+                    logger::log_warn(&format!(
+                        "AI endpoint rejected multimodal image input (HTTP {}), falling back to text-only",
+                        status.as_u16()
+                    ));
+                    return Box::pin(call_llm_json_multimodal(
+                        client,
+                        ai_cfg,
+                        system_prompt,
+                        user_prompt,
+                        &[],
+                        AI_SINGLE_TIMEOUT_MS,
+                    ))
+                    .await;
+                }
                 return Err(format!("AI endpoint trả lỗi HTTP {}", status.as_u16()));
             }
             parse_openai_text_response(&txt)
@@ -1006,6 +1293,7 @@ pub fn parse_ai_song_identity(raw_text: &str) -> Option<AiSongIdentity> {
     let mut id: AiSongIdentity = serde_json::from_str(json_slice).ok()?;
     id.title = id.title.trim().to_string();
     id.artist = id.artist.trim().to_string();
+    id.ocr_text = id.ocr_text.trim().to_string();
     Some(id)
 }
 
@@ -1040,9 +1328,14 @@ pub fn build_smart_description_excerpt(desc: &str, max_chars: usize) -> String {
 }
 
 /// Builds the full structured prompt passed to AI for song identification + provider routing:
-/// includes YouTube video ID & URL, current playback timestamp, Content ID credits, chapters,
-/// locally extracted tracklist, keywords, and smart description excerpt!
+/// includes YouTube video ID & URL, source site, current playback timestamp, Content ID credits,
+/// chapters, locally extracted tracklist, keywords, caption/Auto-ASR lyric excerpt, attached images,
+/// and smart description excerpt!
 pub fn build_ai_song_user_prompt(ctx: &TrackContext) -> String {
+    build_ai_song_user_prompt_with_images(ctx, &[])
+}
+
+pub fn build_ai_song_user_prompt_with_images(ctx: &TrackContext, image_labels: &[&str]) -> String {
     let clean_vid = ctx
         .video_id
         .strip_prefix("yttrk:")
@@ -1101,7 +1394,8 @@ pub fn build_ai_song_user_prompt(ctx: &TrackContext) -> String {
     let desc_clip = build_smart_description_excerpt(ctx.description.as_deref().unwrap_or(""), 5000);
 
     let mut out = format!(
-        "YouTubeVideoID: {}\nYouTubeURL: {}\nTitle: {}\nChannel/Artist: {}\nAlbum: {}\nCategory: {}\nDuration: {} ({:.0}s)\nCurrentPlaybackPos: {} ({:.0}s)\n",
+        "SourceSite: {}\nYouTubeVideoID: {}\nYouTubeURL: {}\nTitle: {}\nChannel/Artist: {}\nAlbum: {}\nCategory: {}\nDuration: {} ({:.0}s)\nCurrentPlaybackPos: {} ({:.0}s)\n",
+        ctx.source_site,
         clean_vid,
         yt_url,
         ctx.title,
@@ -1113,10 +1407,32 @@ pub fn build_ai_song_user_prompt(ctx: &TrackContext) -> String {
         format_mmss_sec(ctx.current_position),
         ctx.current_position,
     );
+    if !image_labels.is_empty() {
+        let numbered: Vec<String> = image_labels
+            .iter()
+            .enumerate()
+            .map(|(i, lbl)| format!("[{}] {lbl}", i + 1))
+            .collect();
+        out.push_str(&format!("AttachedImages: {}\n", numbered.join(", ")));
+    }
     if !content_id_lines.is_empty() {
         out.push_str("YouTubeContentID_Music:\n");
         out.push_str(&content_id_lines.join("\n"));
         out.push('\n');
+    }
+    if !ctx.caption_excerpt.is_empty() {
+        let cap_lines: Vec<String> = ctx
+            .caption_excerpt
+            .iter()
+            .take(8)
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !cap_lines.is_empty() {
+            out.push_str("CaptionLyricsExcerpt:\n");
+            out.push_str(&cap_lines.join("\n"));
+            out.push('\n');
+        }
     }
     if !kw_clip.is_empty() {
         out.push_str(&format!("Keywords: {kw_clip}\n"));
@@ -1143,13 +1459,13 @@ pub fn build_ai_song_user_prompt(ctx: &TrackContext) -> String {
 pub fn build_ai_song_cache_key(ctx: &TrackContext) -> String {
     let base = if !ctx.video_id.is_empty() {
         format!(
-            "aisong_v2|vid:{}|t:{}",
+            "aisong_v3|vid:{}|t:{}",
             ctx.video_id,
             strip_vietnamese_diacritics(&ctx.title)
         )
     } else {
         format!(
-            "aisong_v2|{}|{}",
+            "aisong_v3|{}|{}",
             strip_vietnamese_diacritics(&ctx.title),
             strip_vietnamese_diacritics(&ctx.artist)
         )
@@ -1162,9 +1478,10 @@ pub fn build_ai_song_cache_key(ctx: &TrackContext) -> String {
     }
 }
 
-/// Stage C1: Calls configured AI (Gemini / OpenAI-compatible / Ollama) to identify the exact
-/// original song title, original artist, explicit search keywords, native language, optimal lyric
-/// provider ordering, and a concise Vietnamese reason.
+/// Stage C1: Calls configured AI (Gemini / OpenAI-compatible / Ollama) — optionally with BOTH
+/// YouTube Thumbnail AND Live Video Frame (Multimodal Vision OCR) — to identify the exact
+/// original song title, original artist, OCR text from images, explicit search keywords, native
+/// language, optimal lyric provider ordering, and a concise Vietnamese reason.
 pub async fn resolve_with_ai(
     client: &reqwest::Client,
     ctx: &TrackContext,
@@ -1188,12 +1505,42 @@ pub async fn resolve_with_ai(
     let identity = match identity {
         Some(cached) => cached,
         None => {
-            let system_prompt = "You are a music metadata expert & synced-lyrics router. Given complete YouTube/media metadata (video ID, URL, title, channel, playback timestamp, Content ID, chapters, locally extracted tracklist, keywords, description), identify the EXACT song playing at CurrentPlaybackPos and plan how to fetch its synced lyrics. Return ONLY strict JSON: {\"is_music\":bool,\"title\":string,\"artist\":string,\"alt_titles\":string[],\"search_keywords\":string[],\"language\":\"vi\"|\"en\"|\"fr\"|\"es\"|\"de\"|\"it\"|\"pt\"|\"zh\"|\"ja\"|\"ko\"|\"ru\"|\"th\"|\"other\",\"version\":\"original\"|\"remix\"|\"speed_up\"|\"slowed\"|\"cover\"|\"live\",\"providers\":string[],\"reason\":string}. Rules: 1) If this is a multi-song mix/compilation with timestamps, pick the exact song playing at CurrentPlaybackPos! 2) Put the ORIGINAL native-script song title & real singer in title/artist (never a YouTube re-up channel name). 3) Put 2-4 high-precision search strings in search_keywords (e.g. native title+artist, romanized/English title+artist) that the app will immediately execute on the chosen platforms. 4) Order providers best-first from [\"amll\",\"lrclib\",\"qqmusic\",\"netease\",\"kugou\",\"youtube_cc\"] (US-UK/French/European/Spotify->lrclib,amll; Chinese/Douyin->netease,qqmusic,kugou; Japanese/Anime->amll,netease,lrclib; K-Pop->amll,lrclib,netease; V-Pop->lrclib,qqmusic,netease; spoken/non-music->youtube_cc). 5) Write reason in concise Vietnamese (<= 140 chars) explaining which song, language & platforms you picked.";
+            let mut images: Vec<AiImagePart> = Vec::new();
+            if ai_cfg.send_images && model_likely_supports_vision(ai_cfg) {
+                if let Some(thumb) = fetch_youtube_thumbnail_image(client, ctx).await {
+                    images.push(thumb);
+                }
+                if let Some(ref raw_frame) = ctx.video_frame_jpeg {
+                    if let Some(clean_b64) = sanitize_inline_jpeg_b64(raw_frame) {
+                        images.push(AiImagePart {
+                            mime_type: "image/jpeg",
+                            base64_data: clean_b64,
+                            label: "Live Video Frame (on-screen capture)",
+                        });
+                    }
+                }
+            }
 
-            let user_prompt = build_ai_song_user_prompt(ctx);
+            let image_labels: Vec<&str> = images.iter().map(|i| i.label).collect();
+            let timeout_ms = if images.is_empty() {
+                AI_SINGLE_TIMEOUT_MS
+            } else {
+                AI_VISION_TIMEOUT_MS
+            };
 
-            match call_llm_json(client, ai_cfg, system_prompt, &user_prompt, AI_SINGLE_TIMEOUT_MS)
-                .await
+            let system_prompt = "You are a multimodal music metadata expert & synced-lyrics router. Given ALL clues — attached images (YouTube cover thumbnail AND live video frame), video ID, URL, title, channel/uploader, playback timestamp, Content ID, caption lyrics excerpt, chapters, tracklist, keywords, description — identify the EXACT song playing at CurrentPlaybackPos and plan how to fetch its synced lyrics. Return ONLY strict JSON: {\"is_music\":bool,\"title\":string,\"artist\":string,\"alt_titles\":string[],\"search_keywords\":string[],\"language\":\"vi\"|\"en\"|\"fr\"|\"es\"|\"de\"|\"it\"|\"pt\"|\"zh\"|\"ja\"|\"ko\"|\"ru\"|\"th\"|\"other\",\"version\":\"original\"|\"remix\"|\"speed_up\"|\"slowed\"|\"cover\"|\"live\",\"providers\":string[],\"ocr_text\":string,\"reason\":string}. Rules: 1) CAREFULLY READ any song title, artist name, CJK/Kana/Hangul/Vietnamese text printed on the attached thumbnail OR directly inside the video frame! Many videos have vague/clickbait titles & empty descriptions while printing the real song name on the cover or video screen. Put any relevant song/artist text read from the images in ocr_text (<= 100 chars, or empty if none). 2) Also use CaptionLyricsExcerpt (if provided) to recognize the song from its lyrics when title/images are vague. 3) If this is a multi-song mix/compilation, pick the exact song playing at CurrentPlaybackPos (especially check the Live Video Frame for currently shown track name!). 4) Put the ORIGINAL native-script song title & real singer in title/artist (never a re-up channel name like 7clouds/Nhac Chill/DJ re-up). 5) Put 2-4 high-precision search strings in search_keywords (e.g. native title+artist, romanized/English title+artist). 6) Order providers best-first from [\"amll\",\"lrclib\",\"qqmusic\",\"netease\",\"kugou\",\"youtube_cc\"] (US-UK/French/European/Spotify->lrclib,amll; Chinese/Douyin->netease,qqmusic,kugou; Japanese/Anime->amll,netease,lrclib; K-Pop->amll,lrclib,netease; V-Pop->lrclib,qqmusic,netease; spoken/non-music->youtube_cc). 7) Write reason in concise Vietnamese (<= 140 chars) explaining which song, language & clues you used.";
+
+            let user_prompt = build_ai_song_user_prompt_with_images(ctx, &image_labels);
+
+            match call_llm_json_multimodal(
+                client,
+                ai_cfg,
+                system_prompt,
+                &user_prompt,
+                &images,
+                timeout_ms,
+            )
+            .await
             {
                 Ok(text) => match parse_ai_song_identity(&text) {
                     Some(parsed) => {
@@ -1222,6 +1569,7 @@ pub async fn resolve_with_ai(
 
     let mut out = base.clone();
     out.ai_reason = identity.reason.trim().to_string();
+    out.ai_ocr_text = identity.ocr_text.trim().to_string();
     out.ai_directed = true;
 
     if !identity.is_music {
@@ -1232,6 +1580,31 @@ pub async fn resolve_with_ai(
     }
     if identity.title.is_empty() {
         return None;
+    }
+
+    // Refine version tags & kind if AI explicitly detected Remix / Speed Up / Slowed / Cover / Live
+    match identity.version.trim().to_ascii_lowercase().as_str() {
+        "remix" => {
+            out.query_tags.insert("remix");
+            out.version_kind = VersionKind::StructuralRemix;
+        }
+        "speed_up" | "sped_up" | "speedup" => {
+            out.query_tags.insert("speed up");
+            out.version_kind = classify_version_kind(&out.query_tags);
+        }
+        "slowed" => {
+            out.query_tags.insert("slowed");
+            out.version_kind = classify_version_kind(&out.query_tags);
+        }
+        "cover" => {
+            out.query_tags.insert("cover");
+            out.version_kind = VersionKind::StructuralRemix;
+        }
+        "live" => {
+            out.query_tags.insert("live");
+            out.version_kind = VersionKind::StructuralRemix;
+        }
+        _ => {}
     }
 
     let mut new_hyps: Vec<(String, String)> = Vec::new();
@@ -1299,6 +1672,7 @@ pub async fn resolve_with_ai(
 
     out.canonical_title = identity.title.clone();
     out.canonical_artist = identity.artist.clone();
+    out.remix_hyps = build_remix_hyps(&new_hyps, &identity.title, &out.query_tags);
     out.base_hyps = new_hyps;
     out.search_keywords = keywords;
     out.expected_lang = lang;
@@ -1467,11 +1841,12 @@ pub async fn extract_tracklist_with_ai(
         desc_clip
     );
 
-    match call_llm_json(
+    match call_llm_json_multimodal(
         client,
         ai_cfg,
         system_prompt,
         &user_prompt,
+        &[],
         AI_TRACKLIST_TIMEOUT_MS,
     )
     .await

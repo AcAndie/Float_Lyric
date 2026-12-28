@@ -505,6 +505,19 @@
     const musicAttributions = extractMusicAttributions(videoId);
     const musicAttribution =
       musicAttributions.length === 1 ? musicAttributions[0] : null;
+    let thumbnailUrl = '';
+    const thumbs = vd.thumbnail?.thumbnails;
+    if (Array.isArray(thumbs) && thumbs.length > 0) {
+      const sorted = thumbs
+        .filter((t) => t && typeof t.url === 'string' && t.url.startsWith('https://'))
+        .slice()
+        .sort((a, b) => (Number(a.width) || 0) - (Number(b.width) || 0));
+      const ideal = sorted.filter((t) => (Number(t.width) || 0) <= 1280).pop();
+      thumbnailUrl = (ideal || sorted[sorted.length - 1])?.url || '';
+    }
+    if (!thumbnailUrl && /^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+      thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    }
 
     window.postMessage(
       {
@@ -520,6 +533,7 @@
         chapters,
         musicAttribution,
         musicAttributions,
+        thumbnailUrl,
       },
       location.origin,
     );

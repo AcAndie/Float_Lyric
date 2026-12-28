@@ -23,6 +23,10 @@ pub enum AiProvider {
     OpenAiCompatible,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AiConfig {
@@ -30,6 +34,10 @@ pub struct AiConfig {
     pub api_key: String,
     pub model: String,
     pub base_url: String,
+    #[serde(default = "default_true")]
+    pub auto_verify: bool,
+    #[serde(default = "default_true")]
+    pub send_images: bool,
 }
 
 impl Default for AiConfig {
@@ -39,6 +47,8 @@ impl Default for AiConfig {
             api_key: String::new(),
             model: "gemini-2.5-flash-lite".to_string(),
             base_url: "https://api.openai.com/v1".to_string(),
+            auto_verify: true,
+            send_images: true,
         }
     }
 }
@@ -204,6 +214,12 @@ pub struct AppConfig {
     pub ai_api_key: String,
     pub ai_model: String,
     pub ai_base_url: String,
+    /// When AI is configured & ready, proactively verify new tracks upfront (AI-First) instead of rescue-only
+    #[serde(default = "default_true")]
+    pub ai_auto_verify: bool,
+    /// Send compressed YouTube thumbnail & live video frame to Multimodal Vision AI to OCR on-screen titles
+    #[serde(default = "default_true")]
+    pub ai_send_images: bool,
     /// Persistent user-corrected `(title, artist)` query overrides keyed by raw track/video key
     pub track_query_overrides: HashMap<String, (String, String)>,
     pub track_query_override_order: Vec<String>,
@@ -250,6 +266,8 @@ impl Default for AppConfig {
             ai_api_key: String::new(),
             ai_model: "gemini-2.5-flash-lite".to_string(),
             ai_base_url: "https://api.openai.com/v1".to_string(),
+            ai_auto_verify: true,
+            ai_send_images: true,
             track_query_overrides: HashMap::new(),
             track_query_override_order: Vec::new(),
         }
@@ -295,6 +313,8 @@ impl AppConfig {
             api_key: self.ai_api_key.clone(),
             model: self.ai_model.clone(),
             base_url: self.ai_base_url.clone(),
+            auto_verify: self.ai_auto_verify,
+            send_images: self.ai_send_images,
         }
     }
 

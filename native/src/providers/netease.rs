@@ -1,7 +1,10 @@
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
-use crate::providers::{choose_secondary_lrc, is_version_mismatch, token_similarity, BROWSER_USER_AGENT};
+use crate::providers::{
+    artist_similarity, choose_secondary_lrc, is_version_mismatch, token_similarity,
+    BROWSER_USER_AGENT,
+};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -212,7 +215,7 @@ pub async fn search(
             let a_sim = if artist.is_empty() {
                 None
             } else {
-                Some(token_similarity(&artist, &a_names))
+                Some(artist_similarity(&artist, &a_names))
             };
             let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
             let cand_label = format!("{} {album_name}", s.name);

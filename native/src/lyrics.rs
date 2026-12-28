@@ -84,6 +84,8 @@ pub struct MatchedLyrics {
     pub resolved_iso_lang: String,
     #[serde(default)]
     pub ai_reason: String,
+    #[serde(default)]
+    pub ai_ocr_text: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -102,6 +104,7 @@ pub struct MatchOutcome {
     pub resolved_keywords: Vec<String>,
     pub resolved_iso_lang: String,
     pub ai_reason: String,
+    pub ai_ocr_text: String,
     pub is_non_music: bool,
 }
 
@@ -600,7 +603,19 @@ fn annotate_resolved(mut m: MatchedLyrics, resolved: &ResolvedTrack) -> MatchedL
     m.resolved_keywords = resolved.search_keywords.clone();
     m.resolved_iso_lang = resolved.expected_iso_lang.clone();
     m.ai_reason = resolved.ai_reason.clone();
+    m.ai_ocr_text = resolved.ai_ocr_text.clone();
     m
+}
+
+/// Proactive AI-First policy:
+/// Runs AI upfront ONLY when AI is configured & `auto_verify` is enabled, there is no manual
+/// title override, AND the track comes from YouTube or SoundCloud (leaving Spotify / Apple Music
+/// / local players instant while still keeping AI rescue as fallback!).
+pub fn should_run_proactive_ai(ctx: &TrackContext, ai_cfg: &AiConfig) -> bool {
+    ai_cfg.is_ready()
+        && ai_cfg.auto_verify
+        && ctx.manual_override.is_none()
+        && resolver::is_youtube_or_soundcloud_track(ctx)
 }
 
 /// Returns true ONLY when AI determined the video is non-music OR exclusively recommended YouTube CC.
@@ -1480,15 +1495,17 @@ impl LyricsFetcher {
 
     /// Full 3-Stage Track Identification + Progressive Multi-Provider Lyrics Matcher:
     /// 0. User dropped/saved manual override (.lrc / .ttml / .yrc / .krc)
-    /// 1. Disk cache (`v2|` keyed by sig, duration bucket, provider mask, and manual query override)
-    /// 2. Stage A+B canonical resolution (Content ID / Description / Keywords / Parser + iTunes & Deezer)
+    /// 1. Disk cache (`v3|` keyed by sig, duration bucket, provider mask, and manual query override)
+    /// 2. Proactive AI-First (for YouTube & SoundCloud when AI `auto_verify` is enabled, with Multimodal
+    ///    Vision Thumbnail + Video Frame + CC excerpt + full metadata), OR Stage A+B (Local + iTunes/Deezer)
     /// 3. Progressive multi-provider race (AMLL / LRCLIB / QQ / NetEase / Kugou) with unified score & language guard
-    /// 4. Stage C optional AI fallback / provider router (Gemini / OpenAI-compatible / Ollama) when enabled
+    /// 4. Stage C automatic AI fallback if Stage A+B failed to get a strong synced match
     pub async fn match_track_with_context(
         &self,
         ctx: TrackContext,
         bypass_cache: bool,
         force_ai: bool,
+        debounce_ms: u64,
         pcfg: ProviderConfig,
         ai_cfg: AiConfig,
     ) -> MatchOutcome {
@@ -1512,6 +1529,7 @@ impl LyricsFetcher {
                 resolved_keywords: Vec::new(),
                 resolved_iso_lang: String::new(),
                 ai_reason: String::new(),
+                ai_ocr_text: String::new(),
                 is_non_music: false,
                 candidates: vec![ov.clone()],
                 auto_sync_hint: None,
@@ -1522,39 +1540,47 @@ impl LyricsFetcher {
 
         // Tier 1: Local disk cache (skip when bypass_cache or force_ai)
         let ai_ready = ai_cfg.is_ready();
+        let proactive_ai = should_run_proactive_ai(&ctx, &ai_cfg);
         if !bypass_cache && !force_ai {
             match load_cached(&cache_key, ai_ready) {
                 CacheLookup::Hit(cached_box, cached_cands) => {
                     let cached = *cached_box;
-                    let target_dur = resolve_target_duration(ctx.duration, None);
-                    let timing_hint =
-                        calibrate_timing_across_providers(&cached, &cached_cands, target_dur);
-                    return MatchOutcome {
-                        resolved_title: if cached.resolved_title.is_empty() {
-                            ctx.title
-                        } else {
-                            cached.resolved_title.clone()
-                        },
-                        resolved_artist: if cached.resolved_artist.is_empty() {
-                            ctx.artist
-                        } else {
-                            cached.resolved_artist.clone()
-                        },
-                        resolved_source: if cached.resolved_source.is_empty() {
-                            "Cache".to_string()
-                        } else {
-                            cached.resolved_source.clone()
-                        },
-                        resolved_providers: cached.resolved_providers.clone(),
-                        resolved_keywords: cached.resolved_keywords.clone(),
-                        resolved_iso_lang: cached.resolved_iso_lang.clone(),
-                        ai_reason: cached.ai_reason.clone(),
-                        is_non_music: false,
-                        candidates: cached_cands,
-                        auto_sync_hint: timing_hint,
-                        studio_duration_hint: cached.matched_duration,
-                        matched: Some(cached),
-                    };
+                    // If user enabled AI auto-verify for YouTube/SoundCloud and the cached hit came
+                    // from an older non-AI guess, let AI verify it once and refresh the cache!
+                    let needs_ai_upgrade =
+                        proactive_ai && !cached.resolved_source.starts_with("AI");
+                    if !needs_ai_upgrade {
+                        let target_dur = resolve_target_duration(ctx.duration, None);
+                        let timing_hint =
+                            calibrate_timing_across_providers(&cached, &cached_cands, target_dur);
+                        return MatchOutcome {
+                            resolved_title: if cached.resolved_title.is_empty() {
+                                ctx.title
+                            } else {
+                                cached.resolved_title.clone()
+                            },
+                            resolved_artist: if cached.resolved_artist.is_empty() {
+                                ctx.artist
+                            } else {
+                                cached.resolved_artist.clone()
+                            },
+                            resolved_source: if cached.resolved_source.is_empty() {
+                                "Cache".to_string()
+                            } else {
+                                cached.resolved_source.clone()
+                            },
+                            resolved_providers: cached.resolved_providers.clone(),
+                            resolved_keywords: cached.resolved_keywords.clone(),
+                            resolved_iso_lang: cached.resolved_iso_lang.clone(),
+                            ai_reason: cached.ai_reason.clone(),
+                            ai_ocr_text: cached.ai_ocr_text.clone(),
+                            is_non_music: false,
+                            candidates: cached_cands,
+                            auto_sync_hint: timing_hint,
+                            studio_duration_hint: cached.matched_duration,
+                            matched: Some(cached),
+                        };
+                    }
                 }
                 CacheLookup::NegativeHit => {
                     let local = resolver::resolve_local(&ctx);
@@ -1570,6 +1596,7 @@ impl LyricsFetcher {
                         resolved_keywords: local.search_keywords,
                         resolved_iso_lang: local.expected_iso_lang,
                         ai_reason: String::new(),
+                        ai_ocr_text: String::new(),
                         is_non_music: false,
                         candidates: Vec::new(),
                         auto_sync_hint: None,
@@ -1581,35 +1608,48 @@ impl LyricsFetcher {
             }
         }
 
-        let client = self.http_client();
-        let mut resolved =
-            resolver::resolve_local_and_catalog(&client, &ctx, bypass_cache).await;
+        // Brief debounce on brand-new uncached YouTube/SoundCloud tracks so rapid skipping fires 0 API calls
+        // AND YouTube's async VIDEO_META + Video Frame arrive before the single AI Vision call!
+        if debounce_ms > 0 && !force_ai && proactive_ai {
+            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+        }
 
+        let client = self.http_client();
         let mut ai_ran = false;
-        if force_ai && ai_ready {
+        let mut resolved = if (force_ai || proactive_ai) && ai_ready {
+            let local = resolver::resolve_local(&ctx);
             ai_ran = true;
-            if let Some(ai_res) =
-                resolver::resolve_with_ai(&client, &ctx, &ai_cfg, &resolved, true).await
+            match resolver::resolve_with_ai(&client, &ctx, &ai_cfg, &local, force_ai || bypass_cache)
+                .await
             {
-                resolved = ai_res;
-                if should_abort_online_search_for_youtube_cc(&resolved) {
-                    return MatchOutcome {
-                        resolved_title: resolved.canonical_title,
-                        resolved_artist: resolved.canonical_artist,
-                        resolved_source: resolved.resolve_source,
-                        resolved_providers: vec!["youtube_cc".to_string()],
-                        resolved_keywords: resolved.search_keywords,
-                        resolved_iso_lang: resolved.expected_iso_lang,
-                        ai_reason: resolved.ai_reason,
-                        is_non_music: true,
-                        candidates: Vec::new(),
-                        auto_sync_hint: None,
-                        studio_duration_hint: resolved.canonical_duration,
-                        matched: None,
-                    };
+                Some(ai_res) => {
+                    if should_abort_online_search_for_youtube_cc(&ai_res) {
+                        return MatchOutcome {
+                            resolved_title: ai_res.canonical_title,
+                            resolved_artist: ai_res.canonical_artist,
+                            resolved_source: ai_res.resolve_source,
+                            resolved_providers: vec!["youtube_cc".to_string()],
+                            resolved_keywords: ai_res.search_keywords,
+                            resolved_iso_lang: ai_res.expected_iso_lang,
+                            ai_reason: ai_res.ai_reason,
+                            ai_ocr_text: ai_res.ai_ocr_text,
+                            is_non_music: true,
+                            candidates: Vec::new(),
+                            auto_sync_hint: None,
+                            studio_duration_hint: ai_res.canonical_duration,
+                            matched: None,
+                        };
+                    }
+                    ai_res
+                }
+                None => {
+                    // Graceful fallback when AI fails (quota 429 / offline / timeout)
+                    resolver::resolve_local_and_catalog(&client, &ctx, bypass_cache).await
                 }
             }
-        }
+        } else {
+            resolver::resolve_local_and_catalog(&client, &ctx, bypass_cache).await
+        };
 
         let race1 = self
             .run_planned_search(&client, &resolved, ctx.duration, pcfg)
@@ -1619,7 +1659,7 @@ impl LyricsFetcher {
         let mut best_candidates = race1.candidates;
         let mut best_timing_hint = race1.timing_hint;
 
-        // Stage C Automatic AI Fallback:
+        // Stage C Automatic AI Fallback (for Spotify / non-YT tracks or when `auto_verify` is off):
         // Trigger ONLY when AI is enabled & ready, hasn't run yet, and Stage A+B failed to get a strong synced match!
         let needs_ai_rescue = !ai_ran
             && ai_ready
@@ -1643,6 +1683,7 @@ impl LyricsFetcher {
                         resolved_keywords: ai_resolved.search_keywords,
                         resolved_iso_lang: ai_resolved.expected_iso_lang,
                         ai_reason: ai_resolved.ai_reason,
+                        ai_ocr_text: ai_resolved.ai_ocr_text,
                         is_non_music: true,
                         candidates: Vec::new(),
                         auto_sync_hint: None,
@@ -1708,6 +1749,7 @@ impl LyricsFetcher {
                 resolved_keywords: resolved.search_keywords,
                 resolved_iso_lang: resolved.expected_iso_lang,
                 ai_reason: resolved.ai_reason,
+                ai_ocr_text: resolved.ai_ocr_text,
                 is_non_music: false,
                 candidates: annotated_cands,
                 auto_sync_hint: best_timing_hint,
@@ -1728,6 +1770,7 @@ impl LyricsFetcher {
             resolved_keywords: resolved.search_keywords,
             resolved_iso_lang: resolved.expected_iso_lang,
             ai_reason: resolved.ai_reason,
+            ai_ocr_text: resolved.ai_ocr_text,
             is_non_music: false,
             candidates: Vec::new(),
             auto_sync_hint: None,
@@ -2020,6 +2063,7 @@ Cảm ơn mọi người đã xem!";
             api_key: String::new(),
             model: "qwen2.5:3b".into(),
             base_url: "http://localhost:11434/v1".into(),
+            ..Default::default()
         };
         assert!(ollama_cfg.is_ready());
         ollama_cfg.base_url = "https://api.openai.com/v1".into();
@@ -2650,5 +2694,165 @@ Cảm ơn mọi người đã xem!";
         assert_ne!(sel.winner.provider, "netease_yrc");
         assert!(sel.winner.consensus_count >= 1);
         assert!(sel.candidates.len() >= 2);
+    }
+
+    #[test]
+    fn test_proactive_ai_only_runs_for_youtube_and_soundcloud() {
+        let ai_on = AiConfig {
+            provider: crate::config::AiProvider::Gemini,
+            api_key: "test-key".into(),
+            model: "gemini-2.5-flash-lite".into(),
+            base_url: String::new(),
+            auto_verify: true,
+            send_images: true,
+        };
+        let yt_ctx = TrackContext {
+            video_id: "FN7ALfpGxiI".into(),
+            source_site: "www.youtube.com".into(),
+            title: "Nhac buon TikTok".into(),
+            ..Default::default()
+        };
+        assert!(should_run_proactive_ai(&yt_ctx, &ai_on));
+
+        let sc_ctx = TrackContext {
+            source_site: "SoundCloud".into(),
+            title: "Dap An Cua Ban Remix".into(),
+            artist: "DJ Reup".into(),
+            ..Default::default()
+        };
+        assert!(should_run_proactive_ai(&sc_ctx, &ai_on));
+
+        let sc_browser_ctx = TrackContext {
+            source_site: "Chrome".into(),
+            title: "Some SoundCloud Track".into(),
+            artist: "Uploader".into(),
+            album: String::new(),
+            ..Default::default()
+        };
+        assert!(should_run_proactive_ai(&sc_browser_ctx, &ai_on));
+
+        // Spotify Desktop & Apple Music MUST skip proactive AI (stay instant!)
+        let spotify_ctx = TrackContext {
+            source_site: "Spotify.exe".into(),
+            title: "Nơi Này Có Anh".into(),
+            artist: "Sơn Tùng M-TP".into(),
+            album: "m-tp M-TP".into(),
+            ..Default::default()
+        };
+        assert!(!should_run_proactive_ai(&spotify_ctx, &ai_on));
+
+        // Spotify Web inside Chrome has a non-empty album -> skip proactive AI!
+        let spotify_web_ctx = TrackContext {
+            source_site: "Chrome".into(),
+            title: "Blinding Lights".into(),
+            artist: "The Weeknd".into(),
+            album: "After Hours".into(),
+            ..Default::default()
+        };
+        assert!(!should_run_proactive_ai(&spotify_web_ctx, &ai_on));
+
+        // Respects `auto_verify = false` toggle
+        let mut ai_rescue_only = ai_on.clone();
+        ai_rescue_only.auto_verify = false;
+        assert!(!should_run_proactive_ai(&yt_ctx, &ai_rescue_only));
+    }
+
+    #[test]
+    fn test_vision_capability_detection_and_frame_sanitizer() {
+        let gemini = AiConfig {
+            provider: crate::config::AiProvider::Gemini,
+            api_key: "k".into(),
+            model: "gemini-2.5-flash-lite".into(),
+            ..Default::default()
+        };
+        assert!(resolver::model_likely_supports_vision(&gemini));
+
+        let deepseek = AiConfig {
+            provider: crate::config::AiProvider::OpenAiCompatible,
+            api_key: "k".into(),
+            model: "deepseek-chat".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            ..Default::default()
+        };
+        assert!(!resolver::model_likely_supports_vision(&deepseek));
+
+        let groq_vision = AiConfig {
+            provider: crate::config::AiProvider::OpenAiCompatible,
+            api_key: "k".into(),
+            model: "meta-llama/llama-4-scout-17b-16e-instruct".into(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+            ..Default::default()
+        };
+        assert!(resolver::model_likely_supports_vision(&groq_vision));
+
+        let valid_b64 = "A".repeat(256);
+        let data_url = format!("data:image/jpeg;base64,{valid_b64}");
+        assert_eq!(resolver::sanitize_inline_jpeg_b64(&data_url), Some(valid_b64));
+        assert!(resolver::sanitize_inline_jpeg_b64("too_short").is_none());
+        assert!(resolver::sanitize_inline_jpeg_b64(&"!".repeat(200)).is_none());
+    }
+
+    #[test]
+    fn test_english_titled_vietnamese_song_and_multi_artist_matching() {
+        let empty = std::collections::HashSet::new();
+        let vn_rap_lyrics = "[00:15.00] Thêm ly macchiato uống sáng cùng cà phê trứng";
+        // ASCII title "Breakfast" with unconfirmed ISO lang ("") MUST NOT penalize Vietnamese lyrics!
+        assert_eq!(
+            lyric_language_penalty(
+                vn_rap_lyrics,
+                "Breakfast",
+                ScriptLang::EnglishLatin,
+                "",
+                &empty,
+            ),
+            0.0
+        );
+        // Explicitly confirmed English track ("en") still penalizes Vietnamese translation/cover
+        assert!(
+            lyric_language_penalty(
+                vn_rap_lyrics,
+                "Shape of You",
+                ScriptLang::EnglishLatin,
+                "en",
+                &empty,
+            ) >= 450.0
+        );
+
+        // Multi-artist comma list matches individual/subset real artists cleanly while rejecting unrelated ones
+        assert!(
+            crate::providers::artist_similarity("DH, 151 GDucky, Minh", "GDucky") >= 0.70
+        );
+        assert!(
+            crate::providers::artist_similarity("DH, 151 GDucky, Minh", "DH, GDucky") >= 0.85
+        );
+        assert_eq!(
+            crate::providers::artist_similarity("DH, 151 GDucky, Minh", "Dove Cameron"),
+            0.0
+        );
+    }
+
+    #[test]
+    fn test_bilingual_vietsub_pipe_prioritizes_native_cjk_song_and_artist() {
+        let hyps = generate_query_hypotheses(
+            "[Vietsub+Pinyin] Biển, Đảo Và Em - Mã Dã (Crabbit) | 马也_Crabbit - 海屿你",
+            "EHPMusicChannel Tiếng Việt",
+        );
+        assert_eq!(hyps[0].0, "海屿你");
+        assert_eq!(hyps[0].1, "马也_Crabbit");
+        assert!(is_likely_reup_channel("EHPMusicChannel Tiếng Việt"));
+
+        let ctx = TrackContext {
+            video_id: "OmfG5jX1f3g".into(),
+            source_site: "www.youtube.com".into(),
+            title: "[Vietsub+Pinyin] Biển, Đảo Và Em - Mã Dã (Crabbit) | 马也_Crabbit - 海屿你"
+                .into(),
+            artist: "EHPMusicChannel Tiếng Việt".into(),
+            duration: 245.0,
+            ..Default::default()
+        };
+        let resolved = resolver::resolve_local(&ctx);
+        assert_eq!(resolved.canonical_title, "海屿你");
+        assert_eq!(resolved.canonical_artist, "马也_Crabbit");
+        assert_eq!(resolved.expected_lang, ScriptLang::Chinese);
     }
 }

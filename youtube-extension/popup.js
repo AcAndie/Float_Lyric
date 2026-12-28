@@ -1,28 +1,36 @@
 // Popup controller for Float Lyric:
-// Page 1: Read Mode & Web Story TTS Reader
-// Page 2: Live Remote Control & Settings for Float Lyric Windows Desktop App
+// 4-Tab Architecture: Music & Sync, Appearance, Web Story Reader (TTS), App Settings
 (function () {
   'use strict';
 
   const BRIDGE_BASE = 'http://127.0.0.1:18973';
   const PAGE_PREF_KEY = 'floatLyricPopupPage';
   const PENDING_EXT_RELOAD_KEY = 'floatLyricPendingExtReload';
+  const VALID_PAGES = new Set(['music', 'style', 'reader', 'settings']);
 
-  // Header & Navigation
+  // Header & 4-Tab Navigation
   const bridgePill = document.getElementById('bridgePill');
   const bridgeText = document.getElementById('bridgeText');
-  const tabReader = document.getElementById('tabReader');
-  const tabApp = document.getElementById('tabApp');
-  const tabAppDot = document.getElementById('tabAppDot');
-  const pageReader = document.getElementById('pageReader');
-  const pageApp = document.getElementById('pageApp');
+  const contentScroll = document.querySelector('.content-scroll');
+  const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
+  const tabMusicDot = document.getElementById('tabMusicDot');
+  const tabReaderDot = document.getElementById('tabReaderDot');
+  const tabSettingsDot = document.getElementById('tabSettingsDot');
+  const pages = {
+    music: document.getElementById('pageMusic'),
+    style: document.getElementById('pageStyle'),
+    reader: document.getElementById('pageReader'),
+    settings: document.getElementById('pageSettings'),
+  };
 
-  // Page 1 (TTS Reader) elements
+  // Reader (TTS) elements
   const statusTitle = document.getElementById('statusTitle');
   const statusSite = document.getElementById('statusSite');
   const statusProgress = document.getElementById('statusProgress');
   const errorMsg = document.getElementById('errorMsg');
   const btnPlayPause = document.getElementById('btnPlayPause');
+  const btnPlayPauseLabel = document.getElementById('btnPlayPauseLabel');
+  const icReaderPlayUse = document.getElementById('icReaderPlayUse');
   const btnNextChapter = document.getElementById('btnNextChapter');
   const btnPrev = document.getElementById('btnPrev');
   const btnNext = document.getElementById('btnNext');
@@ -35,12 +43,11 @@
   const chkReadMode = document.getElementById('chkReadMode');
   const chkAutoNext = document.getElementById('chkAutoNext');
 
-  // Page 2 (Desktop App Controls) elements
+  // Desktop App Controls elements
   const appOfflineView = document.getElementById('appOfflineView');
   const appOfflineTitle = document.getElementById('appOfflineTitle');
   const appOfflineDesc = document.getElementById('appOfflineDesc');
   const btnRetryApp = document.getElementById('btnRetryApp');
-  const appOnlineView = document.getElementById('appOnlineView');
 
   const appTrackTitle = document.getElementById('appTrackTitle');
   const appTrackArtist = document.getElementById('appTrackArtist');
@@ -53,9 +60,16 @@
   const candidateCountBadge = document.getElementById('candidateCountBadge');
   const candidateList = document.getElementById('candidateList');
   const btnAppLock = document.getElementById('btnAppLock');
+  const btnAppLockLabel = document.getElementById('btnAppLockLabel');
+  const icLockUse = document.getElementById('icLockUse');
   const btnAppVisible = document.getElementById('btnAppVisible');
+  const btnAppVisibleLabel = document.getElementById('btnAppVisibleLabel');
+  const icVisibleUse = document.getElementById('icVisibleUse');
   const btnAppPlayPause = document.getElementById('btnAppPlayPause');
+  const btnAppPlayPauseLabel = document.getElementById('btnAppPlayPauseLabel');
+  const icPlayPauseUse = document.getElementById('icPlayPauseUse');
   const btnAppShowcase = document.getElementById('btnAppShowcase');
+  const btnAppShowcaseLabel = document.getElementById('btnAppShowcaseLabel');
 
   // Fix Song Title / Manual Search & AI Trigger elements
   const fixTitleBadge = document.getElementById('fixTitleBadge');
@@ -63,6 +77,7 @@
   const inpFixArtist = document.getElementById('inpFixArtist');
   const btnFixSearch = document.getElementById('btnFixSearch');
   const btnAiIdentify = document.getElementById('btnAiIdentify');
+  const btnAiIdentifyLabel = document.getElementById('btnAiIdentifyLabel');
   const btnFixClear = document.getElementById('btnFixClear');
 
   const appOffsetValue = document.getElementById('appOffsetValue');
@@ -99,6 +114,7 @@
   const ytTracklistBadge = document.getElementById('ytTracklistBadge');
   const ytTracklistHint = document.getElementById('ytTracklistHint');
   const btnYtAiTracklist = document.getElementById('btnYtAiTracklist');
+  const btnYtAiTracklistLabel = document.getElementById('btnYtAiTracklistLabel');
   const btnYtTracklistAuto = document.getElementById('btnYtTracklistAuto');
   const ytTracklistError = document.getElementById('ytTracklistError');
   const ytTracklistList = document.getElementById('ytTracklistList');
@@ -112,11 +128,15 @@
   const aiModelField = document.getElementById('aiModelField');
   const selAiModel = document.getElementById('selAiModel');
   const btnLoadAiModels = document.getElementById('btnLoadAiModels');
+  const btnLoadAiModelsLabel = btnLoadAiModels ? btnLoadAiModels.querySelector('span') : null;
   const inpAiModelCustom = document.getElementById('inpAiModelCustom');
   const aiModelsOk = document.getElementById('aiModelsOk');
   const aiModelsErr = document.getElementById('aiModelsErr');
   const aiBaseUrlField = document.getElementById('aiBaseUrlField');
   const inpAiBaseUrl = document.getElementById('inpAiBaseUrl');
+  const aiOptionsField = document.getElementById('aiOptionsField');
+  const chkAiAutoVerify = document.getElementById('chkAiAutoVerify');
+  const chkAiSendImages = document.getElementById('chkAiSendImages');
   const btnSaveAiSettings = document.getElementById('btnSaveAiSettings');
 
   const AI_PRESETS = {
@@ -138,7 +158,8 @@
       needsKey: true,
       showUrl: false,
       models: [
-        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Chuẩn · Khuyên dùng)' },
+        { id: 'meta-llama/llama-4-scout-17b-16e-instruct', label: 'Llama 4 Scout (Đọc ảnh Vision · Khuyên dùng)' },
+        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Chỉ đọc chữ · Chuẩn)' },
         { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant (Siêu nhanh)' },
         { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B (Mạnh tiếng Trung/Nhật/Việt)' },
       ],
@@ -180,10 +201,10 @@
       needsKey: false,
       showUrl: true,
       models: [
-        { id: 'qwen2.5:7b', label: 'Qwen 2.5 7B (Mạnh tiếng Việt/Trung · Khuyên dùng)' },
+        { id: 'gemma3:4b', label: 'Gemma 3 4B (Đọc ảnh Vision · Khuyên dùng)' },
+        { id: 'qwen2.5vl:7b', label: 'Qwen 2.5 VL 7B (Vision · Mạnh Việt/Trung)' },
+        { id: 'qwen2.5:7b', label: 'Qwen 2.5 7B (Chỉ đọc chữ · Việt/Trung)' },
         { id: 'qwen2.5:3b', label: 'Qwen 2.5 3B (Nhẹ cho máy yếu)' },
-        { id: 'gemma3:4b', label: 'Gemma 3 4B (Nhanh · Đa ngôn ngữ)' },
-        { id: 'llama3.2:3b', label: 'Llama 3.2 3B (Nhẹ)' },
       ],
     },
     custom: {
@@ -282,6 +303,7 @@
   const chkAppLowRam = document.getElementById('chkAppLowRam');
   const chkAppAutostart = document.getElementById('chkAppAutostart');
 
+  const provCountBadge = document.getElementById('provCountBadge');
   const chkAutoSyncCc = document.getElementById('chkAutoSyncCc');
   const chkProvAmll = document.getElementById('chkProvAmll');
   const chkProvLrclib = document.getElementById('chkProvLrclib');
@@ -297,17 +319,19 @@
   const updateBannerTag = document.getElementById('updateBannerTag');
   const updateBannerNotes = document.getElementById('updateBannerNotes');
   const btnInstallUpdate = document.getElementById('btnInstallUpdate');
+  const btnInstallUpdateLabel = document.getElementById('btnInstallUpdateLabel');
   const btnReloadExt = document.getElementById('btnReloadExt');
   const btnOpenRelease = document.getElementById('btnOpenRelease');
   const appVersionMeta = document.getElementById('appVersionMeta');
   const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const btnCheckUpdateLabel = document.getElementById('btnCheckUpdateLabel');
   const btnCopyFeedback = document.getElementById('btnCopyFeedback');
   const updateInlineMsg = document.getElementById('updateInlineMsg');
   const feedbackInlineMsg = document.getElementById('feedbackInlineMsg');
 
   let currentTtsState = null;
   let activeTab = null;
-  let currentPage = 'reader';
+  let currentPage = 'music';
   let appConnected = false;
   let appState = null;
   let activeDragCount = 0;
@@ -346,20 +370,46 @@
   }
 
   // ================================================================
-  // Page Navigation
+  // 4-Tab Page Navigation
   // ================================================================
 
+  function normalizePage(page) {
+    if (page === 'app') return 'music';
+    return VALID_PAGES.has(page) ? page : 'music';
+  }
+
+  function syncVisiblePage() {
+    const isReader = currentPage === 'reader';
+    const showOffline = !isReader && !appConnected;
+
+    for (const btn of tabButtons) {
+      const isMatch = btn.dataset.page === currentPage;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-selected', String(isMatch));
+    }
+
+    appOfflineView.classList.toggle('hidden', !showOffline);
+
+    for (const [key, el] of Object.entries(pages)) {
+      if (!el) continue;
+      const shouldShow = key === currentPage && (key === 'reader' || appConnected);
+      el.classList.toggle('active', shouldShow);
+    }
+
+    // Keep update banner hidden on offline or reader tab (unless post-update extension reload is pending)
+    if (updateBanner && !pendingExtReloadTarget) {
+      if (isReader || !appConnected) {
+        updateBanner.classList.add('hidden');
+      } else if (appState?.updateStatus) {
+        renderUpdateUi(appState.updateStatus, appState.appVersion || '');
+      }
+    }
+  }
+
   function setPage(page, persist = true) {
-    currentPage = page === 'app' ? 'app' : 'reader';
-    const isApp = currentPage === 'app';
-
-    tabReader.classList.toggle('active', !isApp);
-    tabReader.setAttribute('aria-selected', String(!isApp));
-    tabApp.classList.toggle('active', isApp);
-    tabApp.setAttribute('aria-selected', String(isApp));
-
-    pageReader.classList.toggle('active', !isApp);
-    pageApp.classList.toggle('active', isApp);
+    currentPage = normalizePage(page);
+    syncVisiblePage();
+    if (contentScroll) contentScroll.scrollTop = 0;
 
     if (persist) {
       try {
@@ -369,22 +419,25 @@
       }
     }
 
-    if (isApp) {
+    if (currentPage !== 'reader') {
       void fetchAppState();
+      if (currentPage === 'music') {
+        void refreshYtTracklist();
+      }
       startAppPolling();
     } else {
       stopAppPolling();
     }
   }
 
-  tabReader.addEventListener('click', () => setPage('reader', true));
-  tabApp.addEventListener('click', () => setPage('app', true));
+  for (const btn of tabButtons) {
+    btn.addEventListener('click', () => setPage(btn.dataset.page, true));
+  }
 
   bridgePill.addEventListener('click', () => {
-    if (appConnected) {
-      setPage(currentPage === 'app' ? 'reader' : 'app', true);
+    if (currentPage === 'reader') {
+      setPage('music', true);
     } else {
-      setPage('app', true);
       void fetchAppState();
     }
   });
@@ -396,11 +449,11 @@
   function setConnectionVisual(online, legacyBuild = false) {
     appConnected = online;
     bridgePill.classList.toggle('online', online);
-    tabAppDot.classList.toggle('online', online);
-    bridgeText.textContent = online ? 'Đã kết nối App' : legacyBuild ? 'Cần bản App mới' : 'Chưa mở App';
+    bridgeText.textContent = online ? 'Đã kết nối' : legacyBuild ? 'Cần bản mới' : 'Chưa mở App';
 
-    appOnlineView.classList.toggle('hidden', !online);
-    appOfflineView.classList.toggle('hidden', online);
+    if (!online) {
+      tabMusicDot.classList.remove('live', 'warn');
+    }
 
     if (!online && legacyBuild) {
       appOfflineTitle.textContent = 'App đang chạy phiên bản cũ';
@@ -409,8 +462,10 @@
     } else if (!online) {
       appOfflineTitle.textContent = 'Chưa kết nối với Float Lyric Desktop';
       appOfflineDesc.innerHTML =
-        'Hãy mở ứng dụng <strong>float-lyric.exe</strong> trên Windows để chỉnh trực tiếp bù trễ lời, màu sắc, cỡ chữ và các thông số khác ngay tại đây.';
+        'Hãy mở ứng dụng <strong>float-lyric.exe</strong> trên Windows để điều khiển lời nhạc, màu sắc và cài đặt ngay tại đây.';
     }
+
+    syncVisiblePage();
   }
 
   function formatOffsetSec(ms) {
@@ -424,6 +479,7 @@
     appOffsetValue.classList.remove('neg', 'zero');
     if (ms < 0) appOffsetValue.classList.add('neg');
     else if (ms === 0) appOffsetValue.classList.add('zero');
+    btnOffReset.classList.toggle('has-offset', Math.abs(ms || 0) >= 1);
     appOffsetRange.value = String(Math.max(-30000, Math.min(30000, ms)));
   }
 
@@ -643,10 +699,11 @@
       lastRenderedCandidateKey = '';
     }
 
-    // AI execution plan transparency box (keywords + platform order + Vietnamese reason)
+    // AI execution plan transparency box (OCR from image + keywords + platform order + Vietnamese reason)
     const hasAiPlan =
       !st.showcaseActive &&
-      (Boolean(st.aiReason) ||
+      (Boolean(st.aiOcrText) ||
+        Boolean(st.aiReason) ||
         (st.resolvedSource && st.resolvedSource.startsWith('AI')) ||
         (Array.isArray(st.resolvedKeywords) && st.resolvedKeywords.length > 0));
     if (hasAiPlan) {
@@ -662,6 +719,9 @@
         row.appendChild(document.createTextNode(val));
         appAiPlanBox.appendChild(row);
       };
+      if (st.aiOcrText) {
+        appendRow('Đọc từ ảnh: ', st.aiOcrText);
+      }
       if (Array.isArray(st.resolvedKeywords) && st.resolvedKeywords.length > 0) {
         appendRow('Từ khóa AI: ', st.resolvedKeywords.join(' · '));
       }
@@ -684,7 +744,10 @@
     fixTitleBadge.classList.toggle('hidden', !st.hasQueryOverride);
     btnFixClear.classList.toggle('hidden', !st.hasQueryOverride);
     const isTts = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
-    const aiRunningHint = Boolean(st.statusHint && st.statusHint.includes('AI đang nhận diện'));
+    const aiRunningHint = Boolean(
+      st.statusHint &&
+        (st.statusHint.includes('AI đang nhận diện') || st.statusHint.includes('AI đang phân tích')),
+    );
     if (aiIdentifyPending && !aiRunningHint && (st.matchedTitle || st.aiReason || st.statusHint)) {
       aiIdentifyPending = false;
       if (aiIdentifyTimer !== null) {
@@ -696,7 +759,7 @@
     btnFixSearch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTts;
     btnAiIdentify.disabled =
       aiBusy || !aiEnabled || !st.trackTitle || Boolean(st.showcaseActive) || isTts;
-    btnAiIdentify.textContent = aiBusy ? '🤖 Đang phân tích...' : '🤖 Dùng AI';
+    btnAiIdentifyLabel.textContent = aiBusy ? 'Đang phân tích...' : 'Dùng AI';
 
     if (st.trackTitle !== lastPrefilledTrackTitle) {
       lastPrefilledTrackTitle = st.trackTitle || '';
@@ -728,7 +791,16 @@
       ollama: 'Ollama',
       custom: 'Tùy chỉnh',
     };
-    aiStatusBadge.textContent = presetBadgeNames[detectedPreset] || 'Đang tắt';
+    const aiBadgeText = presetBadgeNames[detectedPreset] || 'Đang tắt';
+    aiStatusBadge.textContent = aiBadgeText;
+    aiStatusBadge.classList.remove('badge-muted', 'badge-accent', 'badge-warn');
+    if (detectedPreset === 'disabled') {
+      aiStatusBadge.classList.add('badge-muted');
+    } else if (aiBadgeText === 'Thiếu key') {
+      aiStatusBadge.classList.add('badge-warn');
+    } else {
+      aiStatusBadge.classList.add('badge-accent');
+    }
     if (!aiSettingsSyncedOnce) {
       aiSettingsSyncedOnce = true;
       selAiPreset.value = detectedPreset;
@@ -738,14 +810,16 @@
       const sameVendorKey = presetMatchesSavedKey(selAiPreset.value);
       aiKeyState.textContent = sameVendorKey ? 'Đã lưu key' : '';
     }
+    chkAiAutoVerify.checked = st.aiAutoVerify !== false;
+    chkAiSendImages.checked = st.aiSendImages !== false;
 
     if (!st.visible) {
       appLyricHint.textContent =
-        'Khung lời đang bị ẩn — bấm "🙈 Đang ẩn lời" (hoặc Ctrl+Alt+H) để hiện lại.';
+        'Khung lời đang bị ẩn — bấm "Đang ẩn" (hoặc Ctrl+Alt+H) để hiện lại.';
       appLyricHint.style.display = 'block';
     } else if (st.showcaseActive) {
       appLyricHint.textContent =
-        'Đang ở chế độ Chạy thử — bấm "✨ Đang chạy thử" lần nữa để quay về lời nhạc thật.';
+        'Đang ở chế độ Chạy thử — bấm "Đang thử" lần nữa để quay về lời nhạc thật.';
       appLyricHint.style.display = 'block';
     } else if (st.trackTitle && st.bubblesCount === 0 && st.statusHint) {
       appLyricHint.textContent = st.statusHint;
@@ -754,16 +828,29 @@
       appLyricHint.style.display = 'none';
     }
 
-    // Quick action buttons
-    btnAppLock.textContent = st.locked ? '🔒 Đang khóa khung' : '🔓 Đang mở khung';
-    btnAppLock.classList.toggle('active-pill', Boolean(st.locked));
+    // Quick action dock buttons (icons + concise labels)
+    icLockUse.setAttribute('href', st.locked ? '#ic-lock' : '#ic-unlock');
+    btnAppLockLabel.textContent = st.locked ? 'Đã khóa' : 'Mở khóa';
+    btnAppLock.classList.toggle('is-active', Boolean(st.locked));
 
-    btnAppVisible.textContent = st.visible ? '👁 Đang hiện lời' : '🙈 Đang ẩn lời';
-    btnAppVisible.classList.toggle('active-pill', !st.visible);
+    icVisibleUse.setAttribute('href', st.visible ? '#ic-eye' : '#ic-eye-off');
+    btnAppVisibleLabel.textContent = st.visible ? 'Đang hiện' : 'Đang ẩn';
+    btnAppVisible.classList.toggle('is-warn', !st.visible);
 
-    btnAppPlayPause.textContent = st.isPlaying ? '⏸ Tạm dừng' : '▶ Phát nhạc';
-    btnAppShowcase.textContent = st.showcaseActive ? '✨ Đang chạy thử' : '✨ Chạy thử';
-    btnAppShowcase.classList.toggle('active-pill', Boolean(st.showcaseActive));
+    icPlayPauseUse.setAttribute('href', st.isPlaying ? '#ic-pause' : '#ic-play');
+    btnAppPlayPauseLabel.textContent = st.isPlaying ? 'Tạm dừng' : 'Phát nhạc';
+    btnAppPlayPause.classList.toggle('is-active', Boolean(st.isPlaying));
+
+    btnAppShowcaseLabel.textContent = st.showcaseActive ? 'Đang thử' : 'Chạy thử';
+    btnAppShowcase.classList.toggle('is-active', Boolean(st.showcaseActive));
+
+    // Music tab indicator dot
+    tabMusicDot.classList.remove('live', 'warn');
+    if (!st.visible) {
+      tabMusicDot.classList.add('warn');
+    } else if (st.isPlaying) {
+      tabMusicDot.classList.add('live');
+    }
 
     // Offset, Remix Tempo / Tap-Sync & override
     if (activeDragCount === 0) {
@@ -821,6 +908,17 @@
     chkProvNetease.checked = Boolean(st.enableNetease);
     chkProvKugou.checked = Boolean(st.enableKugou);
 
+    if (provCountBadge) {
+      const enabledCount = [
+        st.enableAmll,
+        st.enableLrclib,
+        st.enableQqmusic,
+        st.enableNetease,
+        st.enableKugou,
+      ].filter(Boolean).length;
+      provCountBadge.textContent = `${enabledCount}/5 nguồn`;
+    }
+
     // Auto-Updater & Version info
     const curAppVer = st.appVersion || '';
     appVersionMeta.textContent = EXT_VERSION
@@ -834,14 +932,16 @@
     const latest = up?.latestVersion || '';
     const notes = (up?.releaseNotes || '').trim();
     const canSelf = up?.canSelfUpdate !== false;
+    const hideBannerOnReader = currentPage === 'reader';
 
     // If app just finished relaunching onto the newly installed version, offer 1-click Extension reload!
     if (pendingExtReloadTarget && curAppVer && curAppVer === pendingExtReloadTarget) {
       updateBanner.classList.remove('hidden');
-      updateBannerTitle.textContent = `✓ App đã cập nhật lên v${curAppVer}!`;
+      tabSettingsDot.classList.add('live');
+      updateBannerTitle.textContent = `App đã cập nhật lên v${curAppVer}`;
       updateBannerTag.textContent = 'Cần nạp lại Ext';
       updateBannerNotes.textContent =
-        'Bấm "↻ Nạp lại Extension" bên dưới để tải bản Extension mới nhất (không cần mở chrome://extensions).';
+        'Bấm "Nạp lại Extension" bên dưới để tải bản Extension mới nhất (không cần mở chrome://extensions).';
       updateBannerNotes.classList.remove('hidden');
       btnInstallUpdate.classList.add('hidden');
       btnOpenRelease.classList.add('hidden');
@@ -852,24 +952,25 @@
     }
 
     if (stage === 'available' || stage === 'downloading' || stage === 'installing' || stage === 'ready_to_restart') {
-      updateBanner.classList.remove('hidden');
+      tabSettingsDot.classList.add('live');
+      updateBanner.classList.toggle('hidden', hideBannerOnReader || !appConnected);
       btnReloadExt.classList.add('hidden');
       btnInstallUpdate.classList.remove('hidden');
       btnOpenRelease.classList.remove('hidden');
       updateBannerTag.textContent = latest ? `v${latest}` : '';
 
       if (stage === 'available') {
-        updateBannerTitle.textContent = `⬆ Có bản Float Lyric mới v${latest}`;
+        updateBannerTitle.textContent = `Có bản Float Lyric mới v${latest}`;
         btnInstallUpdate.disabled = false;
-        btnInstallUpdate.textContent = canSelf ? '⬇ Cập nhật 1-click' : '🌐 Tải trên GitHub';
+        btnInstallUpdateLabel.textContent = canSelf ? 'Cập nhật 1-click' : 'Tải trên GitHub';
       } else if (stage === 'downloading' || stage === 'installing') {
-        updateBannerTitle.textContent = `⏳ Đang tải & cài v${latest}...`;
+        updateBannerTitle.textContent = `Đang tải & cài v${latest}...`;
         btnInstallUpdate.disabled = true;
-        btnInstallUpdate.textContent = 'Đang cập nhật...';
+        btnInstallUpdateLabel.textContent = 'Đang cập nhật...';
       } else {
-        updateBannerTitle.textContent = `✓ Đã cài v${latest} · Đang khởi động lại App...`;
+        updateBannerTitle.textContent = `Đã cài v${latest} · Đang khởi động lại...`;
         btnInstallUpdate.disabled = true;
-        btnInstallUpdate.textContent = 'Đang khởi động lại...';
+        btnInstallUpdateLabel.textContent = 'Đang khởi động lại...';
       }
 
       if (notes) {
@@ -880,9 +981,10 @@
       }
       updateInlineMsg.style.display = 'none';
     } else {
+      tabSettingsDot.classList.remove('live');
       updateBanner.classList.add('hidden');
       btnCheckUpdate.disabled = stage === 'checking';
-      btnCheckUpdate.textContent = stage === 'checking' ? '↻ Đang kiểm tra...' : '↻ Kiểm tra cập nhật';
+      btnCheckUpdateLabel.textContent = stage === 'checking' ? 'Đang kiểm tra...' : 'Kiểm tra cập nhật';
       if (stage === 'up_to_date' && up?.message) {
         updateInlineMsg.style.color = '#4ade80';
         updateInlineMsg.textContent = `✓ ${up.message}`;
@@ -955,6 +1057,7 @@
     aiKeyField.classList.toggle('hidden', !preset.needsKey);
     aiModelField.classList.toggle('hidden', !on);
     aiBaseUrlField.classList.toggle('hidden', !preset.showUrl);
+    aiOptionsField.classList.toggle('hidden', !on);
     aiKeyState.textContent = hasKey ? 'Đã lưu key' : '';
     inpAiApiKey.placeholder = hasKey
       ? 'Đã lưu key (nhập mới để thay đổi)'
@@ -990,9 +1093,9 @@
     ytTracklistTitle.textContent =
       count >= 2
         ? info.aiExtracted
-          ? `🤖 AI List nhạc (${count} bài)`
-          : `🎵 List nhạc mô tả (${count} bài)`
-        : '🎵 Video dài — Tách List nhạc bằng AI';
+          ? `AI List nhạc (${count} bài)`
+          : `List nhạc mô tả (${count} bài)`
+        : 'Video dài — Tách List nhạc bằng AI';
     ytTracklistBadge.textContent = isManual
       ? 'Đang chọn tay'
       : info.aiExtracted
@@ -1006,7 +1109,7 @@
             : 'Chưa tách';
     ytTracklistHint.textContent =
       count < 2
-        ? 'Video dài chưa tách được list tự động · Bấm "🤖 AI tách list" để đọc mô tả!'
+        ? 'Video dài chưa tách được list tự động · Bấm "AI tách list" để đọc mô tả'
         : info.hasTimestamps
           ? info.autoEnabled
             ? 'Tự tìm lời từng bài theo mốc giờ · Bấm bài khác để đổi nhanh'
@@ -1066,9 +1169,11 @@
   function startAppPolling() {
     stopAppPolling();
     appPollTimer = setInterval(() => {
-      if (currentPage === 'app' && activeDragCount === 0 && controlInFlight === 0) {
+      if (currentPage !== 'reader' && activeDragCount === 0 && controlInFlight === 0) {
         void fetchAppState();
-        void refreshYtTracklist();
+        if (currentPage === 'music') {
+          void refreshYtTracklist();
+        }
       }
     }, 1500);
   }
@@ -1241,7 +1346,7 @@
   btnYtAiTracklist.addEventListener('click', async () => {
     if (!activeTab?.id || !lastYtRawMeta || btnYtAiTracklist.disabled) return;
     btnYtAiTracklist.disabled = true;
-    btnYtAiTracklist.textContent = '🤖 Đang tách...';
+    btnYtAiTracklistLabel.textContent = 'Đang tách...';
     ytTracklistError.style.display = 'none';
     try {
       const res = await fetch(`${BRIDGE_BASE}/ai-tracklist`, {
@@ -1268,7 +1373,7 @@
       ytTracklistError.style.display = 'block';
     } finally {
       btnYtAiTracklist.disabled = false;
-      btnYtAiTracklist.textContent = '🤖 AI tách list';
+      btnYtAiTracklistLabel.textContent = 'AI tách list';
     }
   });
 
@@ -1297,18 +1402,39 @@
     userEditedFixFields = false;
     void sendAppControl({ action: 'clear_query_override' });
   });
-  btnAiIdentify.addEventListener('click', () => {
+  btnAiIdentify.addEventListener('click', async () => {
     if (btnAiIdentify.disabled) return;
     aiIdentifyPending = true;
     btnAiIdentify.disabled = true;
-    btnAiIdentify.textContent = '🤖 Đang phân tích...';
+    btnAiIdentifyLabel.textContent = 'Đang phân tích...';
     if (aiIdentifyTimer !== null) clearTimeout(aiIdentifyTimer);
     aiIdentifyTimer = setTimeout(() => {
       aiIdentifyPending = false;
       aiIdentifyTimer = null;
       if (appState) renderAppState(appState);
-    }, 7500);
-    void sendAppControl({ action: 'trigger_ai_identify' });
+    }, 11000);
+    // Grab a fresh live video frame right now (especially useful on 1-hour mixes or after dark MV intros!)
+    let freshFrame = '';
+    if (
+      activeTab?.id &&
+      activeTab?.url &&
+      /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url)
+    ) {
+      try {
+        const cap = await Promise.race([
+          chrome.tabs.sendMessage(activeTab.id, { type: 'FL_YT_CAPTURE_FRAME' }),
+          new Promise((resolve) => setTimeout(() => resolve(null), 300)),
+        ]);
+        if (cap?.ok && typeof cap.videoFrameJpeg === 'string') {
+          freshFrame = cap.videoFrameJpeg;
+        }
+      } catch {
+        // Ignore if content script not ready
+      }
+    }
+    const patch = { action: 'trigger_ai_identify' };
+    if (freshFrame) patch.videoFrameJpeg = freshFrame;
+    void sendAppControl(patch);
   });
 
   // Optional AI Settings panel (Preset + Model Dropdown + Live Model Loader)
@@ -1333,7 +1459,7 @@
     const preset = AI_PRESETS[key];
     if (!preset || preset.provider === 'disabled' || btnLoadAiModels.disabled) return;
     btnLoadAiModels.disabled = true;
-    btnLoadAiModels.textContent = '↻ ...';
+    if (btnLoadAiModelsLabel) btnLoadAiModelsLabel.textContent = '...';
     aiModelsOk.style.display = 'none';
     aiModelsErr.style.display = 'none';
     try {
@@ -1365,7 +1491,7 @@
       aiModelsErr.style.display = 'block';
     } finally {
       btnLoadAiModels.disabled = false;
-      btnLoadAiModels.textContent = '↻ Tải';
+      if (btnLoadAiModelsLabel) btnLoadAiModelsLabel.textContent = 'Tải';
     }
   });
 
@@ -1383,6 +1509,8 @@
       aiProvider: preset.provider,
       aiModel: chosenModel,
       aiBaseUrl: baseUrl,
+      aiAutoVerify: chkAiAutoVerify.checked,
+      aiSendImages: chkAiSendImages.checked,
     };
     const typedKey = (inpAiApiKey.value || '').trim();
     if (typedKey) {
@@ -1496,6 +1624,8 @@
     [chkAppLowRam, 'lowRamMode'],
     [chkAppAutostart, 'autostart'],
     [chkAutoSyncCc, 'autoSyncWithCc'],
+    [chkAiAutoVerify, 'aiAutoVerify'],
+    [chkAiSendImages, 'aiSendImages'],
     [chkProvAmll, 'enableAmll'],
     [chkProvLrclib, 'enableLrclib'],
     [chkProvQq, 'enableQqmusic'],
@@ -1523,7 +1653,7 @@
   // Auto-Updater & Tester Feedback controls
   btnCheckUpdate.addEventListener('click', () => {
     btnCheckUpdate.disabled = true;
-    btnCheckUpdate.textContent = '↻ Đang kiểm tra...';
+    btnCheckUpdateLabel.textContent = 'Đang kiểm tra...';
     void sendAppControl({ action: 'check_update' });
   });
 
@@ -1534,7 +1664,7 @@
       chrome.storage.local.set({ [PENDING_EXT_RELOAD_KEY]: targetVer }).catch(() => {});
     }
     btnInstallUpdate.disabled = true;
-    btnInstallUpdate.textContent = 'Đang tải...';
+    btnInstallUpdateLabel.textContent = 'Đang tải...';
     void sendAppControl({ action: 'install_update' });
   });
 
@@ -1629,12 +1759,17 @@
     const isActive = st.status === 'playing' || st.status === 'paused';
     const sameTab = activeTab && st.tabId === activeTab.id;
 
-    if (st.status === 'playing') {
-      btnPlayPause.textContent = sameTab ? '⏸ Tạm dừng' : '▶ Đọc trang này';
+    tabReaderDot.classList.toggle('live', isActive);
+
+    if (st.status === 'playing' && sameTab) {
+      icReaderPlayUse.setAttribute('href', '#ic-pause');
+      btnPlayPauseLabel.textContent = 'Tạm dừng';
     } else if (st.status === 'paused' && sameTab) {
-      btnPlayPause.textContent = '▶ Tiếp tục đọc';
+      icReaderPlayUse.setAttribute('href', '#ic-play');
+      btnPlayPauseLabel.textContent = 'Tiếp tục đọc';
     } else {
-      btnPlayPause.textContent = '▶ Đọc trang này';
+      icReaderPlayUse.setAttribute('href', '#ic-play');
+      btnPlayPauseLabel.textContent = 'Đọc trang này';
     }
 
     btnPrev.disabled = !isActive || st.currentIdx <= 0;
@@ -1647,7 +1782,13 @@
         st.status === 'playing'
           ? `Đang đọc · ${st.hostname || 'Web'}`
           : `Đang tạm dừng · ${st.hostname || 'Web'}`;
-      statusProgress.textContent = st.total > 0 ? `Câu ${st.currentIdx + 1}/${st.total}` : '';
+      if (st.total > 0) {
+        statusProgress.textContent = `Câu ${st.currentIdx + 1}/${st.total}`;
+        statusProgress.classList.remove('hidden');
+      } else {
+        statusProgress.textContent = '';
+        statusProgress.classList.add('hidden');
+      }
       btnNextChapter.disabled = !st.nextUrl && !activeTab;
     } else {
       statusTitle.textContent = activeTab?.title || 'Sẵn sàng đọc trang hiện tại';
@@ -1659,6 +1800,7 @@
         statusSite.textContent = 'Mở trang truyện hoặc báo';
       }
       statusProgress.textContent = '';
+      statusProgress.classList.add('hidden');
       btnNextChapter.disabled = !activeTab?.id;
     }
 
@@ -1716,7 +1858,7 @@
       return;
     }
     btnPlayPause.disabled = true;
-    btnPlayPause.textContent = 'Đang tách chữ...';
+    btnPlayPauseLabel.textContent = 'Đang tách chữ...';
     const r = await sendMsg({ type: 'FL_TTS_START_TAB', tabId: activeTab.id, fromSelection: false });
     btnPlayPause.disabled = false;
     if (r?.state) {
@@ -1724,7 +1866,8 @@
     } else if (r?.error) {
       errorMsg.textContent = r.error;
       errorMsg.style.display = 'block';
-      btnPlayPause.textContent = '▶ Đọc trang này';
+      icReaderPlayUse.setAttribute('href', '#ic-play');
+      btnPlayPauseLabel.textContent = 'Đọc trang này';
     }
   });
 
@@ -1847,9 +1990,11 @@
     if (ttsBusy) {
       setPage('reader', false);
     } else if (connected && isMediaSite) {
-      setPage('app', false);
-    } else if (savedPage === 'app' || savedPage === 'reader') {
-      setPage(savedPage, false);
+      setPage('music', false);
+    } else if (savedPage === 'app' || VALID_PAGES.has(savedPage)) {
+      setPage(normalizePage(savedPage), false);
+    } else if (connected) {
+      setPage('music', false);
     } else {
       setPage('reader', false);
     }

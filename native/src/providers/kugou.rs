@@ -2,7 +2,7 @@ use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
-use crate::providers::{is_version_mismatch, token_similarity};
+use crate::providers::{artist_similarity, is_version_mismatch, token_similarity};
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -110,7 +110,7 @@ pub async fn search(
             let a_sim = if artist.is_empty() {
                 None
             } else {
-                Some(token_similarity(&artist, &c.singer))
+                Some(artist_similarity(&artist, &c.singer))
             };
             let d_sec = c.duration / 1000.0;
             let cand_dur = if d_sec > 5.0 { Some(d_sec) } else { None };

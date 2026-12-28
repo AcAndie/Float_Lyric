@@ -5,7 +5,10 @@ use crate::lrc::{has_lrc_timestamps, LyricFormat};
 use crate::logger;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
-use crate::providers::{choose_secondary_lrc, is_version_mismatch, token_similarity, BROWSER_USER_AGENT};
+use crate::providers::{
+    artist_similarity, choose_secondary_lrc, is_version_mismatch, token_similarity,
+    BROWSER_USER_AGENT,
+};
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -137,7 +140,7 @@ fn rank_qq_songs(
             let a_sim = if artist.is_empty() {
                 None
             } else {
-                Some(token_similarity(artist, &singers))
+                Some(artist_similarity(artist, &singers))
             };
             let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
             let cand_label = format!("{name} {album_name}");

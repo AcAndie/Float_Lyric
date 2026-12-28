@@ -1,7 +1,7 @@
 use crate::lrc::LyricFormat;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
-use crate::providers::{is_version_mismatch, token_similarity};
+use crate::providers::{artist_similarity, is_version_mismatch, token_similarity};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -58,7 +58,7 @@ pub fn score_lrclib_item_detailed(
         let a_sim_opt = if ha.is_empty() {
             None
         } else {
-            Some(token_similarity(ha, &it.artist_name))
+            Some(artist_similarity(ha, &it.artist_name))
         };
         let rank = t_sim * 620.0 + a_sim_opt.unwrap_or(0.45) * 340.0;
         if rank > best_pair_rank {

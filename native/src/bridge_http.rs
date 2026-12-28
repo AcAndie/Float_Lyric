@@ -16,7 +16,7 @@ use tokio::sync::{oneshot, Semaphore};
 pub const BRIDGE_PORT: u16 = 18973;
 const MAX_CONCURRENT_CONNS: usize = 8;
 const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MB max payload for /update
-const MAX_CONTROL_BODY_BYTES: usize = 16 * 1024; // 16 KB max payload for /control
+const MAX_CONTROL_BODY_BYTES: usize = 256 * 1024; // 256 KB max payload for /control (allows optional fresh JPEG frame on AI identify)
 const MAX_AI_TRACKLIST_BODY_BYTES: usize = 48 * 1024; // 48 KB max payload for /ai-tracklist (long 1h descriptions)
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
@@ -97,6 +97,12 @@ pub struct ExtensionMediaPacket {
     pub preferred_providers: Vec<String>,
     #[serde(default)]
     pub search_keywords: Vec<String>,
+    /// Best YouTube cover/thumbnail URL for Vision AI OCR
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    /// Lightweight base64 JPEG frame captured from `<video>` (sent once per video/track change for Vision AI OCR)
+    #[serde(default)]
+    pub video_frame_jpeg: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -281,6 +287,7 @@ pub struct AppRemoteState {
     pub resolved_providers: Vec<String>,
     pub resolved_keywords: Vec<String>,
     pub ai_reason: String,
+    pub ai_ocr_text: String,
     pub matched_title: String,
     pub matched_artist: String,
     pub has_query_override: bool,
@@ -288,6 +295,8 @@ pub struct AppRemoteState {
     pub ai_model: String,
     pub ai_base_url: String,
     pub ai_has_api_key: bool,
+    pub ai_auto_verify: bool,
+    pub ai_send_images: bool,
     pub update_status: UpdateStatus,
 }
 
@@ -338,6 +347,10 @@ pub struct RemoteControlPatch {
     pub ai_api_key: Option<String>,
     pub ai_model: Option<String>,
     pub ai_base_url: Option<String>,
+    pub ai_auto_verify: Option<bool>,
+    pub ai_send_images: Option<bool>,
+    /// Optional fresh base64 JPEG captured from the live `<video>` when clicking "Dùng AI"
+    pub video_frame_jpeg: Option<String>,
 }
 
 pub struct BridgeControlRequest {
@@ -1121,7 +1134,15 @@ mod tests {
             RequestValidation::Control { content_length: 24 }
         );
 
-        let ctrl_oversized = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: application/json\r\nContent-Length: 32000";
+        let ctrl_frame_ok = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: application/json\r\nContent-Length: 64000";
+        assert_eq!(
+            validate_http_headers(ctrl_frame_ok),
+            RequestValidation::Control {
+                content_length: 64000
+            }
+        );
+
+        let ctrl_oversized = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: application/json\r\nContent-Length: 300000";
         assert_eq!(
             validate_http_headers(ctrl_oversized),
             RequestValidation::Reject {
@@ -1160,6 +1181,7 @@ mod tests {
             api_key: "sk-openai-only".into(),
             model: "gpt-4o-mini".into(),
             base_url: "https://api.openai.com/v1".into(),
+            ..Default::default()
         };
         let req_same = AiModelsRequest {
             provider: AiProvider::OpenAiCompatible,

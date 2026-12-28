@@ -18,6 +18,11 @@
   let requestedPreferredCcLang = '';
   let sentCaptionsForVideo = '';
   let sentMetaKey = '';
+  let sentFrameForKey = '';
+  let frameRetryForKey = '';
+  let frameRetryTimer = null;
+  let frameCanvas = null;
+  let lumaCanvas = null;
   let lastLiveCaption = '';
   let lastSentKey = '';
   let observedContainer = null;
@@ -39,6 +44,7 @@
     chapters: [],
     musicAttribution: null,
     musicAttributions: [],
+    thumbnailUrl: '',
   };
 
   // Parsed description / chapter / Content ID / AI music tracklist for Nonstop / Mix / Album videos
@@ -109,35 +115,68 @@
     return '';
   }
 
-  function looksLikeMusicTracklist(tracks, videoTitle, description) {
+  function looksLikeMusicTracklist(tracks, videoTitle, description, videoDur) {
     if (!Array.isArray(tracks) || tracks.length < 2) return false;
     const nonGeneric = tracks.filter((t) => !isGenericNonMusicChapter(t.label));
     if (nonGeneric.length < 2) return false;
+
+    // 1. Tracklist MUST start near the beginning of the video (<= 90s), not jump straight into minute 3!
+    if (typeof tracks[0].startSec === 'number' && tracks[0].startSec > 90) return false;
+
+    // 2. Reject pasted lyric timestamps or tiny non-song chapters (real songs average >= 35s apart!)
+    if (tracks.length >= 2) {
+      const span = tracks[tracks.length - 1].startSec - tracks[0].startSec;
+      const avgGap = span / (tracks.length - 1);
+      if (avgGap < 35) return false;
+    }
+
+    // 3. Check if the VIDEO TITLE itself explicitly indicates a multi-song mix / compilation / mashup
+    const titleNorm = (videoTitle || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/gi, 'd')
+      .toLowerCase();
+    const titleHasMultiSongCue =
+      /\b(nonstop|mashup|medley|lien khuc|tuyen tap|full album|playlist|tracklist|setlist|mixtape|megamix|dj set|1 hour|2 hours|1 tieng|2 tieng|list nhac|tong hop|nhung bai hat|top \d+|nhac san|album)\b/.test(
+        titleNorm,
+      );
+
+    // 4. Single-song videos (< 7 minutes) MUST NEVER auto-hijack unless title explicitly says Mashup/Medley/Nonstop/Album!
+    const durSec = Number.isFinite(videoDur) ? videoDur : 0;
+    if (durSec > 0 && durSec < 420 && !titleHasMultiSongCue) {
+      return false;
+    }
 
     const withSep = nonGeneric.filter((t) =>
       /\s(-|–|—|\||｜|by|ft\.?|feat\.?|x)\s/i.test(t.label),
     ).length;
     const sepRatio = withSep / nonGeneric.length;
 
-    const ctx = `${videoTitle || ''} ${(description || '').slice(0, 600)}`
+    // Reject if most entries look like tutorial/talk chapters
+    if (nonGeneric.length < tracks.length * 0.6) return false;
+
+    // For long videos (>= 7 min) without explicit title cue, require at least 3 distinct songs
+    if (!titleHasMultiSongCue && nonGeneric.length < 3) return false;
+
+    const descNorm = (description || '')
+      .slice(0, 600)
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/đ/gi, 'd')
       .toLowerCase();
-    const hasMusicCue =
-      /\b(remix|nonstop|vinahouse|lofi|lo-fi|mashup|medley|playlist|tracklist|setlist|mix|full album|album|nhac|tuyen tap|lien khuc|bai hat|list nhac|chill|ballad|edm|ost|cover|acoustic|piano|guitar|rap|vpop|kpop|jpop|cpop|songs|music|beat|bgm)\b/.test(
-        ctx,
+    const hasTracklistCue =
+      titleHasMultiSongCue ||
+      /\b(tracklist|list nhac|danh sach bai hat|playlist|setlist|nonstop|medley|lien khuc|tuyen tap|full album|mashup)\b/.test(
+        descNorm,
       );
 
-    // Reject if most entries look like tutorial/talk chapters
-    if (nonGeneric.length < tracks.length * 0.6) return false;
-    return (sepRatio >= 0.45 && nonGeneric.length >= 2) || (hasMusicCue && nonGeneric.length >= 2);
+    return (sepRatio >= 0.45 && nonGeneric.length >= 2) || (hasTracklistCue && nonGeneric.length >= 2);
   }
 
   function parseTimestampedLines(description, maxDur) {
     if (!description) return [];
     const lines = description.split(/\r?\n/);
-    const out = [];
+    const rawEntries = [];
     const leadingRe =
       /^\s*(?:\d{1,3}[\.\)\-]\s*)?[\[\(\{]?(\d{1,2}:\d{2}(?::\d{2})?)[\]\)\}]?\s*(?:[-–—|:•·>»]+\s*)?(.+?)\s*$/;
     const trailingRe =
@@ -145,10 +184,13 @@
 
     for (const rawLine of lines) {
       const trimmed = rawLine.trim();
-      if (!trimmed || trimmed.length < 6 || /^https?:\/\//i.test(trimmed)) continue;
+      if (!trimmed || trimmed.length < 6 || /https?:\/\/|youtu\.be\/|youtube\.com\//i.test(trimmed)) {
+        continue;
+      }
 
       let startSec = null;
       let rawLabel = '';
+      let isTrailingParen = false;
       const mLead = trimmed.match(leadingRe);
       if (mLead) {
         startSec = parseTimestampSec(mLead[1]);
@@ -158,6 +200,8 @@
         if (mTrail) {
           startSec = parseTimestampSec(mTrail[2]);
           rawLabel = mTrail[1];
+          // Trailing `(03:56)` is very often a recommended song's DURATION, not a video start timestamp!
+          isTrailingParen = /[\(\[\{]\d{1,2}:\d{2}(?::\d{2})?[\)\]\}]\s*$/.test(trimmed);
         }
       }
       if (startSec === null) continue;
@@ -165,9 +209,29 @@
 
       const label = cleanTrackLabel(rawLabel);
       if (!label) continue;
-      out.push({ startSec, label });
+      rawEntries.push({ startSec, label, isTrailingParen });
     }
 
+    if (rawEntries.length < 2) return [];
+
+    // Reject recommendation/promo lists with song durations like `Song A (3:56)` followed by `Song B (3:12)`:
+    // Real YouTube tracklists appear in strictly increasing chronological order and start near 00:00!
+    let backwardsCount = 0;
+    let trailingParenCount = 0;
+    for (let i = 0; i < rawEntries.length; i++) {
+      if (rawEntries[i].isTrailingParen) trailingParenCount++;
+      if (i > 0 && rawEntries[i].startSec < rawEntries[i - 1].startSec) {
+        backwardsCount++;
+      }
+    }
+    if (backwardsCount >= 1 && (backwardsCount * 2 >= rawEntries.length || trailingParenCount >= 1)) {
+      return [];
+    }
+    if (trailingParenCount === rawEntries.length && rawEntries[0].startSec > 30) {
+      return [];
+    }
+
+    const out = rawEntries.map(({ startSec, label }) => ({ startSec, label }));
     out.sort((a, b) => a.startSec - b.startSec);
     // Deduplicate entries within 2 seconds of each other
     const dedup = [];
@@ -254,7 +318,7 @@
 
     const parentVersionTag = detectParentVersionTag(videoTitle);
     if (timed.length >= 2) {
-      const autoEnabled = looksLikeMusicTracklist(timed, videoTitle, descText);
+      const autoEnabled = looksLikeMusicTracklist(timed, videoTitle, descText, maxDur);
       const tracks = timed.map((t, idx) => {
         const nextStart = timed[idx + 1]?.startSec;
         const estDur =
@@ -388,6 +452,10 @@
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
+    if (frameRetryTimer !== null) {
+      clearTimeout(frameRetryTimer);
+      frameRetryTimer = null;
+    }
     try {
       captionObserver.disconnect();
     } catch {
@@ -407,6 +475,12 @@
     requestedPreferredCcLang = '';
     sentCaptionsForVideo = '';
     sentMetaKey = '';
+    sentFrameForKey = '';
+    frameRetryForKey = '';
+    if (frameRetryTimer !== null) {
+      clearTimeout(frameRetryTimer);
+      frameRetryTimer = null;
+    }
     lastLiveCaption = '';
     lastSentKey = '';
     pausedAtMs = 0;
@@ -505,6 +579,7 @@
         chapters: Array.isArray(ev.data.chapters) ? ev.data.chapters : [],
         musicAttribution: ev.data.musicAttribution || null,
         musicAttributions: Array.isArray(ev.data.musicAttributions) ? ev.data.musicAttributions : [],
+        thumbnailUrl: typeof ev.data.thumbnailUrl === 'string' ? ev.data.thumbnailUrl : '',
       };
       updateTracklistForVideo(
         currentId,
@@ -540,6 +615,67 @@
       return document.querySelector('video.html5-main-video') || document.querySelector('video');
     }
     return null;
+  }
+
+  // Captures a lightweight 640x360 JPEG frame from `<video>` for Multimodal Vision AI OCR.
+  // Rejects pitch-black intro fade-in frames (unless `allowDark` is true) and gracefully handles DRM/EME videos.
+  function captureVideoFrameJpeg(video, allowDark = false) {
+    try {
+      if (!video || video.readyState < 2) return { ok: false, dark: true };
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      if (vw < 120 || vh < 80) return { ok: false, dark: true };
+
+      if (!allowDark) {
+        if (!lumaCanvas) {
+          lumaCanvas = document.createElement('canvas');
+          lumaCanvas.width = 32;
+          lumaCanvas.height = 18;
+        }
+        const lctx = lumaCanvas.getContext('2d', { willReadFrequently: true });
+        if (lctx) {
+          lctx.drawImage(video, 0, 0, 32, 18);
+          const data = lctx.getImageData(0, 0, 32, 18).data;
+          let sum = 0;
+          let sumSq = 0;
+          const count = data.length / 4;
+          for (let i = 0; i < data.length; i += 4) {
+            const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            sum += y;
+            sumSq += y * y;
+          }
+          const mean = sum / count;
+          const variance = Math.max(0, sumSq / count - mean * mean);
+          if (mean < 14 || variance < 24) {
+            return { ok: false, dark: true };
+          }
+        }
+      }
+
+      const targetW = Math.min(640, vw);
+      const targetH = Math.max(90, Math.round(targetW * (vh / vw)));
+      if (!frameCanvas) {
+        frameCanvas = document.createElement('canvas');
+      }
+      if (frameCanvas.width !== targetW || frameCanvas.height !== targetH) {
+        frameCanvas.width = targetW;
+        frameCanvas.height = targetH;
+      }
+      const ctx = frameCanvas.getContext('2d');
+      if (!ctx) return { ok: false, dark: false };
+      ctx.drawImage(video, 0, 0, targetW, targetH);
+      const dataUrl = frameCanvas.toDataURL('image/jpeg', 0.72);
+      const b64 = dataUrl.startsWith('data:image/jpeg;base64,')
+        ? dataUrl.slice('data:image/jpeg;base64,'.length)
+        : '';
+      if (b64.length < 128 || b64.length > 185000) {
+        return { ok: false, dark: false };
+      }
+      return { ok: true, b64 };
+    } catch {
+      // SecurityError on EME/DRM-protected streams — fallback silently to YouTube Thumbnail only
+      return { ok: false, dark: false };
+    }
   }
 
   function bindVideoEvents(video) {
@@ -646,6 +782,12 @@
       requestedPreferredCcLang = '';
       sentCaptionsForVideo = '';
       sentMetaKey = '';
+      sentFrameForKey = '';
+      frameRetryForKey = '';
+      if (frameRetryTimer !== null) {
+        clearTimeout(frameRetryTimer);
+        frameRetryTimer = null;
+      }
       lastLiveCaption = '';
       manualTrackIdx = null;
       manualTrackAnchorSec = 0;
@@ -669,10 +811,10 @@
           chapters: [],
           musicAttribution: null,
           musicAttributions: [],
+          thumbnailUrl: '',
         };
       }
-      // Immediate DOM description fallback before MAIN-world VIDEO_META arrives
-      updateTracklistForVideo(state.videoId, state.title, '', [], state.duration, []);
+      // Wait for verified MAIN-world VIDEO_META before parsing tracklists (prevents reading stale DOM description from previous video!)
       window.postMessage(
         {
           source: 'FLOAT_LYRIC_YT_CONTENT',
@@ -746,10 +888,40 @@
       cachedCaptions.length > 0 &&
       sentCaptionsForVideo !== state.videoId;
 
-    // Attach rich metadata (description, keywords, Content ID, category) ONLY ONCE per video/meta change
+    // Attach rich metadata (description, keywords, Content ID, category, thumbnail) ONLY ONCE per video/meta change
     const hasVerifiedMeta = verifiedMeta.videoId === state.videoId;
     const curMetaSig = `${effectiveVideoId}|${effectiveTitle}|${hasVerifiedMeta ? verifiedMeta.description.length : 0}|${hasVerifiedMeta && verifiedMeta.musicAttribution ? verifiedMeta.musicAttribution.track : ''}`;
     const shouldAttachMeta = !useTracklistMode && !state.isAd && curMetaSig !== sentMetaKey;
+
+    // Capture a single lightweight video frame per video (or per active tracklist segment) for Vision AI OCR
+    let capturedFrameB64 = undefined;
+    if (!state.isAd && sentFrameForKey !== effectiveVideoId) {
+      const vidEl = findMainVideo();
+      const cap = captureVideoFrameJpeg(vidEl, false);
+      if (cap.ok && cap.b64) {
+        capturedFrameB64 = cap.b64;
+        sentFrameForKey = effectiveVideoId;
+        if (frameRetryTimer !== null) {
+          clearTimeout(frameRetryTimer);
+          frameRetryTimer = null;
+        }
+      } else if (cap.dark && frameRetryForKey !== effectiveVideoId) {
+        frameRetryForKey = effectiveVideoId;
+        if (frameRetryTimer !== null) clearTimeout(frameRetryTimer);
+        frameRetryTimer = setTimeout(() => {
+          frameRetryTimer = null;
+          if (!contextDead) pushUpdate(true);
+        }, 2600);
+      }
+    }
+
+    const effectiveThumbnailUrl =
+      (shouldAttachMeta || capturedFrameB64) && !state.isAd
+        ? (hasVerifiedMeta && verifiedMeta.thumbnailUrl) ||
+          (/^[a-zA-Z0-9_-]{11}$/.test(state.videoId)
+            ? `https://i.ytimg.com/vi/${state.videoId}/hqdefault.jpg`
+            : undefined)
+        : undefined;
 
     // Suppress redundant updates while paused or during an unchanged ad
     const stateKey = `${effectiveVideoId}|${effectiveTitle}|${state.isPlaying}|${state.isAd}|${state.playbackRate.toFixed(2)}|${Math.floor(effectivePos)}`;
@@ -757,6 +929,7 @@
       !force &&
       !shouldAttachCaptions &&
       !shouldAttachMeta &&
+      !capturedFrameB64 &&
       !liveChanged &&
       !state.isPlaying &&
       stateKey === lastSentKey
@@ -822,6 +995,8 @@
       preferredLanguage: effectivePrefLang,
       preferredProviders: effectivePrefProviders,
       searchKeywords: effectiveSearchKeywords,
+      thumbnailUrl: effectiveThumbnailUrl,
+      videoFrameJpeg: capturedFrameB64,
     };
 
     if (shouldAttachCaptions) {
@@ -913,6 +1088,18 @@
       if (contextDead || !msg || !msg.type) return;
       if (msg.type === 'FL_YT_PING_ALIVE') {
         sendResponse({ ok: true, videoId: getVideoId() });
+        return false;
+      }
+      if (msg.type === 'FL_YT_CAPTURE_FRAME') {
+        const player = document.getElementById('movie_player');
+        const isAd = Boolean(player && player.classList.contains('ad-showing'));
+        if (isAd) {
+          sendResponse({ ok: false, videoFrameJpeg: '' });
+          return false;
+        }
+        const vidEl = findMainVideo();
+        const cap = captureVideoFrameJpeg(vidEl, true);
+        sendResponse({ ok: Boolean(cap.ok), videoFrameJpeg: cap.ok ? cap.b64 : '' });
         return false;
       }
       if (msg.type === 'FL_YT_PING_RECONNECT') {

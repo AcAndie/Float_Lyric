@@ -8,7 +8,8 @@ use crate::logger;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
 use crate::providers::{
-    is_version_mismatch, strip_vietnamese_diacritics, token_similarity, version_tag_penalty,
+    artist_similarity, is_version_mismatch, strip_vietnamese_diacritics, token_similarity,
+    version_tag_penalty,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -164,7 +165,7 @@ fn score_amll_entry(
         let a_sim = if ha.is_empty() || entry.artists.is_empty() {
             0.0
         } else {
-            token_similarity(ha, &entry.artists)
+            artist_similarity(ha, &entry.artists)
         };
         let sc = t_sim * 680.0 + a_sim * 380.0;
         if sc > best_score {
