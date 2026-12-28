@@ -14,6 +14,7 @@
   let cachedLang = '';
   let cachedCcUserEnabled = false;
   let cachedCcIsAsr = false;
+  let cachedCcFetchState = '';
   let requestedPreferredCcLang = '';
   let sentCaptionsForVideo = '';
   let sentMetaKey = '';
@@ -402,6 +403,7 @@
     cachedLang = '';
     cachedCcUserEnabled = false;
     cachedCcIsAsr = false;
+    cachedCcFetchState = '';
     requestedPreferredCcLang = '';
     sentCaptionsForVideo = '';
     sentMetaKey = '';
@@ -462,8 +464,20 @@
       cachedLang = ev.data.lang || '';
       cachedCcUserEnabled = Boolean(ev.data.userEnabled);
       cachedCcIsAsr = Boolean(ev.data.isAsr);
+      cachedCcFetchState = 'ok';
       sentCaptionsForVideo = ''; // Force sending captions on next push
       pushUpdate(true);
+    } else if (ev.data.type === 'CAPTIONS_STATUS') {
+      const currentId = getVideoId();
+      const incomingId = ev.data.videoId || '';
+      if (currentId && !currentId.startsWith('ytm:') && incomingId && currentId !== incomingId) {
+        return;
+      }
+      const nextSt = String(ev.data.status || '');
+      if (nextSt && nextSt !== cachedCcFetchState) {
+        cachedCcFetchState = nextSt;
+        pushUpdate(true);
+      }
     } else if (ev.data.type === 'VIDEO_META') {
       const currentId = getVideoId();
       const incomingId = ev.data.videoId || '';
@@ -553,7 +567,8 @@
       },
       { passive: true },
     );
-    for (const evName of ['seeked', 'ratechange', 'ended']) {
+    video.addEventListener('seeked', () => pushUpdate(true, true), { passive: true });
+    for (const evName of ['ratechange', 'ended']) {
       video.addEventListener(evName, () => pushUpdate(true), { passive: true });
     }
   }
@@ -627,6 +642,7 @@
       cachedLang = '';
       cachedCcUserEnabled = false;
       cachedCcIsAsr = false;
+      cachedCcFetchState = '';
       requestedPreferredCcLang = '';
       sentCaptionsForVideo = '';
       sentMetaKey = '';
@@ -767,6 +783,8 @@
       isPlaying: state.isPlaying,
       isAd: state.isAd,
       forceSnap: forceSnap || undefined,
+      capturedAtMs: Date.now(),
+      ccFetchState: !useTracklistMode && cachedCcFetchState ? cachedCcFetchState : undefined,
       sourceSite: effectiveSite,
       captions: shouldAttachCaptions ? cachedCaptions : undefined,
       captionsLang: shouldAttachCaptions ? cachedLang : undefined,

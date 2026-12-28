@@ -6,6 +6,7 @@
 
   const BRIDGE_BASE = 'http://127.0.0.1:18973';
   const PAGE_PREF_KEY = 'floatLyricPopupPage';
+  const PENDING_EXT_RELOAD_KEY = 'floatLyricPendingExtReload';
 
   // Header & Navigation
   const bridgePill = document.getElementById('bridgePill');
@@ -45,8 +46,12 @@
   const appTrackArtist = document.getElementById('appTrackArtist');
   const appSourceBadge = document.getElementById('appSourceBadge');
   const appMatchedInfo = document.getElementById('appMatchedInfo');
+  const appSyncStatus = document.getElementById('appSyncStatus');
   const appAiPlanBox = document.getElementById('appAiPlanBox');
   const appLyricHint = document.getElementById('appLyricHint');
+  const candidateDetails = document.getElementById('candidateDetails');
+  const candidateCountBadge = document.getElementById('candidateCountBadge');
+  const candidateList = document.getElementById('candidateList');
   const btnAppLock = document.getElementById('btnAppLock');
   const btnAppVisible = document.getElementById('btnAppVisible');
   const btnAppPlayPause = document.getElementById('btnAppPlayPause');
@@ -71,6 +76,7 @@
   const btnOffReset = document.getElementById('btnOffReset');
   const btnOffP100 = document.getElementById('btnOffP100');
   const btnOffP500 = document.getElementById('btnOffP500');
+  const btnAppResyncCc = document.getElementById('btnAppResyncCc');
   const btnAppRefetch = document.getElementById('btnAppRefetch');
   const btnAppClearOverride = document.getElementById('btnAppClearOverride');
 
@@ -276,6 +282,7 @@
   const chkAppLowRam = document.getElementById('chkAppLowRam');
   const chkAppAutostart = document.getElementById('chkAppAutostart');
 
+  const chkAutoSyncCc = document.getElementById('chkAutoSyncCc');
   const chkProvAmll = document.getElementById('chkProvAmll');
   const chkProvLrclib = document.getElementById('chkProvLrclib');
   const chkProvQq = document.getElementById('chkProvQq');
@@ -283,6 +290,20 @@
   const chkProvKugou = document.getElementById('chkProvKugou');
   const btnAppClearCache = document.getElementById('btnAppClearCache');
   const btnAppOpenDir = document.getElementById('btnAppOpenDir');
+
+  // Auto-Updater & Tester Feedback elements
+  const updateBanner = document.getElementById('updateBanner');
+  const updateBannerTitle = document.getElementById('updateBannerTitle');
+  const updateBannerTag = document.getElementById('updateBannerTag');
+  const updateBannerNotes = document.getElementById('updateBannerNotes');
+  const btnInstallUpdate = document.getElementById('btnInstallUpdate');
+  const btnReloadExt = document.getElementById('btnReloadExt');
+  const btnOpenRelease = document.getElementById('btnOpenRelease');
+  const appVersionMeta = document.getElementById('appVersionMeta');
+  const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const btnCopyFeedback = document.getElementById('btnCopyFeedback');
+  const updateInlineMsg = document.getElementById('updateInlineMsg');
+  const feedbackInlineMsg = document.getElementById('feedbackInlineMsg');
 
   let currentTtsState = null;
   let activeTab = null;
@@ -294,6 +315,7 @@
   let controlQueue = Promise.resolve();
   let appPollTimer = null;
   let lastRenderedSyncTrackKey = '';
+  let lastRenderedCandidateKey = '';
   let lastAutoOpenedRemixTrack = '';
   let lastRenderedYtTracklistKey = '';
   let lastAutoOpenedTracklistVideo = '';
@@ -304,6 +326,18 @@
   let userEditedFixFields = false;
   let aiIdentifyPending = false;
   let aiIdentifyTimer = null;
+  let pendingExtReloadTarget = '';
+
+  const EXT_VERSION = chrome.runtime.getManifest?.().version || '';
+
+  chrome.storage.local
+    .get(PENDING_EXT_RELOAD_KEY)
+    .then((d) => {
+      if (d && typeof d[PENDING_EXT_RELOAD_KEY] === 'string') {
+        pendingExtReloadTarget = d[PENDING_EXT_RELOAD_KEY];
+      }
+    })
+    .catch(() => {});
 
   function presetMatchesSavedKey(presetKey) {
     if (!appState?.aiHasApiKey) return false;
@@ -550,6 +584,65 @@
       appMatchedInfo.style.display = 'none';
     }
 
+    // Auto-Sync & Cross-Provider verification status badge
+    const syncStatus = (st.syncStatusBadge || '').trim();
+    if (syncStatus && !st.showcaseActive) {
+      appSyncStatus.textContent = syncStatus;
+      appSyncStatus.classList.toggle('warn', syncStatus.startsWith('⚠'));
+      appSyncStatus.style.display = 'block';
+    } else {
+      appSyncStatus.style.display = 'none';
+    }
+
+    // 1-Click Candidate Switcher (shown whenever 2+ candidates were found across providers)
+    const cands = Array.isArray(st.candidateChoices) ? st.candidateChoices : [];
+    if (cands.length > 1 && !st.showcaseActive) {
+      candidateDetails.classList.remove('hidden');
+      candidateCountBadge.textContent = `${cands.length} bản`;
+      const candKey = cands
+        .map((c) => `${c.idx}:${c.provider}:${c.format}:${c.ccMatchPct ?? ''}:${c.consensusCount}:${c.isActive}`)
+        .join('|');
+      if (candKey !== lastRenderedCandidateKey) {
+        lastRenderedCandidateKey = candKey;
+        candidateList.innerHTML = '';
+        const frag = document.createDocumentFragment();
+        for (const c of cands) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `sync-line-item${c.isActive ? ' active' : ''}`;
+          btn.dataset.candIdx = String(c.idx);
+          const durStr =
+            typeof c.durationSec === 'number' && c.durationSec > 5 ? formatMmSs(c.durationSec) : '--:--';
+          const ts = document.createElement('span');
+          ts.className = 'sync-line-ts';
+          ts.textContent = durStr;
+          const txt = document.createElement('span');
+          txt.className = 'sync-line-txt';
+          const labelTitle = c.title ? `${c.provider} · ${c.title}` : c.provider;
+          txt.textContent = c.consensusCount > 0 ? `${labelTitle} (${c.consensusCount + 1} nguồn)` : labelTitle;
+          txt.title = `${c.provider} (${c.format}) — ${c.title}${c.artist ? ` - ${c.artist}` : ''}`;
+          btn.appendChild(ts);
+          btn.appendChild(txt);
+          if (typeof c.ccMatchPct === 'number') {
+            const pct = document.createElement('span');
+            pct.className = 'cand-cc-pct';
+            pct.textContent = `CC ${c.ccMatchPct}%`;
+            btn.appendChild(pct);
+          } else {
+            const fmtSpan = document.createElement('span');
+            fmtSpan.className = 'cand-meta';
+            fmtSpan.textContent = c.format || '';
+            btn.appendChild(fmtSpan);
+          }
+          frag.appendChild(btn);
+        }
+        candidateList.appendChild(frag);
+      }
+    } else {
+      candidateDetails.classList.add('hidden');
+      lastRenderedCandidateKey = '';
+    }
+
     // AI execution plan transparency box (keywords + platform order + Vietnamese reason)
     const hasAiPlan =
       !st.showcaseActive &&
@@ -678,6 +771,7 @@
     }
     renderRemixUi(st);
     const isTtsSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
+    btnAppResyncCc.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTtsSource || st.bubblesCount === 0;
     btnAppRefetch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTtsSource;
     btnAppClearOverride.classList.toggle('hidden', !st.hasManualOverride);
 
@@ -720,11 +814,87 @@
     chkAppLowRam.checked = Boolean(st.lowRamMode);
     chkAppAutostart.checked = Boolean(st.autostart);
 
+    chkAutoSyncCc.checked = st.autoSyncWithCc !== false;
     chkProvAmll.checked = Boolean(st.enableAmll);
     chkProvLrclib.checked = Boolean(st.enableLrclib);
     chkProvQq.checked = Boolean(st.enableQqmusic);
     chkProvNetease.checked = Boolean(st.enableNetease);
     chkProvKugou.checked = Boolean(st.enableKugou);
+
+    // Auto-Updater & Version info
+    const curAppVer = st.appVersion || '';
+    appVersionMeta.textContent = EXT_VERSION
+      ? `App v${curAppVer} · Ext v${EXT_VERSION}`
+      : `App v${curAppVer}`;
+    renderUpdateUi(st.updateStatus, curAppVer);
+  }
+
+  function renderUpdateUi(up, curAppVer) {
+    const stage = up?.stage || 'idle';
+    const latest = up?.latestVersion || '';
+    const notes = (up?.releaseNotes || '').trim();
+    const canSelf = up?.canSelfUpdate !== false;
+
+    // If app just finished relaunching onto the newly installed version, offer 1-click Extension reload!
+    if (pendingExtReloadTarget && curAppVer && curAppVer === pendingExtReloadTarget) {
+      updateBanner.classList.remove('hidden');
+      updateBannerTitle.textContent = `✓ App đã cập nhật lên v${curAppVer}!`;
+      updateBannerTag.textContent = 'Cần nạp lại Ext';
+      updateBannerNotes.textContent =
+        'Bấm "↻ Nạp lại Extension" bên dưới để tải bản Extension mới nhất (không cần mở chrome://extensions).';
+      updateBannerNotes.classList.remove('hidden');
+      btnInstallUpdate.classList.add('hidden');
+      btnOpenRelease.classList.add('hidden');
+      btnReloadExt.classList.remove('hidden');
+      btnCheckUpdate.disabled = false;
+      updateInlineMsg.style.display = 'none';
+      return;
+    }
+
+    if (stage === 'available' || stage === 'downloading' || stage === 'installing' || stage === 'ready_to_restart') {
+      updateBanner.classList.remove('hidden');
+      btnReloadExt.classList.add('hidden');
+      btnInstallUpdate.classList.remove('hidden');
+      btnOpenRelease.classList.remove('hidden');
+      updateBannerTag.textContent = latest ? `v${latest}` : '';
+
+      if (stage === 'available') {
+        updateBannerTitle.textContent = `⬆ Có bản Float Lyric mới v${latest}`;
+        btnInstallUpdate.disabled = false;
+        btnInstallUpdate.textContent = canSelf ? '⬇ Cập nhật 1-click' : '🌐 Tải trên GitHub';
+      } else if (stage === 'downloading' || stage === 'installing') {
+        updateBannerTitle.textContent = `⏳ Đang tải & cài v${latest}...`;
+        btnInstallUpdate.disabled = true;
+        btnInstallUpdate.textContent = 'Đang cập nhật...';
+      } else {
+        updateBannerTitle.textContent = `✓ Đã cài v${latest} · Đang khởi động lại App...`;
+        btnInstallUpdate.disabled = true;
+        btnInstallUpdate.textContent = 'Đang khởi động lại...';
+      }
+
+      if (notes) {
+        updateBannerNotes.textContent = notes;
+        updateBannerNotes.classList.remove('hidden');
+      } else {
+        updateBannerNotes.classList.add('hidden');
+      }
+      updateInlineMsg.style.display = 'none';
+    } else {
+      updateBanner.classList.add('hidden');
+      btnCheckUpdate.disabled = stage === 'checking';
+      btnCheckUpdate.textContent = stage === 'checking' ? '↻ Đang kiểm tra...' : '↻ Kiểm tra cập nhật';
+      if (stage === 'up_to_date' && up?.message) {
+        updateInlineMsg.style.color = '#4ade80';
+        updateInlineMsg.textContent = `✓ ${up.message}`;
+        updateInlineMsg.style.display = 'block';
+      } else if (stage === 'error' && up?.message) {
+        updateInlineMsg.style.color = '#fb7185';
+        updateInlineMsg.textContent = `⚠ ${up.message}`;
+        updateInlineMsg.style.display = 'block';
+      } else {
+        updateInlineMsg.style.display = 'none';
+      }
+    }
   }
 
   async function fetchAppState() {
@@ -1240,8 +1410,18 @@
     }
   });
 
+  btnAppResyncCc.addEventListener('click', () => void sendAppControl({ action: 'resync_with_cc' }));
   btnAppRefetch.addEventListener('click', () => void sendAppControl({ action: 'refetch_lyrics' }));
   btnAppClearOverride.addEventListener('click', () => void sendAppControl({ action: 'clear_override' }));
+
+  candidateList.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.sync-line-item');
+    if (!btn) return;
+    const idx = Number(btn.dataset.candIdx);
+    if (Number.isInteger(idx) && idx >= 0) {
+      void sendAppControl({ selectCandidateIdx: idx });
+    }
+  });
 
   // Color swatches & free picker
   for (const btn of swatchButtons) {
@@ -1315,6 +1495,7 @@
     [chkAppExcludeCap, 'excludeFromCapture'],
     [chkAppLowRam, 'lowRamMode'],
     [chkAppAutostart, 'autostart'],
+    [chkAutoSyncCc, 'autoSyncWithCc'],
     [chkProvAmll, 'enableAmll'],
     [chkProvLrclib, 'enableLrclib'],
     [chkProvQq, 'enableQqmusic'],
@@ -1338,6 +1519,62 @@
 
   btnAppClearCache.addEventListener('click', () => void sendAppControl({ action: 'clear_cache' }));
   btnAppOpenDir.addEventListener('click', () => void sendAppControl({ action: 'open_data_dir' }));
+
+  // Auto-Updater & Tester Feedback controls
+  btnCheckUpdate.addEventListener('click', () => {
+    btnCheckUpdate.disabled = true;
+    btnCheckUpdate.textContent = '↻ Đang kiểm tra...';
+    void sendAppControl({ action: 'check_update' });
+  });
+
+  btnInstallUpdate.addEventListener('click', () => {
+    const targetVer = appState?.updateStatus?.latestVersion || '';
+    if (targetVer && appState?.updateStatus?.canSelfUpdate !== false) {
+      pendingExtReloadTarget = targetVer;
+      chrome.storage.local.set({ [PENDING_EXT_RELOAD_KEY]: targetVer }).catch(() => {});
+    }
+    btnInstallUpdate.disabled = true;
+    btnInstallUpdate.textContent = 'Đang tải...';
+    void sendAppControl({ action: 'install_update' });
+  });
+
+  btnReloadExt.addEventListener('click', async () => {
+    pendingExtReloadTarget = '';
+    try {
+      await chrome.storage.local.remove(PENDING_EXT_RELOAD_KEY);
+    } catch {
+      // Ignore
+    }
+    chrome.runtime.reload();
+  });
+
+  btnOpenRelease.addEventListener('click', () => {
+    void sendAppControl({ action: 'open_release_page' });
+  });
+
+  btnCopyFeedback.addEventListener('click', async () => {
+    if (btnCopyFeedback.disabled) return;
+    btnCopyFeedback.disabled = true;
+    feedbackInlineMsg.style.display = 'none';
+    try {
+      const res = await fetch(`${BRIDGE_BASE}/diagnostics`, { cache: 'no-store' });
+      const data = await res.json();
+      if (!data?.ok || !data.reportText) {
+        throw new Error('Không lấy được thông tin chẩn đoán từ App');
+      }
+      await navigator.clipboard.writeText(data.reportText);
+      feedbackInlineMsg.style.color = '#4ade80';
+      feedbackInlineMsg.textContent =
+        '✓ Đã copy báo cáo lỗi & thông tin bài hát! Hãy dán (Ctrl+V) gửi cho tác giả.';
+      feedbackInlineMsg.style.display = 'block';
+    } catch {
+      feedbackInlineMsg.style.color = '#fb7185';
+      feedbackInlineMsg.textContent = '⚠ Không copy được báo cáo (kiểm tra App đang mở).';
+      feedbackInlineMsg.style.display = 'block';
+    } finally {
+      btnCopyFeedback.disabled = false;
+    }
+  });
 
   // ================================================================
   // Page 1: TTS Web Story Reader Logic (Preserved)

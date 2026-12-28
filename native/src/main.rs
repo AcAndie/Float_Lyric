@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod align;
 mod bridge_http;
 mod clock;
 mod config;
@@ -11,9 +12,10 @@ mod providers;
 mod renderer;
 mod smtc;
 mod state;
+mod updater;
 mod window;
 
-use bridge_http::{BridgeControlRequest, ExtensionMediaPacket};
+use bridge_http::{BridgeControlRequest, DiagnosticsResponse, ExtensionMediaPacket};
 use clock::{LyricTimeMap, MediaClock};
 use config::{load_config, prune_disk_cache};
 use lyrics::LyricsFetcher;
@@ -22,6 +24,7 @@ use providers::VersionKind;
 use renderer::Direct2DRenderer;
 use smtc::SmtcSnapshot;
 use state::{AppState, LyricsReadyMsg};
+use updater::{UpdateEvent, UpdateStatus};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -59,18 +62,31 @@ fn main() -> windows::core::Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
+        updater::cleanup_old_exe_on_startup();
+
         let class_name = w!("FloatLyricNativeD2DWindow");
 
-        // Single-instance guard: prevent duplicate overlays, tray icons, and port 18973 conflicts
-        let instance_mutex = CreateMutexW(None, false, w!("Local\\FloatLyricSingleInstanceMutex"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(existing) = FindWindowW(class_name, PCWSTR::null()) {
-                let _ = PostMessageW(existing, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+        // Single-instance guard with `--relaunch` handoff retry so self-updates restart cleanly!
+        let is_relaunch = std::env::args().any(|a| a == "--relaunch");
+        let max_attempts = if is_relaunch { 45 } else { 1 };
+        let mut instance_mutex = None;
+        for attempt in 0..max_attempts {
+            let h = CreateMutexW(None, false, w!("Local\\FloatLyricSingleInstanceMutex"));
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Ok(handle) = h {
+                    let _ = CloseHandle(handle);
+                }
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                if let Ok(existing) = FindWindowW(class_name, PCWSTR::null()) {
+                    let _ = PostMessageW(existing, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+                }
+                return Ok(());
             }
-            if let Ok(h) = instance_mutex {
-                let _ = CloseHandle(h);
-            }
-            return Ok(());
+            instance_mutex = h.ok();
+            break;
         }
 
         TASKBAR_CREATED_MSG.store(
@@ -192,14 +208,19 @@ fn main() -> windows::core::Result<()> {
         let (smtc_raw_tx, smtc_rx) = unbounded_channel::<SmtcSnapshot>();
         let (ext_raw_tx, ext_rx) = unbounded_channel::<ExtensionMediaPacket>();
         let (control_raw_tx, control_rx) = unbounded_channel::<BridgeControlRequest>();
+        let (diag_raw_tx, diag_rx) =
+            unbounded_channel::<tokio::sync::oneshot::Sender<DiagnosticsResponse>>();
         let (lyrics_raw_tx, lyrics_rx) = unbounded_channel::<LyricsReadyMsg>();
         let (notice_raw_tx, notice_rx) = unbounded_channel::<String>();
+        let (update_raw_tx, update_rx) = unbounded_channel::<UpdateEvent>();
 
         let smtc_tx = WakeSender::new(smtc_raw_tx, hwnd);
         let ext_tx = WakeSender::new(ext_raw_tx, hwnd);
         let control_tx = WakeSender::new(control_raw_tx, hwnd);
+        let diag_tx = WakeSender::new(diag_raw_tx, hwnd);
         let lyrics_tx = WakeSender::new(lyrics_raw_tx, hwnd);
         let notice_tx = WakeSender::new(notice_raw_tx, hwnd);
+        let update_tx = WakeSender::new(update_raw_tx, hwnd);
 
         let active_caption_video = Arc::new(Mutex::new(String::new()));
         let preferred_cc_lang = Arc::new(Mutex::new((String::new(), String::new())));
@@ -213,12 +234,21 @@ fn main() -> windows::core::Result<()> {
         rt_handle.spawn(bridge_http::run_http_bridge(
             ext_tx,
             control_tx,
+            diag_tx,
             active_caption_video.clone(),
             preferred_cc_lang.clone(),
             fetcher.clone(),
             shared_ai_config.clone(),
             Some(notice_tx),
         ));
+
+        // Silent background update check 4 seconds after startup (zero startup latency!)
+        let startup_up_tx = update_tx.clone();
+        rt_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let res = updater::check_latest_release().await;
+            let _ = startup_up_tx.send(UpdateEvent::CheckDone(res));
+        });
 
         let now = Instant::now();
         let mut state = AppState {
@@ -245,6 +275,16 @@ fn main() -> windows::core::Result<()> {
             matched_artist: String::new(),
             current_track_ctx: TrackContext::default(),
             pending_fallback_cc: None,
+            ref_cc: None,
+            cc_fetch_state: String::new(),
+            candidate_pool: Vec::new(),
+            candidate_cc_scores: Vec::new(),
+            active_candidate_idx: 0,
+            user_picked_candidate: false,
+            pending_provider_sync_hint: None,
+            sync_status_badge: String::new(),
+            sync_confidence: 0.0,
+            last_auto_aligned_key: String::new(),
             has_online_lyrics: false,
             suppress_cc_for_video: String::new(),
             source_badge: String::new(),
@@ -291,11 +331,17 @@ fn main() -> windows::core::Result<()> {
             smtc_rx,
             ext_rx,
             control_rx,
+            diag_rx,
             active_caption_video,
             preferred_cc_lang,
             lyrics_tx,
             lyrics_rx,
             notice_rx,
+            update_status: UpdateStatus::initial(),
+            pending_release: None,
+            update_check_user_initiated: false,
+            update_tx,
+            update_rx,
         };
         if !failed_hotkeys.is_empty() {
             state.show_toast(format!(
@@ -323,7 +369,7 @@ fn main() -> windows::core::Result<()> {
             *cell.borrow_mut() = None;
         });
 
-        if let Ok(h) = instance_mutex {
+        if let Some(h) = instance_mutex {
             let _ = CloseHandle(h);
         }
     }

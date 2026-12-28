@@ -1046,5 +1046,5 @@ pub fn track_offset_key(sig: &str, duration: f64) -> String {
 }
 
 pub fn track_cache_key(sig: &str, duration: f64, pcfg: ProviderConfig) -> String {
-    format!("v2|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
+    format!("v3|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
 }

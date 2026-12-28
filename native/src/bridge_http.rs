@@ -4,6 +4,7 @@ use crate::lrc::YoutubeCaptionCue;
 use crate::lyrics::LyricsFetcher;
 use crate::providers::metadata::MusicAttribution;
 use crate::providers::VersionKind;
+use crate::updater::UpdateStatus;
 use crate::window::WakeSender;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
@@ -51,6 +52,12 @@ pub struct ExtensionMediaPacket {
     /// When true (explicit user seek / Prev / Next sentence), snap clock immediately instead of PLL smoothing
     #[serde(default)]
     pub force_snap: bool,
+    /// Client wall-clock timestamp (Unix ms) when `position` was read from `<video>.currentTime`
+    #[serde(default)]
+    pub captured_at_ms: Option<i64>,
+    /// Status of background caption fetch (`"ok"` | `"none"` | `"pot_gated"`)
+    #[serde(default)]
+    pub cc_fetch_state: Option<String>,
     /// Full timed YouTube CC captions (parsed from json3) when available
     pub captions: Option<Vec<YoutubeCaptionCue>>,
     #[serde(default)]
@@ -193,6 +200,28 @@ pub struct SyncPreviewLine {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CandidateChoiceInfo {
+    pub idx: usize,
+    pub provider: String,
+    pub format: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_sec: Option<f64>,
+    pub consensus_count: usize,
+    pub cc_match_pct: Option<u8>,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsResponse {
+    pub ok: bool,
+    pub report_text: String,
+    pub github_issue_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppRemoteState {
     pub ok: bool,
     pub app_version: &'static str,
@@ -239,6 +268,13 @@ pub struct AppRemoteState {
     pub enable_qqmusic: bool,
     pub enable_netease: bool,
     pub enable_kugou: bool,
+    pub auto_sync_with_cc: bool,
+    pub sync_status_badge: String,
+    pub sync_confidence: f32,
+    pub has_ref_cc: bool,
+    pub ref_cc_is_asr: bool,
+    pub cc_fetch_state: String,
+    pub candidate_choices: Vec<CandidateChoiceInfo>,
     pub resolved_title: String,
     pub resolved_artist: String,
     pub resolved_source: String,
@@ -252,6 +288,7 @@ pub struct AppRemoteState {
     pub ai_model: String,
     pub ai_base_url: String,
     pub ai_has_api_key: bool,
+    pub update_status: UpdateStatus,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -290,6 +327,9 @@ pub struct RemoteControlPatch {
     pub enable_qqmusic: Option<bool>,
     pub enable_netease: Option<bool>,
     pub enable_kugou: Option<bool>,
+    pub auto_sync_with_cc: Option<bool>,
+    /// 1-click candidate switcher from multi-provider pool
+    pub select_candidate_idx: Option<usize>,
     /// Manual quick-fix song override from popup (persisted per track/video)
     pub override_query_title: Option<String>,
     pub override_query_artist: Option<String>,
@@ -309,6 +349,7 @@ pub struct BridgeControlRequest {
 pub enum RequestValidation {
     Health,
     GetState,
+    Diagnostics,
     Update { content_length: usize },
     Control { content_length: usize },
     AiTracklist { content_length: usize },
@@ -412,6 +453,7 @@ pub fn validate_http_headers(header_str: &str) -> RequestValidation {
     match (method, path) {
         ("GET", "/health") => RequestValidation::Health,
         ("GET", "/state") => RequestValidation::GetState,
+        ("GET", "/diagnostics") => RequestValidation::Diagnostics,
         ("POST", "/update") => {
             if content_length > MAX_BODY_BYTES {
                 return RequestValidation::Reject {
@@ -472,7 +514,7 @@ pub fn validate_http_headers(header_str: &str) -> RequestValidation {
             }
             RequestValidation::AiModels { content_length }
         }
-        ("OPTIONS", "/state" | "/control" | "/update" | "/health" | "/ai-tracklist" | "/ai-models") => {
+        ("OPTIONS", "/state" | "/control" | "/update" | "/health" | "/diagnostics" | "/ai-tracklist" | "/ai-models") => {
             if origin.is_some_and(is_allowed_origin) {
                 RequestValidation::ExtensionPreflight
             } else {
@@ -572,9 +614,11 @@ async fn handle_control_roundtrip(
 /// Hardened localhost HTTP/1.1 receiver (`127.0.0.1:18973`) for the Chrome/Edge
 /// YouTube CC, Web TTS Reader, and Remote App Settings Companion Extension.
 /// Uses ~0 MB extra RAM, zero CORS `*` exposure, bounded concurrency, and overall read deadlines.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_http_bridge(
     tx: WakeSender<ExtensionMediaPacket>,
     control_tx: WakeSender<BridgeControlRequest>,
+    diag_tx: WakeSender<oneshot::Sender<DiagnosticsResponse>>,
     active_caption_video: Arc<Mutex<String>>,
     preferred_cc_lang: Arc<Mutex<(String, String)>>,
     fetcher: Arc<LyricsFetcher>,
@@ -582,19 +626,31 @@ pub async fn run_http_bridge(
     on_bind_failed: Option<WakeSender<String>>,
 ) {
     let addr = format!("127.0.0.1:{BRIDGE_PORT}");
-    let listener = match TcpListener::bind(&addr).await {
-        Ok(l) => {
-            logger::log_info(&format!("HTTP bridge listening on {addr}"));
-            l
-        }
-        Err(e) => {
-            let msg = format!("Không thể mở cổng Bridge {addr}: {e}");
-            logger::log_warn(&msg);
-            if let Some(err_tx) = on_bind_failed {
-                let _ = err_tx.send(msg);
+    // Brief retry loop handles seamless port handoff during `--relaunch` right after self-update
+    let mut listener_opt = None;
+    let mut last_err = String::new();
+    for attempt in 0..10 {
+        match TcpListener::bind(&addr).await {
+            Ok(l) => {
+                logger::log_info(&format!("HTTP bridge listening on {addr}"));
+                listener_opt = Some(l);
+                break;
             }
-            return;
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 9 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
         }
+    }
+    let Some(listener) = listener_opt else {
+        let msg = format!("Không thể mở cổng Bridge {addr}: {last_err}");
+        logger::log_warn(&msg);
+        if let Some(err_tx) = on_bind_failed {
+            let _ = err_tx.send(msg);
+        }
+        return;
     };
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
@@ -616,6 +672,7 @@ pub async fn run_http_bridge(
         };
         let tx_clone = tx.clone();
         let control_clone = control_tx.clone();
+        let diag_clone = diag_tx.clone();
         let cap_vid_clone = active_caption_video.clone();
         let pref_cc_clone = preferred_cc_lang.clone();
         let fetcher_clone = fetcher.clone();
@@ -665,6 +722,38 @@ pub async fn run_http_bridge(
                                                 &mut stream,
                                                 &control_clone,
                                                 None,
+                                                allowed_origin.as_deref(),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        RequestValidation::Diagnostics => {
+                                            let (d_tx, d_rx) = oneshot::channel();
+                                            if diag_clone.send(d_tx).is_ok() {
+                                                if let Ok(Ok(resp)) = tokio::time::timeout(
+                                                    CONTROL_REPLY_TIMEOUT,
+                                                    d_rx,
+                                                )
+                                                .await
+                                                {
+                                                    if let Ok(json) = serde_json::to_string(&resp) {
+                                                        write_response(
+                                                            &mut stream,
+                                                            200,
+                                                            "OK",
+                                                            &json,
+                                                            allowed_origin.as_deref(),
+                                                        )
+                                                        .await;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            write_response(
+                                                &mut stream,
+                                                503,
+                                                "Service Unavailable",
+                                                r#"{"ok":false}"#,
                                                 allowed_origin.as_deref(),
                                             )
                                             .await;

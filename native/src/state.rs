@@ -1,6 +1,9 @@
+use crate::align::{
+    align_plain_to_cc, align_synced_to_cc, score_candidate_against_cc, AlignmentResult,
+};
 use crate::bridge_http::{
-    AppRemoteState, BridgeControlRequest, ExtensionMediaPacket, RemoteControlPatch,
-    SyncPreviewLine,
+    AppRemoteState, BridgeControlRequest, CandidateChoiceInfo, DiagnosticsResponse,
+    ExtensionMediaPacket, RemoteControlPatch, SyncPreviewLine,
 };
 use crate::clock::{LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
 use crate::config::{
@@ -16,30 +19,34 @@ use crate::lrc::{
 };
 use crate::lyrics::{
     clear_cached_entry_for_ctx, clear_manual_override, has_manual_override, save_manual_override,
-    track_signature, LyricsFetcher, MatchOutcome,
+    track_signature, LyricsFetcher, MatchOutcome, MatchedLyrics,
 };
 use crate::menu::{
-    MenuSnapshot, CMD_BG_0, CMD_BG_20, CMD_BG_40, CMD_CLEAR_CACHE, CMD_CLEAR_OVERRIDE,
-    CMD_CORNER_BL, CMD_CORNER_BR, CMD_CORNER_TL, CMD_CORNER_TR, CMD_MODE_KARAOKE,
+    MenuSnapshot, CMD_BG_0, CMD_BG_20, CMD_BG_40, CMD_CHECK_UPDATE, CMD_CLEAR_CACHE,
+    CMD_CLEAR_OVERRIDE, CMD_CORNER_BL, CMD_CORNER_BR, CMD_CORNER_TL, CMD_CORNER_TR,
+    CMD_INSTALL_UPDATE, CMD_MODE_KARAOKE,
     CMD_MODE_KINETIC, CMD_MODE_SCROLL, CMD_OFFSET_M100, CMD_OFFSET_M1000, CMD_OFFSET_M250,
     CMD_OFFSET_M5000, CMD_OFFSET_P100, CMD_OFFSET_P1000, CMD_OFFSET_P250, CMD_OFFSET_P5000,
     CMD_OFFSET_ZERO, CMD_OPEN_DATA_DIR, CMD_PROV_AMLL, CMD_PROV_KUGOU, CMD_PROV_LRCLIB,
     CMD_PROV_NETEASE, CMD_PROV_QQMUSIC, CMD_QUIT, CMD_REFETCH_LYRICS, CMD_REMIX_CLEAR_ANCHORS,
     CMD_REMIX_RATE_085, CMD_REMIX_RATE_100, CMD_REMIX_RATE_120, CMD_REMIX_RATE_125,
-    CMD_REMIX_SAVE_LRC, CMD_REMIX_TAP_SYNC, CMD_SCALE_100, CMD_SCALE_115, CMD_SCALE_130,
-    CMD_SCALE_80, CMD_SCALE_90, CMD_SMTC_AUTO, CMD_SMTC_BLOCK_CURRENT, CMD_SMTC_CLEAR_BLOCKED,
-    CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX, CMD_SPEED_FAST, CMD_SPEED_NORM, CMD_SPEED_SLOW,
-    CMD_THEME_CLASSIC, CMD_THEME_TEAL, CMD_THEME_TWILIGHT, CMD_TOGGLE_AUTOHIDE,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_EXCLUDE_CAPTURE, CMD_TOGGLE_FULLSCREEN_HIDE, CMD_TOGGLE_FX,
-    CMD_TOGGLE_HEADER, CMD_TOGGLE_HOVER_FADE, CMD_TOGGLE_LOCK, CMD_TOGGLE_LOW_RAM,
-    CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE, CMD_TOGGLE_TOPMOST, CMD_TOGGLE_TRANSLATION,
-    CMD_TOGGLE_VISIBLE,
+    CMD_REMIX_SAVE_LRC, CMD_REMIX_TAP_SYNC, CMD_RESYNC_CC, CMD_SCALE_100, CMD_SCALE_115,
+    CMD_SCALE_130, CMD_SCALE_80, CMD_SCALE_90, CMD_SMTC_AUTO, CMD_SMTC_BLOCK_CURRENT,
+    CMD_SMTC_CLEAR_BLOCKED, CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX, CMD_SPEED_FAST, CMD_SPEED_NORM,
+    CMD_SPEED_SLOW, CMD_THEME_CLASSIC, CMD_THEME_TEAL, CMD_THEME_TWILIGHT, CMD_TOGGLE_AUTOHIDE,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_AUTO_SYNC_CC, CMD_TOGGLE_EXCLUDE_CAPTURE,
+    CMD_TOGGLE_FULLSCREEN_HIDE, CMD_TOGGLE_FX, CMD_TOGGLE_HEADER, CMD_TOGGLE_HOVER_FADE,
+    CMD_TOGGLE_LOCK, CMD_TOGGLE_LOW_RAM, CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE, CMD_TOGGLE_TOPMOST,
+    CMD_TOGGLE_TRANSLATION, CMD_TOGGLE_VISIBLE,
 };
 use crate::providers::kugou::decrypt_kugou_krc_bytes;
 use crate::providers::metadata::{ProviderId, ScriptLang, TrackContext};
 use crate::providers::{classify_version_kind, detect_version_tags, token_similarity, VersionKind};
 use crate::renderer::{Direct2DRenderer, RenderSnapshot};
 use crate::smtc::{friendly_app_label, SmtcController, SmtcSnapshot};
+use crate::updater::{
+    self, ReleaseInfo, UpdateEvent, UpdateStage, UpdateStatus, CURRENT_VERSION, GITHUB_REPO,
+};
 use crate::window::{
     compute_corner_pos, is_fullscreen_app_active, VsyncPacer, WakeSender, WindowAction,
 };
@@ -108,6 +115,127 @@ fn extract_new_live_caption_words(prev: &str, curr: &str) -> Vec<String> {
 pub struct LyricsReadyMsg {
     pub lookup_token: u64,
     pub outcome: MatchOutcome,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReferenceCc {
+    pub video_id: String,
+    pub cues: Vec<YoutubeCaptionCue>,
+    pub lang: Option<String>,
+    pub is_asr: bool,
+}
+
+fn provider_display_name(provider: &str) -> &'static str {
+    let p = provider.strip_prefix("cache:").unwrap_or(provider);
+    match p {
+        "override" => "LRC Cục Bộ",
+        "amll_ttml" => "AMLL TTML",
+        "netease_yrc" => "NetEase YRC",
+        "netease" => "NetEase",
+        "qqmusic" => "QQ Music",
+        "kugou_krc" => "Kugou KRC",
+        "kugou" => "Kugou",
+        "lrclib_exact" | "lrclib_cleaned" => "LRCLIB",
+        "lrclib_plain" => "LRCLIB (Thuần)",
+        _ => "Online",
+    }
+}
+
+fn format_display_badge(m: &MatchedLyrics, is_manual_override: bool, forced_cc: bool) -> String {
+    let mut badge = match m.provider.as_str() {
+        "override" => "LRC Cục Bộ".to_string(),
+        "amll_ttml" => "AMLL TTML".to_string(),
+        "netease_yrc" => "NetEase YRC".to_string(),
+        "kugou_krc" => "Kugou KRC".to_string(),
+        "qqmusic" => {
+            if m.secondary_lrc.is_some() {
+                "QQ Music (+Dịch)".to_string()
+            } else {
+                "QQ Music".to_string()
+            }
+        }
+        "cache:amll_ttml" => "Cache (AMLL)".to_string(),
+        "cache:netease_yrc" => "Cache (NetEase YRC)".to_string(),
+        "cache:netease" => "Cache (NetEase)".to_string(),
+        "cache:qqmusic" => "Cache (QQ Music)".to_string(),
+        "cache:kugou_krc" => "Cache (Kugou KRC)".to_string(),
+        "cache:kugou" => "Cache (Kugou)".to_string(),
+        "cache:lrclib_plain" => {
+            if forced_cc {
+                "LRCLIB + YT CC".to_string()
+            } else {
+                "Cache (Ước lượng)".to_string()
+            }
+        }
+        p if p.starts_with("cache") => "Cache (LRCLIB)".to_string(),
+        "netease" => {
+            if m.secondary_lrc.is_some() {
+                "NetEase (+Dịch)".to_string()
+            } else {
+                "NetEase".to_string()
+            }
+        }
+        "kugou" => "Kugou".to_string(),
+        "lrclib_plain" => {
+            if forced_cc {
+                "LRCLIB + YT CC".to_string()
+            } else {
+                "LRCLIB (Ước lượng)".to_string()
+            }
+        }
+        _ => "LRCLIB".to_string(),
+    };
+    if m.is_reference_fallback && !is_manual_override {
+        badge.push_str(" · Lời gốc");
+    }
+    badge
+}
+
+fn format_label(fmt: LyricFormat) -> &'static str {
+    match fmt {
+        LyricFormat::Ttml => "TTML",
+        LyricFormat::Yrc => "YRC",
+        LyricFormat::Krc => "KRC",
+        LyricFormat::Lrc => "LRC",
+        LyricFormat::Plain => "Thuần",
+    }
+}
+
+/// Validates a client wall-clock timestamp so malformed/skewed browser timestamps never distort `MediaClock`.
+fn sanitize_client_timestamp_ms(ts_ms: Option<i64>) -> Option<i64> {
+    let ts = ts_ms?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    let delta = now_ms - ts;
+    if (0..=2000).contains(&delta) {
+        Some(ts)
+    } else {
+        None
+    }
+}
+
+/// Pure helper deciding whether incoming CC should replace an existing `ReferenceCc` for the same video.
+fn should_upgrade_ref_cc(
+    existing: Option<&ReferenceCc>,
+    video_id: &str,
+    incoming_is_asr: bool,
+    incoming_len: usize,
+) -> bool {
+    if incoming_len == 0 || video_id.is_empty() || video_id.starts_with("tts:") {
+        return false;
+    }
+    match existing {
+        None => true,
+        Some(cur) if cur.video_id != video_id => true,
+        // Manual CC ALWAYS upgrades Auto-ASR!
+        Some(cur) if cur.is_asr && !incoming_is_asr => true,
+        // Never downgrade Manual CC back to Auto-ASR
+        Some(cur) if !cur.is_asr && incoming_is_asr => false,
+        // Same tier: upgrade if substantially more cues arrived
+        Some(cur) => incoming_len > cur.cues.len() + 3,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +493,18 @@ pub struct AppState {
     pub matched_artist: String,
     pub current_track_ctx: TrackContext,
     pub pending_fallback_cc: Option<(Vec<YoutubeCaptionCue>, Option<String>)>,
+    /// Hidden YouTube CC / Auto-ASR reference retained for the current video (NEVER overwritten by online lyrics!)
+    pub ref_cc: Option<ReferenceCc>,
+    pub cc_fetch_state: String,
+    /// Multi-provider candidate pool for CC text verification & 1-click candidate switching
+    pub candidate_pool: Vec<MatchedLyrics>,
+    pub candidate_cc_scores: Vec<Option<f64>>,
+    pub active_candidate_idx: usize,
+    pub user_picked_candidate: bool,
+    pub pending_provider_sync_hint: Option<AlignmentResult>,
+    pub sync_status_badge: String,
+    pub sync_confidence: f32,
+    pub last_auto_aligned_key: String,
     /// True once online/AI synced lyrics have loaded for the active track (blocks YT CC & Live DOM CC from overwriting!)
     pub has_online_lyrics: bool,
     /// Video ID for which the user explicitly requested online/AI lyrics (blocks YT CC hijack)
@@ -417,11 +557,17 @@ pub struct AppState {
     pub smtc_rx: UnboundedReceiver<SmtcSnapshot>,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
+    pub diag_rx: UnboundedReceiver<tokio::sync::oneshot::Sender<DiagnosticsResponse>>,
     pub active_caption_video: Arc<Mutex<String>>,
     pub preferred_cc_lang: Arc<Mutex<(String, String)>>,
     pub lyrics_tx: WakeSender<LyricsReadyMsg>,
     pub lyrics_rx: UnboundedReceiver<LyricsReadyMsg>,
     pub notice_rx: UnboundedReceiver<String>,
+    pub update_status: UpdateStatus,
+    pub pending_release: Option<ReleaseInfo>,
+    pub update_check_user_initiated: bool,
+    pub update_tx: WakeSender<UpdateEvent>,
+    pub update_rx: UnboundedReceiver<UpdateEvent>,
 }
 
 impl AppState {
@@ -495,6 +641,16 @@ impl AppState {
         self.matched_artist.clear();
         self.current_track_ctx = TrackContext::default();
         self.pending_fallback_cc = None;
+        self.ref_cc = None;
+        self.cc_fetch_state.clear();
+        self.candidate_pool.clear();
+        self.candidate_cc_scores.clear();
+        self.active_candidate_idx = 0;
+        self.user_picked_candidate = false;
+        self.pending_provider_sync_hint = None;
+        self.sync_status_badge.clear();
+        self.sync_confidence = 0.0;
+        self.last_auto_aligned_key.clear();
         self.has_online_lyrics = false;
         self.suppress_cc_for_video.clear();
         self.source_badge.clear();
@@ -550,6 +706,16 @@ impl AppState {
             self.matched_title.clear();
             self.matched_artist.clear();
             self.pending_fallback_cc = None;
+            self.ref_cc = None;
+            self.cc_fetch_state.clear();
+            self.candidate_pool.clear();
+            self.candidate_cc_scores.clear();
+            self.active_candidate_idx = 0;
+            self.user_picked_candidate = false;
+            self.pending_provider_sync_hint = None;
+            self.sync_status_badge.clear();
+            self.sync_confidence = 0.0;
+            self.last_auto_aligned_key.clear();
             self.has_online_lyrics = false;
             self.suppress_cc_for_video.clear();
             self.set_preferred_cc_lang("", "");
@@ -624,8 +790,12 @@ impl AppState {
 
     fn persist_current_time_map(&mut self) {
         if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
-            self.cfg
-                .set_track_time_map(&self.track_sig, self.clock.duration, &self.current_time_map);
+            self.cfg.set_track_time_map_for(
+                &self.last_ext_video_id,
+                &self.track_sig,
+                self.clock.duration,
+                &self.current_time_map,
+            );
             save_config(&self.cfg);
         }
     }
@@ -1004,6 +1174,456 @@ impl AppState {
         self.show_toast("Đã gán & lưu tệp lời cho bài này!");
     }
 
+    fn apply_online_candidate(&mut self, idx: usize, forced_cc_aligned: bool) -> bool {
+        let Some(m) = self.candidate_pool.get(idx).cloned() else {
+            return false;
+        };
+        let fmt = if m.is_plain {
+            LyricFormat::Plain
+        } else {
+            m.format
+        };
+        let dur_hint = if self.clock.duration > 5.0 {
+            self.clock.duration
+        } else {
+            m.duration
+        };
+        let synced = parse_any_lyrics(&m.raw_lrc, fmt, m.secondary_lrc.as_deref(), dur_hint);
+        if synced.bubbles.is_empty() {
+            return false;
+        }
+        self.active_candidate_idx = idx;
+        self.pending_fallback_cc = None;
+        self.ext_has_captions = false;
+        self.is_live_wall_mode = false;
+        self.has_online_lyrics = true;
+        self.has_manual_override = m.provider == "override";
+        self.is_reference_fallback = m.is_reference_fallback;
+        self.reference_orig_duration = m.matched_duration;
+        self.matched_title = m.matched_title.clone();
+        self.matched_artist = m.matched_artist.clone();
+        self.bubbles = synced.bubbles;
+        self.lines = synced.lines;
+        self.renderer.clear_word_cache();
+        self.source_badge = format_display_badge(&m, self.has_manual_override, forced_cc_aligned);
+        self.status_hint.clear();
+        true
+    }
+
+    /// Unified bidirectional reconciliation between Online Lyrics (`candidate_pool`) and
+    /// YouTube CC Reference (`ref_cc`), plus Cross-Provider Timing Calibration for Spotify/SMTC:
+    /// - Runs identically whether CC arrives BEFORE online lyrics OR online lyrics arrive FIRST from cache!
+    /// - Automatically switches to a better-matching candidate in `candidate_pool` if YT CC proves the
+    ///   initial pick had wrong text.
+    /// - Upgrades `Plain` lyrics to synced lyrics via Forced Alignment (`align_plain_to_cc`).
+    /// - Aligns `Synced` lyrics (`TTML`/`YRC`/`KRC`/`LRC`) onto YT CC via `LyricTimeMap` while
+    ///   preserving 100% of word-level karaoke timing AND respecting user manual adjustments!
+    pub fn reconcile_lyrics_and_cc(&mut self, force_resync: bool) {
+        if self.showcase_active
+            || self.is_live_wall_mode
+            || self.has_manual_override
+            || self.last_ext_video_id.starts_with("tts:")
+            || !self.has_online_lyrics
+            || self.candidate_pool.is_empty()
+        {
+            return;
+        }
+
+        let matching_cc = self
+            .ref_cc
+            .as_ref()
+            .filter(|cc| {
+                !cc.video_id.is_empty()
+                    && cc.video_id == self.last_ext_video_id
+                    && cc_lang_matches_expected(cc.lang.as_deref(), &self.resolved_iso_lang)
+            })
+            .cloned();
+
+        let align_key = format!(
+            "{}|cand:{}|cc:{}|asr:{}|auto:{}|force:{}",
+            self.last_ext_video_id,
+            self.active_candidate_idx,
+            matching_cc.as_ref().map(|c| c.cues.len()).unwrap_or(0),
+            matching_cc.as_ref().is_some_and(|c| c.is_asr),
+            self.cfg.auto_sync_with_cc,
+            force_resync
+        );
+        if !force_resync && self.last_auto_aligned_key == align_key {
+            return;
+        }
+
+        // Step A: Score all pooled candidates against YouTube CC for text verification
+        if let Some(ref cc) = matching_cc {
+            if self.candidate_cc_scores.len() != self.candidate_pool.len()
+                || self.candidate_cc_scores.iter().all(Option::is_none)
+                || force_resync
+            {
+                self.candidate_cc_scores = self
+                    .candidate_pool
+                    .iter()
+                    .map(|cand| score_candidate_against_cc(cand, &cc.cues, cc.is_asr))
+                    .collect();
+            }
+
+            // If user didn't manually lock a candidate, check if another pooled candidate matches CC far better!
+            if !self.user_picked_candidate && self.candidate_pool.len() > 1 {
+                let cur_sc = self
+                    .candidate_cc_scores
+                    .get(self.active_candidate_idx)
+                    .copied()
+                    .flatten();
+                if let Some((best_i, best_sc)) = self
+                    .candidate_cc_scores
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.map(|v| (i, v)))
+                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                {
+                    let cur_val = cur_sc.unwrap_or(0.0);
+                    let clearly_better = best_i != self.active_candidate_idx
+                        && best_sc >= 0.30
+                        && (cur_val < 0.12 || best_sc >= cur_val + 0.22);
+                    if clearly_better && self.apply_online_candidate(best_i, false) {
+                        if !self.current_time_map.is_user_customized() {
+                            self.current_time_map = LyricTimeMap::default();
+                            self.current_offset_ms = 0;
+                        }
+                        let prov = provider_display_name(&self.candidate_pool[best_i].provider);
+                        self.show_toast(format!(
+                            "✓ YT CC xác thực: chuyển sang {prov} (khớp {}%)",
+                            (best_sc * 100.0).round() as i32
+                        ));
+                    }
+                }
+            }
+        }
+
+        let Some(active_cand) = self.candidate_pool.get(self.active_candidate_idx).cloned() else {
+            return;
+        };
+
+        // Step B: Plain lyrics -> upgrade to full SyncedLyrics via YouTube CC Forced Alignment!
+        if active_cand.is_plain {
+            if self.cfg.auto_sync_with_cc {
+                if let Some(ref cc) = matching_cc {
+                    let dur = if self.clock.duration > 5.0 {
+                        self.clock.duration
+                    } else {
+                        active_cand.duration
+                    };
+                    if let Some((synced, info)) =
+                        align_plain_to_cc(&active_cand.raw_lrc, &cc.cues, cc.is_asr, dur)
+                    {
+                        logger::log_info(&format!(
+                            "Auto-sync {:?}: {} (overlap={:.0}%, {}/{} lines, res={:.2}s)",
+                            info.mode,
+                            info.summary_label,
+                            info.text_overlap_ratio * 100.0,
+                            info.matched_lines,
+                            info.total_lines,
+                            info.median_residual_sec
+                        ));
+                        self.bubbles = synced.bubbles;
+                        self.lines = synced.lines;
+                        self.renderer.clear_word_cache();
+                        self.source_badge =
+                            format_display_badge(&active_cand, self.has_manual_override, true);
+                        self.sync_status_badge = info.summary_label.clone();
+                        self.sync_confidence = info.confidence;
+                        if force_resync || !self.current_time_map.is_user_customized() {
+                            self.current_time_map = info.time_map;
+                            self.current_offset_ms = 0;
+                        }
+                        self.last_auto_aligned_key = align_key;
+                        self.show_toast(info.summary_label);
+                        self.ensure_pacer();
+                        return;
+                    }
+                }
+            }
+            self.sync_status_badge = if self.cc_fetch_state == "pot_gated" {
+                "⚠ Lời thuần · Bật CC YouTube 1s để tự tạo timestamp".to_string()
+            } else {
+                "Lời thuần (ước lượng thời gian)".to_string()
+            };
+            self.sync_confidence = 0.20;
+            self.last_auto_aligned_key = align_key;
+            return;
+        }
+
+        // Step C: Synced lyrics <-> YouTube CC Geometric Alignment (preserves word-level timing!)
+        let user_customized = self.current_time_map.is_user_customized();
+        if self.cfg.auto_sync_with_cc {
+            if let Some(ref cc) = matching_cc {
+                if let Some(aln) = align_synced_to_cc(&self.lines, &cc.cues, cc.is_asr) {
+                    logger::log_info(&format!(
+                        "Auto-sync {:?}: {} (overlap={:.0}%, {}/{} lines, res={:.2}s)",
+                        aln.mode,
+                        aln.summary_label,
+                        aln.text_overlap_ratio * 100.0,
+                        aln.matched_lines,
+                        aln.total_lines,
+                        aln.median_residual_sec
+                    ));
+                    if !user_customized || force_resync {
+                        let changed = self.current_time_map != aln.time_map;
+                        self.current_time_map = aln.time_map;
+                        self.current_offset_ms = self.current_time_map.offset_ms;
+                        self.persist_current_time_map();
+                        self.sync_status_badge = aln.summary_label.clone();
+                        self.sync_confidence = aln.confidence;
+                        self.last_auto_aligned_key = align_key;
+                        if changed || force_resync {
+                            self.show_toast(aln.summary_label);
+                        }
+                        self.ensure_pacer();
+                        return;
+                    } else {
+                        self.sync_status_badge = format!(
+                            "✓ Khớp CC ({} câu) · Đang giữ chỉnh tay",
+                            aln.matched_lines
+                        );
+                        self.sync_confidence = aln.confidence;
+                        self.last_auto_aligned_key = align_key;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Step D: Fallback when YT CC isn't available/compatible -> Cross-Provider Calibration & status
+        if let Some(hint) = self.pending_provider_sync_hint.clone() {
+            if !user_customized || force_resync {
+                self.current_time_map = hint.time_map;
+                self.current_offset_ms = self.current_time_map.offset_ms;
+                self.persist_current_time_map();
+                self.sync_status_badge = hint.summary_label;
+                self.sync_confidence = hint.confidence;
+                self.last_auto_aligned_key = align_key;
+                self.ensure_pacer();
+                return;
+            }
+        }
+
+        if active_cand.consensus_count >= 1 {
+            self.sync_status_badge = format!("✓ Đồng thuận {} nguồn", active_cand.consensus_count + 1);
+            self.sync_confidence = 0.72;
+        } else if !self.last_ext_video_id.is_empty()
+            && self.cfg.auto_sync_with_cc
+            && self.cc_fetch_state == "pot_gated"
+            && matching_cc.is_none()
+        {
+            self.sync_status_badge = "⚠ Bật nút CC trên YouTube 1s để tự căn giờ".to_string();
+            self.sync_confidence = 0.40;
+        } else {
+            self.sync_status_badge.clear();
+            self.sync_confidence = 0.50;
+        }
+        self.last_auto_aligned_key = align_key;
+    }
+
+    pub fn select_candidate_by_index(&mut self, idx: usize) {
+        if idx >= self.candidate_pool.len() || self.showcase_active {
+            return;
+        }
+        self.user_picked_candidate = true;
+        if self.apply_online_candidate(idx, false) {
+            if !self.current_time_map.is_user_customized() {
+                self.current_time_map = LyricTimeMap::default();
+                self.current_offset_ms = 0;
+            }
+            self.last_auto_aligned_key.clear();
+            self.reconcile_lyrics_and_cc(false);
+            let prov = provider_display_name(&self.candidate_pool[idx].provider);
+            self.show_toast(format!("Đã chuyển sang bản lời: {prov}"));
+            self.ensure_pacer();
+        }
+    }
+
+    pub fn trigger_update_check(&mut self, user_initiated: bool) {
+        if matches!(
+            self.update_status.stage,
+            UpdateStage::Checking | UpdateStage::Downloading
+        ) {
+            return;
+        }
+        self.update_check_user_initiated = user_initiated;
+        self.update_status.stage = UpdateStage::Checking;
+        self.update_status.message = "Đang kiểm tra bản mới trên GitHub...".to_string();
+        if user_initiated {
+            self.show_toast("Đang kiểm tra cập nhật mới...");
+        }
+        let tx = self.update_tx.clone();
+        self.rt.spawn(async move {
+            let res = updater::check_latest_release().await;
+            let _ = tx.send(UpdateEvent::CheckDone(res));
+        });
+    }
+
+    pub fn trigger_update_install(&mut self) {
+        if matches!(
+            self.update_status.stage,
+            UpdateStage::Downloading | UpdateStage::ReadyToRestart
+        ) {
+            return;
+        }
+        let Some(rel) = self.pending_release.clone() else {
+            self.trigger_update_check(true);
+            return;
+        };
+        if !self.update_status.can_self_update {
+            self.open_github_url(&rel.html_url);
+            self.show_toast("Đã mở trang tải cập nhật trên GitHub (thư mục app chỉ đọc)");
+            return;
+        }
+        self.update_status.stage = UpdateStage::Downloading;
+        self.update_status.message = format!("Đang tải & cài đặt v{}...", rel.version);
+        self.show_toast(format!("⬇ Đang tải Float Lyric v{}...", rel.version));
+        let tx = self.update_tx.clone();
+        self.rt.spawn(async move {
+            let res = updater::download_and_install_release(rel).await;
+            let _ = tx.send(UpdateEvent::InstallDone(res));
+        });
+    }
+
+    fn open_github_url(&self, url: &str) {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("https://github.com/AcAndie/Float_Lyric") {
+            return;
+        }
+        let url_w = HSTRING::from(trimmed);
+        unsafe {
+            let _ = ShellExecuteW(
+                self.hwnd,
+                w!("open"),
+                &url_w,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    pub fn build_diagnostics(&self) -> DiagnosticsResponse {
+        let yt_url = if !self.last_ext_video_id.is_empty()
+            && !self.last_ext_video_id.starts_with("tts:")
+            && !self.last_ext_video_id.starts_with("ytm:")
+        {
+            let clean = self
+                .last_ext_video_id
+                .strip_prefix("yttrk:")
+                .and_then(|r| r.split(':').next())
+                .unwrap_or(&self.last_ext_video_id);
+            format!("https://www.youtube.com/watch?v={clean}")
+        } else {
+            "(không phải YouTube / SMTC)".to_string()
+        };
+
+        let matching_cc = self
+            .ref_cc
+            .as_ref()
+            .filter(|cc| !cc.video_id.is_empty() && cc.video_id == self.last_ext_video_id);
+        let cc_desc = match matching_cc {
+            Some(cc) => format!(
+                "{} ({} dòng, lang={})",
+                if cc.is_asr { "Auto-ASR" } else { "Manual CC" },
+                cc.cues.len(),
+                cc.lang.as_deref().unwrap_or("?")
+            ),
+            None => format!(
+                "Chưa có (state={})",
+                if self.cc_fetch_state.is_empty() {
+                    "none"
+                } else {
+                    &self.cc_fetch_state
+                }
+            ),
+        };
+
+        let cands_summary = if self.candidate_pool.is_empty() {
+            "Không có".to_string()
+        } else {
+            self.candidate_pool
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let cc_pct = self
+                        .candidate_cc_scores
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .map(|v| format!(" · CC {}%", (v * 100.0).round() as i32))
+                        .unwrap_or_default();
+                    let mark = if i == self.active_candidate_idx { "*" } else { "" };
+                    format!(
+                        "{mark}{} ({}, {:.0}s, đồng thuận {}{cc_pct})",
+                        provider_display_name(&c.provider),
+                        format_label(c.format),
+                        c.matched_duration.unwrap_or(c.duration),
+                        c.consensus_count + 1
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        // Read last 18 lines of log file cleanly (never includes API keys)
+        let recent_logs = fs::read_to_string(logger::log_file_path())
+            .ok()
+            .map(|txt| {
+                let all: Vec<&str> = txt.lines().collect();
+                let start = all.len().saturating_sub(18);
+                all[start..].join("\n")
+            })
+            .unwrap_or_default();
+
+        let report_text = format!(
+            "=== Float Lyric Báo cáo Lỗi / Góp ý ===\n\
+App: v{CURRENT_VERSION} | Mode: {:?} | LowRAM: {} | AutoSyncCC: {}\n\
+Bài đang phát: {} — {} ({:.1}s / {:.1}s)\n\
+YouTube: {yt_url}\n\
+Nhận diện: {} — {} [{}]\n\
+Lời đang khớp: {} — {} [{}]\n\
+Đồng bộ: offset={}{:.2}s | rate={:.2}x | anchors={} | auto={}\n\
+Trạng thái Sync: {}\n\
+YouTube CC ref: {cc_desc}\n\
+Ứng viên: {cands_summary}\n\
+Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhanh/chậm mấy giây, sai lời bài gì...)\n\
+--- Log gần nhất ---\n\
+{recent_logs}",
+            self.cfg.display_mode,
+            self.cfg.low_ram_mode,
+            self.cfg.auto_sync_with_cc,
+            self.track_title,
+            self.track_artist,
+            self.clock.current_time(),
+            self.clock.duration,
+            self.resolved_title,
+            self.resolved_artist,
+            self.resolved_source,
+            self.matched_title,
+            self.matched_artist,
+            self.source_badge,
+            if self.current_offset_ms >= 0 { "+" } else { "" },
+            self.current_offset_ms as f64 / 1000.0,
+            self.current_time_map.lyric_rate,
+            self.current_time_map.anchors.len(),
+            self.current_time_map.auto_synced,
+            if self.sync_status_badge.is_empty() {
+                "Bình thường"
+            } else {
+                &self.sync_status_badge
+            },
+        );
+
+        let github_issue_url = format!("https://github.com/{GITHUB_REPO}/issues/new");
+        DiagnosticsResponse {
+            ok: true,
+            report_text,
+            github_issue_url,
+        }
+    }
+
     pub fn build_menu_snapshot(&mut self) -> MenuSnapshot {
         self.menu_smtc_apps = self
             .smtc_ctrl
@@ -1035,6 +1655,11 @@ impl AppState {
             has_manual_override: self.has_manual_override,
             current_smtc_app_id: self.current_smtc_app_id.clone(),
             menu_smtc_apps: self.menu_smtc_apps.clone(),
+            update_latest_version: if self.update_status.stage == UpdateStage::Available {
+                self.update_status.latest_version.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -1066,6 +1691,38 @@ impl AppState {
         } else {
             Vec::new()
         };
+
+        let candidate_choices: Vec<CandidateChoiceInfo> = if !self.showcase_active && !is_tts {
+            self.candidate_pool
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let cc_pct = self
+                        .candidate_cc_scores
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+                    CandidateChoiceInfo {
+                        idx: i,
+                        provider: provider_display_name(&c.provider).to_string(),
+                        format: format_label(c.format).to_string(),
+                        title: c.matched_title.clone(),
+                        artist: c.matched_artist.clone(),
+                        duration_sec: c.matched_duration,
+                        consensus_count: c.consensus_count,
+                        cc_match_pct: cc_pct,
+                        is_active: i == self.active_candidate_idx && self.has_online_lyrics,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let matching_cc = self
+            .ref_cc
+            .as_ref()
+            .filter(|cc| !cc.video_id.is_empty() && cc.video_id == self.last_ext_video_id);
 
         AppRemoteState {
             ok: true,
@@ -1113,6 +1770,13 @@ impl AppState {
             enable_qqmusic: self.cfg.enable_qqmusic,
             enable_netease: self.cfg.enable_netease,
             enable_kugou: self.cfg.enable_kugou,
+            auto_sync_with_cc: self.cfg.auto_sync_with_cc,
+            sync_status_badge: self.sync_status_badge.clone(),
+            sync_confidence: self.sync_confidence,
+            has_ref_cc: matching_cc.is_some(),
+            ref_cc_is_asr: matching_cc.is_some_and(|c| c.is_asr),
+            cc_fetch_state: self.cc_fetch_state.clone(),
+            candidate_choices,
             resolved_title: self.resolved_title.clone(),
             resolved_artist: self.resolved_artist.clone(),
             resolved_source: self.resolved_source.clone(),
@@ -1129,6 +1793,7 @@ impl AppState {
             ai_model: self.cfg.ai_model.clone(),
             ai_base_url: self.cfg.ai_base_url.clone(),
             ai_has_api_key: !self.cfg.ai_api_key.trim().is_empty(),
+            update_status: self.update_status.clone(),
         }
     }
 
@@ -1150,6 +1815,19 @@ impl AppState {
                 "clear_anchors" => self.clear_time_anchors(false),
                 "reset_time_map" => self.clear_time_anchors(true),
                 "save_warped_override" => self.save_warped_override(),
+                "resync_with_cc" => {
+                    actions.extend(self.handle_menu_command(CMD_RESYNC_CC));
+                }
+                "check_update" => self.trigger_update_check(true),
+                "install_update" => self.trigger_update_install(),
+                "open_release_page" => {
+                    let url = self
+                        .update_status
+                        .release_url
+                        .clone()
+                        .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases"));
+                    self.open_github_url(&url);
+                }
                 "trigger_ai_identify" => {
                     if !self.cfg.ai_config().is_ready() {
                         self.show_toast("Chưa bật AI hoặc thiếu API key (Cài đặt AI trong Popup)");
@@ -1171,7 +1849,6 @@ impl AppState {
                         self.pending_fallback_cc = None;
                         if !self.last_ext_video_id.is_empty() {
                             self.suppress_cc_for_video = self.last_ext_video_id.clone();
-                            self.set_active_caption_video(&self.last_ext_video_id);
                         }
                         self.trigger_async_lyrics_lookup(ctx, true, true);
                         self.show_toast("🤖 AI đang phân tích tên bài & chọn nguồn lời...");
@@ -1214,7 +1891,6 @@ impl AppState {
                 self.pending_fallback_cc = None;
                 if !self.last_ext_video_id.is_empty() {
                     self.suppress_cc_for_video = self.last_ext_video_id.clone();
-                    self.set_active_caption_video(&self.last_ext_video_id);
                 }
                 let mut ctx = self.current_track_ctx.clone();
                 if ctx.title.is_empty() {
@@ -1247,8 +1923,12 @@ impl AppState {
             self.current_offset_ms = next;
             self.current_time_map.set_offset_ms(next);
             if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
-                self.cfg
-                    .set_track_time_map(&self.track_sig, self.clock.duration, &self.current_time_map);
+                self.cfg.set_track_time_map_for(
+                    &self.last_ext_video_id,
+                    &self.track_sig,
+                    self.clock.duration,
+                    &self.current_time_map,
+                );
                 config_dirty = true;
             }
             if !silent {
@@ -1483,6 +2163,24 @@ impl AppState {
                 config_dirty = true;
             }
         }
+        if let Some(v) = patch.auto_sync_with_cc {
+            if v != self.cfg.auto_sync_with_cc {
+                self.cfg.auto_sync_with_cc = v;
+                config_dirty = true;
+                self.last_auto_aligned_key.clear();
+                if v {
+                    self.reconcile_lyrics_and_cc(false);
+                } else if self.current_time_map.auto_synced {
+                    self.current_time_map = LyricTimeMap::default();
+                    self.current_offset_ms = 0;
+                    self.persist_current_time_map();
+                    self.sync_status_badge.clear();
+                }
+            }
+        }
+        if let Some(cand_idx) = patch.select_candidate_idx {
+            self.select_candidate_by_index(cand_idx);
+        }
 
         if config_dirty {
             save_config(&self.cfg);
@@ -1497,6 +2195,70 @@ impl AppState {
         // 0. Drain startup/background warning notices (e.g. port bind conflict)
         while let Ok(notice) = self.notice_rx.try_recv() {
             self.show_toast(notice);
+        }
+
+        // 0.25. Drain background self-updater check / install completions
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                UpdateEvent::CheckDone(Ok(Some(rel))) => {
+                    let ver = rel.version.clone();
+                    self.update_status.stage = UpdateStage::Available;
+                    self.update_status.latest_version = Some(ver.clone());
+                    self.update_status.release_url = Some(rel.html_url.clone());
+                    self.update_status.release_notes = rel.notes.clone();
+                    self.update_status.message = format!("Có bản mới v{ver}");
+                    self.pending_release = Some(rel);
+                    self.show_toast(format!(
+                        "⬆ Có bản Float Lyric mới v{ver} · Mở Popup hoặc chuột phải để cập nhật"
+                    ));
+                }
+                UpdateEvent::CheckDone(Ok(None)) => {
+                    self.update_status.stage = UpdateStage::UpToDate;
+                    self.update_status.latest_version = Some(CURRENT_VERSION.to_string());
+                    self.update_status.message =
+                        format!("Đang dùng bản mới nhất (v{CURRENT_VERSION})");
+                    if self.update_check_user_initiated {
+                        self.show_toast(format!("✓ Đang ở bản mới nhất (v{CURRENT_VERSION})"));
+                    }
+                }
+                UpdateEvent::CheckDone(Err(e)) => {
+                    if self.update_check_user_initiated {
+                        self.update_status.stage = UpdateStage::Error;
+                        self.update_status.message = e.clone();
+                        self.show_toast(e);
+                    } else {
+                        self.update_status.stage = UpdateStage::Idle;
+                        self.update_status.message.clear();
+                    }
+                }
+                UpdateEvent::InstallDone(Ok(outcome)) => {
+                    self.update_status.stage = UpdateStage::ReadyToRestart;
+                    self.update_status.latest_version = Some(outcome.new_version.clone());
+                    self.update_status.extension_updated = outcome.extension_updated;
+                    self.update_status.message = format!(
+                        "Đã cài v{} · Đang khởi động lại...",
+                        outcome.new_version
+                    );
+                    if outcome.relaunched {
+                        actions.push(WindowAction::DestroyWindow);
+                    } else {
+                        self.show_toast(format!(
+                            "Đã cài v{} — hãy mở lại float-lyric.exe!",
+                            outcome.new_version
+                        ));
+                    }
+                }
+                UpdateEvent::InstallDone(Err(e)) => {
+                    self.update_status.stage = UpdateStage::Error;
+                    self.update_status.message = e.clone();
+                    self.show_toast(format!("Cập nhật thất bại: {e}"));
+                }
+            }
+        }
+
+        // 0.4. Drain GET /diagnostics requests for 1-click Feedback / Bug Reports
+        while let Ok(reply) = self.diag_rx.try_recv() {
+            let _ = reply.send(self.build_diagnostics());
         }
 
         // 0.5. Drain remote GET /state and POST /control requests from the companion extension
@@ -1531,8 +2293,13 @@ impl AppState {
                 } else {
                     m.format
                 };
+                let dur_hint = if self.clock.duration > 5.0 {
+                    self.clock.duration
+                } else {
+                    m.duration
+                };
                 let synced =
-                    parse_any_lyrics(&m.raw_lrc, fmt, m.secondary_lrc.as_deref(), m.duration);
+                    parse_any_lyrics(&m.raw_lrc, fmt, m.secondary_lrc.as_deref(), dur_hint);
                 // Always replace YT CC / Live CC / empty display with real online/AI lyrics!
                 // If already displaying online lyrics, replace if new lyrics are synced or longer/more complete!
                 let should_adopt = !self.has_online_lyrics
@@ -1543,64 +2310,58 @@ impl AppState {
                     || synced.lines.len() >= self.lines.len();
 
                 if should_adopt && !synced.bubbles.is_empty() {
+                    let pool = if outcome.candidates.is_empty() {
+                        vec![m.clone()]
+                    } else {
+                        outcome.candidates
+                    };
+                    self.candidate_pool = pool;
+                    self.candidate_cc_scores = vec![None; self.candidate_pool.len()];
+                    self.active_candidate_idx = 0;
+                    self.user_picked_candidate = false;
+                    self.pending_provider_sync_hint = outcome.auto_sync_hint;
+                    self.last_auto_aligned_key.clear();
+
                     self.pending_fallback_cc = None;
                     self.ext_has_captions = false;
                     self.is_live_wall_mode = false;
                     self.has_online_lyrics = true;
-                    // CRITICAL: mark this video as handled so bridge_http returns `needCaptions: false`
-                    // and content.js NEVER re-posts cached YT CC to overwrite these lyrics!
-                    if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
-                        self.set_active_caption_video(&self.last_ext_video_id);
-                    }
+                    // NOTE: Do NOT call `set_active_caption_video` here! Let content.js still deliver
+                    // YouTube CC / Auto-ASR once per video so `reconcile_lyrics_and_cc` can verify text & align timing!
                     self.has_manual_override = m.provider == "override";
                     self.is_reference_fallback = m.is_reference_fallback;
-                    self.reference_orig_duration = m.matched_duration;
+                    self.reference_orig_duration =
+                        m.matched_duration.or(outcome.studio_duration_hint);
                     self.matched_title = m.matched_title.clone();
                     self.matched_artist = m.matched_artist.clone();
                     self.bubbles = synced.bubbles;
                     self.lines = synced.lines;
                     self.renderer.clear_word_cache();
-                    let mut badge = match m.provider.as_str() {
-                        "override" => "LRC Cục Bộ".to_string(),
-                        "amll_ttml" => "AMLL TTML".to_string(),
-                        "netease_yrc" => "NetEase YRC".to_string(),
-                        "kugou_krc" => "Kugou KRC".to_string(),
-                        "qqmusic" => {
-                            if m.secondary_lrc.is_some() {
-                                "QQ Music (+Dịch)".to_string()
-                            } else {
-                                "QQ Music".to_string()
-                            }
-                        }
-                        "cache:amll_ttml" => "Cache (AMLL)".to_string(),
-                        "cache:netease_yrc" => "Cache (NetEase YRC)".to_string(),
-                        "cache:netease" => "Cache (NetEase)".to_string(),
-                        "cache:qqmusic" => "Cache (QQ Music)".to_string(),
-                        "cache:kugou_krc" => "Cache (Kugou KRC)".to_string(),
-                        "cache:kugou" => "Cache (Kugou)".to_string(),
-                        "cache:lrclib_plain" => "Cache (Ước lượng)".to_string(),
-                        p if p.starts_with("cache") => "Cache (LRCLIB)".to_string(),
-                        "netease" => {
-                            if m.secondary_lrc.is_some() {
-                                "NetEase (+Dịch)".to_string()
-                            } else {
-                                "NetEase".to_string()
-                            }
-                        }
-                        "kugou" => "Kugou".to_string(),
-                        "lrclib_plain" => "LRCLIB (Ước lượng)".to_string(),
-                        _ => "LRCLIB".to_string(),
-                    };
-                    if m.is_reference_fallback && !self.has_manual_override {
-                        badge.push_str(" · Lời gốc");
-                        if self.current_version_kind == VersionKind::LinearTempoShift
-                            && self.current_time_map.is_identity()
-                        {
-                            if let Some(auto_rate) = m
-                                .matched_duration
-                                .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, self.clock.duration))
+                    self.source_badge =
+                        format_display_badge(&m, self.has_manual_override, false);
+                    self.status_hint.clear();
+
+                    // Run immediate CC verification / forced alignment (if CC already arrived) or cross-provider calibration!
+                    self.reconcile_lyrics_and_cc(false);
+
+                    // Only fall back to heuristic duration-ratio tempo estimate if CC didn't already align the track!
+                    if m.is_reference_fallback
+                        && !self.has_manual_override
+                        && self.current_time_map.is_identity()
+                    {
+                        if self.current_version_kind == VersionKind::LinearTempoShift {
+                            if let Some(auto_rate) = self
+                                .reference_orig_duration
+                                .and_then(|od| {
+                                    LyricTimeMap::estimate_linear_tempo_rate(
+                                        od,
+                                        self.clock.duration,
+                                    )
+                                })
                             {
-                                self.current_time_map.set_lyric_rate(auto_rate);
+                                self.current_time_map.lyric_rate =
+                                    LyricTimeMap::sanitize_lyric_rate(auto_rate);
+                                self.current_time_map.auto_synced = true;
                                 self.persist_current_time_map();
                                 self.show_toast(format!(
                                     "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",
@@ -1615,8 +2376,6 @@ impl AppState {
                             );
                         }
                     }
-                    self.source_badge = badge;
-                    self.status_hint.clear();
                 }
             } else if let Some((fallback_cues, fallback_lang)) = self.pending_fallback_cc.take() {
                 // Only fall back to YT CC if its language matches the song's expected language (never show English CC on a French song!)
@@ -1747,6 +2506,16 @@ impl AppState {
                 self.has_online_lyrics = false;
                 self.suppress_cc_for_video.clear();
                 self.pending_fallback_cc = None;
+                self.ref_cc = None;
+                self.cc_fetch_state = pkt.cc_fetch_state.clone().unwrap_or_default();
+                self.candidate_pool.clear();
+                self.candidate_cc_scores.clear();
+                self.active_candidate_idx = 0;
+                self.user_picked_candidate = false;
+                self.pending_provider_sync_hint = None;
+                self.sync_status_badge.clear();
+                self.sync_confidence = 0.0;
+                self.last_auto_aligned_key.clear();
                 self.last_live_caption.clear();
                 self.is_live_wall_mode = false;
                 self.track_title = pkt.title.clone();
@@ -1775,7 +2544,9 @@ impl AppState {
                 if self.has_manual_override && !pkt.video_id.starts_with("tts:") {
                     self.set_active_caption_video(&pkt.video_id);
                 }
-                self.current_time_map = self.cfg.get_track_time_map(&self.track_sig, pkt.duration);
+                self.current_time_map =
+                    self.cfg
+                        .get_track_time_map_for(&pkt.video_id, &self.track_sig, pkt.duration);
                 self.current_offset_ms = self.current_time_map.offset_ms;
                 if let Some(ref site) = pkt.source_site {
                     if !site.is_empty() {
@@ -1787,6 +2558,11 @@ impl AppState {
                 self.renderer.clear_word_cache();
                 self.clock
                     .reset(pkt.position, pkt.is_playing, pkt.duration, pkt.playback_rate);
+                if pkt.is_playing {
+                    if let Some(ts) = sanitize_client_timestamp_ms(pkt.captured_at_ms) {
+                        self.clock.sync_position(pkt.position, Some(ts), true);
+                    }
+                }
 
                 let ov_key = self.current_query_override_key();
                 let ctx = TrackContext {
@@ -1846,10 +2622,22 @@ impl AppState {
                 if pkt.duration > 5.0 {
                     self.clock.duration = pkt.duration;
                 }
+                if let Some(ref st) = pkt.cc_fetch_state {
+                    if !st.is_empty() && *st != self.cc_fetch_state {
+                        self.cc_fetch_state = st.clone();
+                        if self.has_online_lyrics && self.ref_cc.is_none() {
+                            self.last_auto_aligned_key.clear();
+                            self.reconcile_lyrics_and_cc(false);
+                        }
+                    }
+                }
                 self.clock.set_playback_rate(pkt.playback_rate);
                 self.clock.set_playing(pkt.is_playing);
-                self.clock
-                    .sync_position(pkt.position, None, exited_ad || pkt.force_snap);
+                self.clock.sync_position(
+                    pkt.position,
+                    sanitize_client_timestamp_ms(pkt.captured_at_ms),
+                    exited_ad || pkt.force_snap,
+                );
 
                 // Merge delayed rich metadata (SPA title refresh / Content ID / description / keywords)
                 if !pkt.title.trim().is_empty() && pkt.title != self.track_title {
@@ -1922,6 +2710,32 @@ impl AppState {
                 if let Some(ref cues) = pkt.captions {
                     if !cues.is_empty() {
                         let is_tts = pkt.video_id.starts_with("tts:");
+                        // 1. ALWAYS store non-TTS YouTube CC (both Manual CC & Auto-ASR) as hidden timing/verification
+                        //    reference — even if online lyrics already loaded first from disk cache!
+                        if !is_tts {
+                            let upgraded = should_upgrade_ref_cc(
+                                self.ref_cc.as_ref(),
+                                &pkt.video_id,
+                                pkt.cc_is_asr,
+                                cues.len(),
+                            );
+                            if upgraded {
+                                self.ref_cc = Some(ReferenceCc {
+                                    video_id: pkt.video_id.clone(),
+                                    cues: cues.clone(),
+                                    lang: pkt.captions_lang.clone(),
+                                    is_asr: pkt.cc_is_asr,
+                                });
+                                self.cc_fetch_state = "ok".to_string();
+                                self.set_active_caption_video(&pkt.video_id);
+                                self.last_auto_aligned_key.clear();
+                                if self.has_online_lyrics {
+                                    self.reconcile_lyrics_and_cc(false);
+                                }
+                            }
+                        }
+
+                        // 2. Display policy: ASR is NEVER displayed as visible lyrics on music videos!
                         let is_music = looks_like_music_video(&pkt, &self.current_track_ctx);
                         let cc_suppressed = !is_tts
                             && (self.has_online_lyrics
@@ -2386,6 +3200,44 @@ impl AppState {
             CMD_REMIX_TAP_SYNC => self.tap_sync_hotkey(),
             CMD_REMIX_CLEAR_ANCHORS => self.clear_time_anchors(true),
             CMD_REMIX_SAVE_LRC => self.save_warped_override(),
+            CMD_TOGGLE_AUTO_SYNC_CC => {
+                let next = !self.cfg.auto_sync_with_cc;
+                self.cfg.auto_sync_with_cc = next;
+                save_config(&self.cfg);
+                self.last_auto_aligned_key.clear();
+                if next {
+                    self.reconcile_lyrics_and_cc(false);
+                    self.show_toast("Đã bật tự đồng bộ nhịp bằng YouTube CC");
+                } else {
+                    if self.current_time_map.auto_synced {
+                        self.current_time_map = LyricTimeMap::default();
+                        self.current_offset_ms = 0;
+                        self.persist_current_time_map();
+                        self.sync_status_badge.clear();
+                    }
+                    self.show_toast("Đã tắt tự đồng bộ nhịp bằng YouTube CC");
+                }
+            }
+            CMD_RESYNC_CC => {
+                if !self.has_online_lyrics || self.showcase_active {
+                    self.show_toast("Chưa có lời bài hát để căn giờ tự động");
+                } else {
+                    let prev_auto = self.cfg.auto_sync_with_cc;
+                    self.cfg.auto_sync_with_cc = true;
+                    self.last_auto_aligned_key.clear();
+                    self.current_time_map = LyricTimeMap::default();
+                    self.current_offset_ms = 0;
+                    self.reconcile_lyrics_and_cc(true);
+                    self.cfg.auto_sync_with_cc = prev_auto;
+                    if self.sync_status_badge.is_empty()
+                        || self.sync_status_badge.starts_with('⚠')
+                    {
+                        self.show_toast(
+                            "Chưa có phụ đề YouTube CC khớp ngôn ngữ · Hãy bật nút CC trên YouTube 1s",
+                        );
+                    }
+                }
+            }
             CMD_TOGGLE_AUTOHIDE => {
                 self.cfg.auto_hide_when_paused = !self.cfg.auto_hide_when_paused;
                 save_config(&self.cfg);
@@ -2594,7 +3446,6 @@ impl AppState {
                     self.pending_fallback_cc = None;
                     if !self.last_ext_video_id.is_empty() {
                         self.suppress_cc_for_video = self.last_ext_video_id.clone();
-                        self.set_active_caption_video(&self.last_ext_video_id);
                     }
                     self.trigger_async_lyrics_lookup(ctx, true, false);
                     self.show_toast("Đang tìm lại lời (AMLL / LRCLIB / QQ / NetEase / Kugou)...");
@@ -2638,6 +3489,12 @@ impl AppState {
                         SW_SHOWNORMAL,
                     );
                 }
+            }
+            CMD_CHECK_UPDATE => {
+                self.trigger_update_check(true);
+            }
+            CMD_INSTALL_UPDATE => {
+                self.trigger_update_install();
             }
             CMD_QUIT => {
                 actions.push(WindowAction::DestroyWindow);
@@ -2782,6 +3639,8 @@ mod tests {
             is_stopped: false,
             is_ad: false,
             force_snap: false,
+            captured_at_ms: None,
+            cc_fetch_state: None,
             captions: None,
             captions_lang: None,
             live_caption_text: None,
@@ -2859,5 +3718,34 @@ mod tests {
             cfg.ai_api_key.is_empty(),
             "Switching vendor host must clear previous vendor's API key"
         );
+    }
+
+    #[test]
+    fn test_ref_cc_upgrade_prefers_manual_over_asr_and_never_downgrades() {
+        assert!(should_upgrade_ref_cc(None, "vid1", true, 12));
+        let asr_ref = ReferenceCc {
+            video_id: "vid1".into(),
+            cues: vec![
+                YoutubeCaptionCue {
+                    start_ms: 1000.0,
+                    duration_ms: 2000.0,
+                    text: "a".into(),
+                    segs: vec![],
+                };
+                12
+            ],
+            lang: Some("vi".into()),
+            is_asr: true,
+        };
+        // Manual CC upgrades ASR even with fewer cues!
+        assert!(should_upgrade_ref_cc(Some(&asr_ref), "vid1", false, 8));
+        // Auto-ASR NEVER downgrades existing Manual CC!
+        let manual_ref = ReferenceCc {
+            is_asr: false,
+            ..asr_ref
+        };
+        assert!(!should_upgrade_ref_cc(Some(&manual_ref), "vid1", true, 50));
+        // New video always accepted
+        assert!(should_upgrade_ref_cc(Some(&manual_ref), "vid2", true, 10));
     }
 }

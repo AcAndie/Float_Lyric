@@ -197,6 +197,69 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .sync-status-pill {
+      margin-top: 5px;
+      padding: 4px 8px;
+      border-radius: 7px;
+      font-size: 11px;
+      line-height: 1.35;
+      display: none;
+      background: rgba(94, 234, 212, 0.11);
+      border: 1px solid rgba(94, 234, 212, 0.28);
+      color: #99f6e4;
+    }
+    .sync-status-pill.warn {
+      background: rgba(251, 191, 36, 0.11);
+      border-color: rgba(251, 191, 36, 0.34);
+      color: #fde68a;
+    }
+    .cand-meta {
+      font-size: 10.3px;
+      color: var(--muted);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .cand-cc-pct {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(94, 234, 212, 0.14);
+      color: #5eead4;
+      flex-shrink: 0;
+    }
+    .update-banner {
+      background: linear-gradient(135deg, rgba(20, 184, 166, 0.18), rgba(56, 189, 248, 0.16));
+      border: 1px solid rgba(94, 234, 212, 0.45);
+      border-radius: 10px;
+      padding: 9px 11px;
+      margin-bottom: 9px;
+    }
+    .update-banner-title {
+      font-weight: 600;
+      font-size: 12.2px;
+      color: #f0fdfa;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .update-banner-notes {
+      margin-top: 5px;
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.4;
+      white-space: pre-line;
+      max-height: 68px;
+      overflow-y: auto;
+    }
+    .feedback-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 7px;
+    }
     .ai-plan-box {
       margin-top: 6px;
       padding: 6px 8px;
@@ -730,6 +793,20 @@
 
     <!-- Connected control panel -->
     <div id="appOnlineView" class="hidden">
+      <!-- 0. Auto-Update & Post-Update Extension Reload Banner -->
+      <div id="updateBanner" class="update-banner hidden">
+        <div class="update-banner-title">
+          <span id="updateBannerTitle">⬆ Có bản cập nhật mới</span>
+          <span id="updateBannerTag" class="badge"></span>
+        </div>
+        <div id="updateBannerNotes" class="update-banner-notes hidden"></div>
+        <div class="btn-row" style="margin-top:7px;">
+          <button id="btnInstallUpdate" class="micro primary">⬇ Cập nhật 1-click</button>
+          <button id="btnReloadExt" class="micro primary hidden">↻ Nạp lại Extension</button>
+          <button id="btnOpenRelease" class="micro" style="flex:0 0 auto;">Chi tiết</button>
+        </div>
+      </div>
+
       <!-- 1. Now Playing & Quick Actions -->
       <div class="status-box">
         <div id="appTrackTitle" class="status-title">Đang chờ nhạc...</div>
@@ -738,6 +815,7 @@
           <span id="appSourceBadge" class="badge">SMTC</span>
         </div>
         <div id="appMatchedInfo" class="matched-info"></div>
+        <div id="appSyncStatus" class="sync-status-pill"></div>
         <div id="appAiPlanBox" class="ai-plan-box"></div>
         <div id="appLyricHint" class="app-hint"></div>
         <div class="quick-grid">
@@ -769,6 +847,20 @@
         </div>
       </details>
 
+      <!-- 1.6. Multi-Provider 1-Click Candidate Switcher -->
+      <details id="candidateDetails" class="acc hidden">
+        <summary>
+          <span>📚 Đổi bản lời khác</span>
+          <span id="candidateCountBadge" class="badge">0 nguồn</span>
+        </summary>
+        <div class="acc-body" style="padding-top:8px;">
+          <div class="hint" style="margin:0 0 6px;text-align:left;">
+            Nếu bài có nhiều bản cover/MV hoặc lời chưa đúng ý, bấm 1 click để đổi nguồn khác:
+          </div>
+          <div id="candidateList" class="sync-line-list" style="margin-bottom:0;"></div>
+        </div>
+      </details>
+
       <!-- 2. Sync Offset (Tăng sớm / Giảm lại · ±60s cho Intro MV / DJ) -->
       <div class="section">
         <div class="section-head">
@@ -797,6 +889,7 @@
         <input id="appOffsetRange" type="range" min="-30000" max="30000" step="100" value="0" />
 
         <div class="btn-row" style="margin-top:8px;">
+          <button id="btnAppResyncCc" class="micro primary" title="Dùng YouTube CC / Auto-ASR để tự tính lại offset, tốc độ và các đoạn cắt MV">🎯 Tự căn giờ (CC)</button>
           <button id="btnAppRefetch" class="micro">↻ Tìm lại lời</button>
           <button id="btnAppClearOverride" class="micro danger hidden">✕ Xóa .lrc đã gán</button>
         </div>
@@ -948,6 +1041,10 @@
       <details class="acc">
         <summary>🌐 Nguồn lời &amp; Bộ nhớ đệm</summary>
         <div class="acc-body">
+          <label class="toggle" style="border-bottom:1px solid rgba(148,163,184,0.14);padding-bottom:6px;margin-bottom:4px;">
+            <span>🎯 Tự động căn giờ bằng YouTube CC</span>
+            <input id="chkAutoSyncCc" type="checkbox" checked />
+          </label>
           <label class="toggle"><span>AMLL TTML (Karaoke từng chữ)</span><input id="chkProvAmll" type="checkbox" /></label>
           <label class="toggle"><span>LRCLIB (Kho cộng đồng)</span><input id="chkProvLrclib" type="checkbox" /></label>
           <label class="toggle"><span>QQ Music (LRC + Dịch)</span><input id="chkProvQq" type="checkbox" /></label>
@@ -1009,6 +1106,20 @@
           </div>
         </div>
       </details>
+
+      <!-- 7. Updates & Tester Feedback -->
+      <div class="section" style="margin-top:8px;">
+        <div class="feedback-row">
+          <span>🚀 Cập nhật &amp; Góp ý</span>
+          <span id="appVersionMeta">v0.4.0</span>
+        </div>
+        <div class="btn-row">
+          <button id="btnCheckUpdate" class="micro">↻ Kiểm tra cập nhật</button>
+          <button id="btnCopyFeedback" class="micro" title="Tự gom thông tin bài đang phát + trạng thái đồng bộ + log lỗi gần nhất (không chứa API key) để dán gửi góp ý">🐞 Copy báo lỗi / Góp ý</button>
+        </div>
+        <div id="updateInlineMsg" class="ok-msg"></div>
+        <div id="feedbackInlineMsg" class="ok-msg"></div>
+      </div>
 
       <div class="hint">
         Phím tắt: <strong>Ctrl+Alt+L</strong> khóa · <strong>Ctrl+Alt+[ / ]</strong> bù trễ · <strong>Ctrl+Alt+T</strong> neo nhịp Remix

@@ -1,3 +1,7 @@
+use crate::align::{
+    calibrate_timing_across_providers, canonical_provider_family,
+    compute_cross_provider_consensus, AlignmentResult,
+};
 use crate::bridge_http::{
     AiModelsRequest, AiModelsResponse, AiTracklistRequest, AiTracklistResponse,
 };
@@ -62,6 +66,9 @@ pub struct MatchedLyrics {
     pub title_sim: f64,
     #[serde(default)]
     pub artist_sim: f64,
+    /// Number of distinct peer providers whose lyric body agrees with this candidate
+    #[serde(default)]
+    pub consensus_count: usize,
     /// Canonical identity resolved before/during lookup
     #[serde(default)]
     pub resolved_title: String,
@@ -82,6 +89,12 @@ pub struct MatchedLyrics {
 #[derive(Debug, Clone, Default)]
 pub struct MatchOutcome {
     pub matched: Option<MatchedLyrics>,
+    /// Top diverse multi-provider candidates (index 0 == `matched`) kept for YT CC verification & 1-click switching
+    pub candidates: Vec<MatchedLyrics>,
+    /// Cross-provider timing calibration hint when YT CC isn't available (e.g. Spotify / SMTC)
+    pub auto_sync_hint: Option<AlignmentResult>,
+    /// Optional studio duration hint from iTunes/Deezer catalog (for Speed Up / Slowed estimation)
+    pub studio_duration_hint: Option<f64>,
     pub resolved_title: String,
     pub resolved_artist: String,
     pub resolved_source: String,
@@ -102,10 +115,12 @@ struct DiskCacheEntry {
     #[serde(default)]
     ai_tried: bool,
     matched: Option<MatchedLyrics>,
+    #[serde(default)]
+    candidates: Vec<MatchedLyrics>,
 }
 
 enum CacheLookup {
-    Hit(Box<MatchedLyrics>),
+    Hit(Box<MatchedLyrics>, Vec<MatchedLyrics>),
     NegativeHit,
     Miss,
 }
@@ -233,7 +248,12 @@ fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64, ai_ready: bool) ->
     if !item.provider.starts_with("cache") {
         item.provider = format!("cache:{}", item.provider);
     }
-    CacheLookup::Hit(Box::new(item))
+    let cands = if entry.candidates.is_empty() {
+        vec![item.clone()]
+    } else {
+        entry.candidates
+    };
+    CacheLookup::Hit(Box::new(item), cands)
 }
 
 fn load_cached(cache_key: &str, ai_ready: bool) -> CacheLookup {
@@ -252,13 +272,14 @@ fn load_cached(cache_key: &str, ai_ready: bool) -> CacheLookup {
     CacheLookup::Miss
 }
 
-fn save_cached(cache_key: &str, matched: &MatchedLyrics) {
+fn save_cached(cache_key: &str, matched: &MatchedLyrics, candidates: &[MatchedLyrics]) {
     let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let entry = DiskCacheEntry {
         cached_at_unix: now_unix_secs(),
         not_found: false,
         ai_tried: false,
         matched: Some(matched.clone()),
+        candidates: candidates.iter().take(5).cloned().collect(),
     };
     if let Ok(json) = serde_json::to_string(&entry) {
         let _ = fs::write(path, json);
@@ -272,6 +293,7 @@ fn save_negative_cache(cache_key: &str, ai_tried: bool) {
         not_found: true,
         ai_tried,
         matched: None,
+        candidates: Vec::new(),
     };
     if let Ok(json) = serde_json::to_string(&entry) {
         let _ = fs::write(path, json);
@@ -362,10 +384,18 @@ struct ProviderPool<'a> {
     allow_reference_fallback: bool,
 }
 
-/// Unified Cross-Provider Arbiter:
-/// Ranks ALL eligible synced candidates using `effective_score = match_score + format_bonus + provider_routing_bonus + completeness_tiebreak`
-/// (with duration-mismatch guard for AMLL), so a high-confidence complete LRCLIB/QQ match ALWAYS beats a weak or truncated YRC/KRC!
-fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
+struct PoolSelection {
+    winner: MatchedLyrics,
+    candidates: Vec<MatchedLyrics>,
+    timing_hint: Option<AlignmentResult>,
+}
+
+/// Unified Cross-Provider Consensus & Timing Arbiter:
+/// 1. Collects ALL eligible synced candidates (including top 3 duration-diverse LRCLIB edits).
+/// 2. Computes Cross-Provider Content Consensus (`+160..+260` agreement bonus, `-380` wrong-outlier penalty).
+/// 3. Ranks by `match_score + format_bonus + provider_routing_bonus + line_bonus + consensus_bonus`.
+/// 4. Calibrates timing across agreeing providers (helpful for Spotify/SMTC when YT CC isn't available).
+fn rank_and_pick_from_pool(pool: ProviderPool<'_>) -> Option<PoolSelection> {
     let ProviderPool {
         amll_res,
         ex_res,
@@ -386,10 +416,11 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
     let eligible =
         |m: &MatchedLyrics| -> bool { allow_reference_fallback || !m.is_reference_fallback };
 
-    let best_lrclib_search = all_lrclib_candidates
+    // Collect top 3 diverse synced LRCLIB items (preserving both studio & MV-length edits!)
+    let mut scored_lrclib: Vec<(MatchedLyrics, f64)> = all_lrclib_candidates
         .iter()
         .filter_map(|it| {
-            lrclib::score_lrclib_item_detailed(
+            let detail = lrclib::score_lrclib_item_detailed(
                 it,
                 all_hyps,
                 query_tags,
@@ -398,26 +429,19 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
                 expected_lang,
                 expected_iso_lang,
                 true,
-            )
-            .map(|detail| {
-                let cand_label = format!("{} {}", it.track_name, it.album_name);
-                let is_ref = is_version_mismatch(&cand_label, query_tags);
-                (it, detail, is_ref)
-            })
-        })
-        .filter(|(_, _, is_ref)| allow_reference_fallback || !is_ref)
-        .max_by(|a, b| {
-            a.1.score
-                .partial_cmp(&b.1.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .and_then(|(best, detail, is_ref)| {
-            best.synced_lyrics.as_ref().map(|lrc| {
-                let md = if best.duration > 5.0 {
-                    Some(best.duration)
-                } else {
-                    None
-                };
+            )?;
+            let cand_label = format!("{} {}", it.track_name, it.album_name);
+            let is_ref = is_version_mismatch(&cand_label, query_tags);
+            if !allow_reference_fallback && is_ref {
+                return None;
+            }
+            let lrc = it.synced_lyrics.as_ref()?;
+            let md = if it.duration > 5.0 {
+                Some(it.duration)
+            } else {
+                None
+            };
+            Some((
                 MatchedLyrics {
                     raw_lrc: lrc.clone(),
                     duration: md.unwrap_or(duration),
@@ -427,22 +451,43 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
                     secondary_lrc: None,
                     is_reference_fallback: is_ref,
                     matched_duration: md,
-                    matched_title: best.track_name.clone(),
-                    matched_artist: best.artist_name.clone(),
+                    matched_title: it.track_name.clone(),
+                    matched_artist: it.artist_name.clone(),
                     match_score: detail.score,
                     title_sim: detail.title_sim,
                     artist_sim: detail.artist_sim,
                     ..Default::default()
-                }
-            })
+                },
+                detail.score,
+            ))
+        })
+        .collect();
+    scored_lrclib.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut diverse_lrclib: Vec<MatchedLyrics> = Vec::new();
+    for (cand, _) in scored_lrclib {
+        let duplicate = diverse_lrclib.iter().any(|existing| {
+            existing.raw_lrc == cand.raw_lrc
+                || (existing.matched_title.eq_ignore_ascii_case(&cand.matched_title)
+                    && existing
+                        .matched_duration
+                        .zip(cand.matched_duration)
+                        .is_some_and(|(a, b)| (a - b).abs() < 6.0))
         });
+        if !duplicate {
+            diverse_lrclib.push(cand);
+            if diverse_lrclib.len() >= 3 {
+                break;
+            }
+        }
+    }
 
     let has_tight_duration_lrc = ex_res
         .as_ref()
         .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0))
-        || best_lrclib_search
-            .as_ref()
-            .is_some_and(|m| duration_within(m.matched_duration, target_dur, 6.0))
+        || diverse_lrclib
+            .iter()
+            .any(|m| duration_within(m.matched_duration, target_dur, 6.0))
         || qq_res
             .as_ref()
             .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0))
@@ -454,9 +499,22 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
     let qq_ref = qq_res.clone();
 
     let mut candidates: Vec<MatchedLyrics> = Vec::new();
-    for opt in [amll_res, ex_res, best_lrclib_search, ne_res, qq_res, kg_res] {
+    for opt in [amll_res, ex_res, ne_res, qq_res, kg_res] {
         if let Some(m) = opt.filter(eligible) {
             candidates.push(m);
+        }
+    }
+    for l_cand in diverse_lrclib {
+        let already = candidates.iter().any(|e| {
+            canonical_provider_family(&e.provider) == "lrclib"
+                && (e.raw_lrc == l_cand.raw_lrc
+                    || e.matched_duration
+                        .zip(l_cand.matched_duration)
+                        .is_some_and(|(a, b)| (a - b).abs() < 4.0)
+                        && e.matched_title.eq_ignore_ascii_case(&l_cand.matched_title))
+        });
+        if !already {
+            candidates.push(l_cand);
         }
     }
 
@@ -464,12 +522,19 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
         return None;
     }
 
-    let effective_score = |m: &MatchedLyrics| -> f64 {
+    // Compute Cross-Provider Content Consensus across all distinct providers in the pool
+    let consensus = compute_cross_provider_consensus(&candidates);
+    for (cand, cons) in candidates.iter_mut().zip(consensus.iter()) {
+        cand.consensus_count = cons.agreeing_providers;
+    }
+
+    let effective_score = |m: &MatchedLyrics, cons_adj: f64| -> f64 {
         let line_bonus = (count_meaningful_lyric_lines(&m.raw_lrc).min(45) as f64) * 1.5;
         let mut sc = m.match_score
             + format_quality_bonus(m.format)
             + provider_routing_bonus(&m.provider, provider_priority)
-            + line_bonus;
+            + line_bonus
+            + cons_adj;
         // Guard AMLL against severe duration mismatch (>18s, e.g. 5:00 MV vs 3:25 album TTML)
         // when another provider has a tight duration match!
         if m.format == LyricFormat::Ttml
@@ -485,23 +550,42 @@ fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
         sc
     };
 
-    let mut winner = candidates
+    let mut ranked: Vec<(MatchedLyrics, f64)> = candidates
         .into_iter()
-        .max_by(|a, b| {
-            effective_score(a)
-                .partial_cmp(&effective_score(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        .zip(consensus)
+        .map(|(m, c)| {
+            let sc = effective_score(&m, c.bonus_penalty);
+            (m, sc)
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Attach duration-checked bilingual secondary track to LRCLIB winners when available
-    if winner.secondary_lrc.is_none()
-        && (winner.provider == "lrclib_exact" || winner.provider == "lrclib_cleaned")
-    {
-        winner.secondary_lrc = compatible_secondary(ne_ref.as_ref(), winner.matched_duration)
-            .or_else(|| compatible_secondary(qq_ref.as_ref(), winner.matched_duration));
+    for (cand, _) in &mut ranked {
+        if cand.secondary_lrc.is_none()
+            && (cand.provider == "lrclib_exact" || cand.provider == "lrclib_cleaned")
+        {
+            cand.secondary_lrc = compatible_secondary(ne_ref.as_ref(), cand.matched_duration)
+                .or_else(|| compatible_secondary(qq_ref.as_ref(), cand.matched_duration));
+        }
     }
 
-    Some(winner)
+    let mut ordered_cands: Vec<MatchedLyrics> = ranked.into_iter().map(|(m, _)| m).collect();
+    let winner = ordered_cands[0].clone();
+    let timing_hint = calibrate_timing_across_providers(&winner, &ordered_cands, target_dur);
+    ordered_cands.truncate(5);
+
+    Some(PoolSelection {
+        winner,
+        candidates: ordered_cands,
+        timing_hint,
+    })
+}
+
+#[cfg(test)]
+fn pick_best_from_pool(pool: ProviderPool<'_>) -> Option<MatchedLyrics> {
+    rank_and_pick_from_pool(pool).map(|s| s.winner)
 }
 
 fn annotate_resolved(mut m: MatchedLyrics, resolved: &ResolvedTrack) -> MatchedLyrics {
@@ -584,6 +668,40 @@ fn split_ai_provider_waves(
     (wave1, wave2)
 }
 
+/// Always prefers the ACTUAL playing media duration over catalog (iTunes/Deezer) studio duration,
+/// so MV-length synced LRCs aren't penalized in favor of mismatched studio edits!
+fn resolve_target_duration(playing_duration: f64, catalog_duration: Option<f64>) -> Option<f64> {
+    if playing_duration > 5.0 && playing_duration.is_finite() {
+        Some(playing_duration)
+    } else {
+        catalog_duration.filter(|&d| d > 5.0 && d.is_finite())
+    }
+}
+
+struct RaceResult {
+    any_network_ok: bool,
+    winner: Option<MatchedLyrics>,
+    candidates: Vec<MatchedLyrics>,
+    timing_hint: Option<AlignmentResult>,
+}
+
+fn merge_candidate_lists(
+    mut primary: Vec<MatchedLyrics>,
+    secondary: Vec<MatchedLyrics>,
+) -> Vec<MatchedLyrics> {
+    for cand in secondary {
+        let dup = primary.iter().any(|p| {
+            canonical_provider_family(&p.provider) == canonical_provider_family(&cand.provider)
+                && p.raw_lrc == cand.raw_lrc
+        });
+        if !dup {
+            primary.push(cand);
+        }
+    }
+    primary.truncate(5);
+    primary
+}
+
 impl LyricsFetcher {
     pub fn new() -> Self {
         Self {
@@ -630,15 +748,16 @@ impl LyricsFetcher {
     }
 
     /// Executes an AI-directed plan faithfully in 2 waves:
-    /// - Wave 1: queries ONLY the exact top 1-2 platforms AI picked, using AI's title/artist AND exact `search_keywords`!
-    /// - Wave 2: only runs on the remaining enabled platforms if Wave 1 didn't yield a strong synced match.
+    /// - Wave 1: queries the top 1-2 platforms AI picked, using AI's title/artist AND exact `search_keywords`.
+    /// - Wave 2: runs on the remaining enabled platforms if Wave 1 didn't yield a consensus-confirmed or
+    ///   very strong synced match, enabling cross-provider verification and timing calibration.
     async fn run_planned_search(
         &self,
         client: &reqwest::Client,
         resolved: &ResolvedTrack,
         duration: f64,
         pcfg: ProviderConfig,
-    ) -> (bool, Option<MatchedLyrics>) {
+    ) -> RaceResult {
         if !resolved.ai_directed || resolved.provider_priority.is_empty() {
             return self.run_provider_race(client, resolved, duration, pcfg).await;
         }
@@ -648,35 +767,71 @@ impl LyricsFetcher {
             return self.run_provider_race(client, resolved, duration, pcfg).await;
         }
 
-        let (ok1, hit1) = self
+        let r1 = self
             .run_provider_race(client, resolved, duration, wave1_cfg)
             .await;
-        if let Some(ref m1) = hit1 {
-            if !m1.is_plain && m1.match_score >= 620.0 {
-                return (ok1, hit1);
+        if let Some(ref m1) = r1.winner {
+            if !m1.is_plain && m1.match_score >= 760.0 && (m1.consensus_count >= 1 || wave2_cfg.bitmask() == 0) {
+                return r1;
             }
         }
 
         if wave2_cfg.bitmask() == 0 {
-            return (ok1, hit1);
+            return r1;
         }
 
-        let (ok2, hit2) = self
+        let r2 = self
             .run_provider_race(client, resolved, duration, wave2_cfg)
             .await;
-        let winner = match (hit1, hit2) {
-            (Some(a), Some(b)) => {
-                if (a.is_plain && !b.is_plain) || (a.is_plain == b.is_plain && b.match_score > a.match_score) {
-                    Some(b)
-                } else {
-                    Some(a)
+        let combined_net = r1.any_network_ok || r2.any_network_ok;
+        let mut combined_pool = merge_candidate_lists(r1.candidates, r2.candidates);
+        let target_dur = resolve_target_duration(duration, resolved.canonical_duration);
+
+        let (winner, timing_hint) = match (r1.winner, r2.winner) {
+            (Some(mut a), Some(mut b)) => {
+                // Re-score combined pool with cross-provider consensus across Wave 1 + Wave 2!
+                let cons = compute_cross_provider_consensus(&combined_pool);
+                for (cand, c) in combined_pool.iter_mut().zip(cons.iter()) {
+                    cand.consensus_count = c.agreeing_providers;
                 }
+                if let Some(ca) = combined_pool.iter().find(|c| c.raw_lrc == a.raw_lrc) {
+                    a.consensus_count = ca.consensus_count;
+                }
+                if let Some(cb) = combined_pool.iter().find(|c| c.raw_lrc == b.raw_lrc) {
+                    b.consensus_count = cb.consensus_count;
+                }
+                let a_eff = a.match_score
+                    + format_quality_bonus(a.format)
+                    + (a.consensus_count.min(2) as f64) * 140.0;
+                let b_eff = b.match_score
+                    + format_quality_bonus(b.format)
+                    + (b.consensus_count.min(2) as f64) * 140.0;
+                let chosen = if (a.is_plain && !b.is_plain)
+                    || (a.is_plain == b.is_plain && b_eff > a_eff)
+                {
+                    b
+                } else {
+                    a
+                };
+                // Keep chosen winner at index 0
+                if let Some(pos) = combined_pool.iter().position(|c| c.raw_lrc == chosen.raw_lrc) {
+                    combined_pool.swap(0, pos);
+                }
+                let hint = calibrate_timing_across_providers(&chosen, &combined_pool, target_dur)
+                    .or(r1.timing_hint)
+                    .or(r2.timing_hint);
+                (Some(chosen), hint)
             }
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+            (Some(a), None) => (Some(a), r1.timing_hint),
+            (None, Some(b)) => (Some(b), r2.timing_hint),
+            (None, None) => (None, None),
         };
-        (ok1 || ok2, winner)
+        RaceResult {
+            any_network_ok: combined_net,
+            winner,
+            candidates: combined_pool,
+            timing_hint,
+        }
     }
 
     async fn run_provider_race(
@@ -685,11 +840,8 @@ impl LyricsFetcher {
         resolved: &ResolvedTrack,
         duration: f64,
         pcfg: ProviderConfig,
-    ) -> (bool, Option<MatchedLyrics>) {
-        let target_dur = resolved
-            .canonical_duration
-            .filter(|&d| d > 5.0)
-            .or(if duration > 5.0 { Some(duration) } else { None });
+    ) -> RaceResult {
+        let target_dur = resolve_target_duration(duration, resolved.canonical_duration);
         let query_tags = resolved.query_tags.clone();
         let is_remix_query = resolved.version_kind != VersionKind::Original;
         let artist_trusted = resolved.artist_trusted;
@@ -707,7 +859,12 @@ impl LyricsFetcher {
             }
         }
         if all_hyps.is_empty() {
-            return (false, None);
+            return RaceResult {
+                any_network_ok: false,
+                winner: None,
+                candidates: Vec::new(),
+                timing_hint: None,
+            };
         }
 
         let mut any_network_ok = false;
@@ -966,6 +1123,7 @@ impl LyricsFetcher {
                 && duration_within(m.matched_duration, target_dur, dur_limit)
         };
 
+        let enabled_provider_count = pcfg.bitmask().count_ones();
         let overall_deadline =
             tokio::time::Instant::now() + Duration::from_millis(TIER2_OVERALL_DEADLINE_MS);
         let mut grace_deadline: Option<tokio::time::Instant> = None;
@@ -1009,17 +1167,45 @@ impl LyricsFetcher {
                 }
             }
 
-            if amll_res.as_ref().is_some_and(is_high_confidence_instant_win)
+            let lrclib_has_strong = ex_res
+                .as_ref()
+                .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 720.0)
+                || all_lrclib_candidates.iter().any(|it| {
+                    lrclib::score_lrclib_item_detailed(
+                        it,
+                        &all_hyps,
+                        &query_tags,
+                        target_dur,
+                        artist_trusted,
+                        expected_lang,
+                        &expected_iso_lang,
+                        true,
+                    )
+                    .is_some_and(|d| d.score >= 720.0)
+                        && !is_version_mismatch(
+                            &format!("{} {}", it.track_name, it.album_name),
+                            &query_tags,
+                        )
+                });
+            let distinct_strong_providers = usize::from(amll_res.as_ref().is_some_and(|m| !m.is_reference_fallback))
+                + usize::from(lrclib_has_strong)
+                + usize::from(ne_res.as_ref().is_some_and(|m| !m.is_reference_fallback && m.match_score >= 700.0))
+                + usize::from(qq_res.as_ref().is_some_and(|m| !m.is_reference_fallback && m.match_score >= 700.0))
+                + usize::from(kg_res.as_ref().is_some_and(|m| !m.is_reference_fallback && m.match_score >= 700.0));
+
+            let has_instant_word_level = amll_res.as_ref().is_some_and(is_high_confidence_instant_win)
                 || ne_res.as_ref().is_some_and(is_high_confidence_instant_win)
-                || kg_res.as_ref().is_some_and(is_high_confidence_instant_win)
-            {
+                || kg_res.as_ref().is_some_and(is_high_confidence_instant_win);
+
+            // Wait for at least 2 distinct providers (or the 900ms grace window) before early-exiting
+            // so cross-provider consensus & timing calibration can verify the word-level winner!
+            if has_instant_word_level && (enabled_provider_count <= 1 || distinct_strong_providers >= 2) {
                 break;
             }
 
             if grace_deadline.is_none() {
-                let has_strong_synced = ex_res
-                    .as_ref()
-                    .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
+                let has_strong_synced = has_instant_word_level
+                    || lrclib_has_strong
                     || qq_res
                         .as_ref()
                         .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
@@ -1028,24 +1214,7 @@ impl LyricsFetcher {
                         .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
                     || kg_res
                         .as_ref()
-                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0)
-                    || all_lrclib_candidates.iter().any(|it| {
-                        lrclib::score_lrclib_item_detailed(
-                            it,
-                            &all_hyps,
-                            &query_tags,
-                            target_dur,
-                            artist_trusted,
-                            expected_lang,
-                            &expected_iso_lang,
-                            true,
-                        )
-                        .is_some_and(|d| d.score >= 760.0)
-                            && !is_version_mismatch(
-                                &format!("{} {}", it.track_name, it.album_name),
-                                &query_tags,
-                            )
-                    });
+                        .is_some_and(|m| !m.is_reference_fallback && m.match_score >= 760.0);
                 if has_strong_synced {
                     grace_deadline = Some(
                         tokio::time::Instant::now() + Duration::from_millis(PROGRESSIVE_GRACE_MS),
@@ -1056,7 +1225,7 @@ impl LyricsFetcher {
         set.abort_all();
 
         // Pass 1: Prefer an EXACT version match (not a reference fallback!)
-        if let Some(best_exact) = pick_best_from_pool(ProviderPool {
+        if let Some(sel) = rank_and_pick_from_pool(ProviderPool {
             amll_res: amll_res.clone(),
             ex_res: ex_res.clone(),
             all_lrclib_candidates: &all_lrclib_candidates,
@@ -1073,7 +1242,12 @@ impl LyricsFetcher {
             provider_priority: &resolved.provider_priority,
             allow_reference_fallback: false,
         }) {
-            return (any_network_ok, Some(best_exact));
+            return RaceResult {
+                any_network_ok,
+                winner: Some(sel.winner),
+                candidates: sel.candidates,
+                timing_hint: sel.timing_hint,
+            };
         }
 
         // Tier 3: Additional hypothesis fallback (when artist_trusted skipped base_hyps[1] or native alt title is at index 2)
@@ -1183,7 +1357,7 @@ impl LyricsFetcher {
             }
             t3_set.abort_all();
 
-            if let Some(best_t3) = pick_best_from_pool(ProviderPool {
+            if let Some(sel_t3) = rank_and_pick_from_pool(ProviderPool {
                 amll_res: None,
                 ex_res: None,
                 all_lrclib_candidates: &[],
@@ -1200,13 +1374,18 @@ impl LyricsFetcher {
                 provider_priority: &resolved.provider_priority,
                 allow_reference_fallback: false,
             }) {
-                return (any_network_ok, Some(best_t3));
+                return RaceResult {
+                    any_network_ok,
+                    winner: Some(sel_t3.winner),
+                    candidates: sel_t3.candidates,
+                    timing_hint: sel_t3.timing_hint,
+                };
             }
         }
 
         // Pass 2 (Remix Reference Fallback)
         if is_remix_query {
-            if let Some(mut ref_hit) = pick_best_from_pool(ProviderPool {
+            if let Some(mut sel_ref) = rank_and_pick_from_pool(ProviderPool {
                 amll_res,
                 ex_res,
                 all_lrclib_candidates: &all_lrclib_candidates,
@@ -1223,8 +1402,16 @@ impl LyricsFetcher {
                 provider_priority: &resolved.provider_priority,
                 allow_reference_fallback: true,
             }) {
-                ref_hit.is_reference_fallback = true;
-                return (any_network_ok, Some(ref_hit));
+                sel_ref.winner.is_reference_fallback = true;
+                for c in &mut sel_ref.candidates {
+                    c.is_reference_fallback = true;
+                }
+                return RaceResult {
+                    any_network_ok,
+                    winner: Some(sel_ref.winner),
+                    candidates: sel_ref.candidates,
+                    timing_hint: sel_ref.timing_hint,
+                };
             }
         }
 
@@ -1257,30 +1444,38 @@ impl LyricsFetcher {
                     } else {
                         None
                     };
-                    return (
+                    let plain_m = MatchedLyrics {
+                        raw_lrc: plain.clone(),
+                        duration: md.unwrap_or(duration),
+                        provider: "lrclib_plain".to_string(),
+                        is_plain: true,
+                        format: LyricFormat::Plain,
+                        secondary_lrc: None,
+                        is_reference_fallback: is_remix_query,
+                        matched_duration: md,
+                        matched_title: best_plain.track_name.clone(),
+                        matched_artist: best_plain.artist_name.clone(),
+                        match_score: detail.score,
+                        title_sim: detail.title_sim,
+                        artist_sim: detail.artist_sim,
+                        ..Default::default()
+                    };
+                    return RaceResult {
                         any_network_ok,
-                        Some(MatchedLyrics {
-                            raw_lrc: plain.clone(),
-                            duration: md.unwrap_or(duration),
-                            provider: "lrclib_plain".to_string(),
-                            is_plain: true,
-                            format: LyricFormat::Plain,
-                            secondary_lrc: None,
-                            is_reference_fallback: is_remix_query,
-                            matched_duration: md,
-                            matched_title: best_plain.track_name.clone(),
-                            matched_artist: best_plain.artist_name.clone(),
-                            match_score: detail.score,
-                            title_sim: detail.title_sim,
-                            artist_sim: detail.artist_sim,
-                            ..Default::default()
-                        }),
-                    );
+                        winner: Some(plain_m.clone()),
+                        candidates: vec![plain_m],
+                        timing_hint: None,
+                    };
                 }
             }
         }
 
-        (any_network_ok, None)
+        RaceResult {
+            any_network_ok,
+            winner: None,
+            candidates: Vec::new(),
+            timing_hint: None,
+        }
     }
 
     /// Full 3-Stage Track Identification + Progressive Multi-Provider Lyrics Matcher:
@@ -1318,6 +1513,9 @@ impl LyricsFetcher {
                 resolved_iso_lang: String::new(),
                 ai_reason: String::new(),
                 is_non_music: false,
+                candidates: vec![ov.clone()],
+                auto_sync_hint: None,
+                studio_duration_hint: None,
                 matched: Some(ov),
             };
         }
@@ -1326,8 +1524,11 @@ impl LyricsFetcher {
         let ai_ready = ai_cfg.is_ready();
         if !bypass_cache && !force_ai {
             match load_cached(&cache_key, ai_ready) {
-                CacheLookup::Hit(cached_box) => {
+                CacheLookup::Hit(cached_box, cached_cands) => {
                     let cached = *cached_box;
+                    let target_dur = resolve_target_duration(ctx.duration, None);
+                    let timing_hint =
+                        calibrate_timing_across_providers(&cached, &cached_cands, target_dur);
                     return MatchOutcome {
                         resolved_title: if cached.resolved_title.is_empty() {
                             ctx.title
@@ -1349,6 +1550,9 @@ impl LyricsFetcher {
                         resolved_iso_lang: cached.resolved_iso_lang.clone(),
                         ai_reason: cached.ai_reason.clone(),
                         is_non_music: false,
+                        candidates: cached_cands,
+                        auto_sync_hint: timing_hint,
+                        studio_duration_hint: cached.matched_duration,
                         matched: Some(cached),
                     };
                 }
@@ -1367,6 +1571,9 @@ impl LyricsFetcher {
                         resolved_iso_lang: local.expected_iso_lang,
                         ai_reason: String::new(),
                         is_non_music: false,
+                        candidates: Vec::new(),
+                        auto_sync_hint: None,
+                        studio_duration_hint: local.canonical_duration,
                         matched: None,
                     };
                 }
@@ -1395,15 +1602,22 @@ impl LyricsFetcher {
                         resolved_iso_lang: resolved.expected_iso_lang,
                         ai_reason: resolved.ai_reason,
                         is_non_music: true,
+                        candidates: Vec::new(),
+                        auto_sync_hint: None,
+                        studio_duration_hint: resolved.canonical_duration,
                         matched: None,
                     };
                 }
             }
         }
 
-        let (mut any_network_ok, mut best_match) = self
+        let race1 = self
             .run_planned_search(&client, &resolved, ctx.duration, pcfg)
             .await;
+        let mut any_network_ok = race1.any_network_ok;
+        let mut best_match = race1.winner;
+        let mut best_candidates = race1.candidates;
+        let mut best_timing_hint = race1.timing_hint;
 
         // Stage C Automatic AI Fallback:
         // Trigger ONLY when AI is enabled & ready, hasn't run yet, and Stage A+B failed to get a strong synced match!
@@ -1430,6 +1644,9 @@ impl LyricsFetcher {
                         resolved_iso_lang: ai_resolved.expected_iso_lang,
                         ai_reason: ai_resolved.ai_reason,
                         is_non_music: true,
+                        candidates: Vec::new(),
+                        auto_sync_hint: None,
+                        studio_duration_hint: ai_resolved.canonical_duration,
                         matched: None,
                     };
                 }
@@ -1445,11 +1662,11 @@ impl LyricsFetcher {
 
                 resolved = ai_resolved;
                 if changed_identity {
-                    let (ok2, m2) = self
+                    let race2 = self
                         .run_planned_search(&client, &resolved, ctx.duration, pcfg)
                         .await;
-                    any_network_ok |= ok2;
-                    if let Some(cand2) = m2 {
+                    any_network_ok |= race2.any_network_ok;
+                    if let Some(cand2) = race2.winner {
                         let keep_cand2 = match best_match {
                             None => true,
                             Some(ref prev) => {
@@ -1460,6 +1677,10 @@ impl LyricsFetcher {
                         };
                         if keep_cand2 {
                             best_match = Some(cand2);
+                            best_candidates = merge_candidate_lists(race2.candidates, best_candidates);
+                            best_timing_hint = race2.timing_hint.or(best_timing_hint);
+                        } else {
+                            best_candidates = merge_candidate_lists(best_candidates, race2.candidates);
                         }
                     }
                 }
@@ -1474,7 +1695,11 @@ impl LyricsFetcher {
 
         if let Some(m) = best_match {
             let annotated = annotate_resolved(m, &resolved);
-            save_cached(&cache_key, &annotated);
+            let annotated_cands: Vec<MatchedLyrics> = best_candidates
+                .into_iter()
+                .map(|c| annotate_resolved(c, &resolved))
+                .collect();
+            save_cached(&cache_key, &annotated, &annotated_cands);
             return MatchOutcome {
                 resolved_title: resolved.canonical_title,
                 resolved_artist: resolved.canonical_artist,
@@ -1484,6 +1709,9 @@ impl LyricsFetcher {
                 resolved_iso_lang: resolved.expected_iso_lang,
                 ai_reason: resolved.ai_reason,
                 is_non_music: false,
+                candidates: annotated_cands,
+                auto_sync_hint: best_timing_hint,
+                studio_duration_hint: resolved.canonical_duration,
                 matched: Some(annotated),
             };
         }
@@ -1501,6 +1729,9 @@ impl LyricsFetcher {
             resolved_iso_lang: resolved.expected_iso_lang,
             ai_reason: resolved.ai_reason,
             is_non_music: false,
+            candidates: Vec::new(),
+            auto_sync_hint: None,
+            studio_duration_hint: resolved.canonical_duration,
             matched: None,
         }
     }
@@ -1898,7 +2129,7 @@ Cảm ơn mọi người đã xem!";
         let k_mv = track_cache_key("son tung|lac troi", 295.0, p_all);
         let k_no_qq = track_cache_key("son tung|lac troi", 232.0, p_no_qq);
 
-        assert!(k_spotify.starts_with("v2|"));
+        assert!(k_spotify.starts_with("v3|"));
         assert_ne!(k_spotify, k_mv, "Different song lengths must separate cache keys");
         assert_ne!(k_spotify, k_no_qq, "Provider toggle must invalidate stale cache key");
     }
@@ -1927,6 +2158,7 @@ Cảm ơn mọi người đã xem!";
             not_found: true,
             ai_tried: false,
             matched: None,
+            candidates: Vec::new(),
         };
         assert!(matches!(
             evaluate_cache_entry(neg_fresh, now, false),
@@ -1938,6 +2170,7 @@ Cảm ơn mọi người đã xem!";
             not_found: true,
             ai_tried: false,
             matched: None,
+            candidates: Vec::new(),
         };
         assert!(matches!(
             evaluate_cache_entry(neg_old, now, false),
@@ -1956,6 +2189,7 @@ Cảm ơn mọi người đã xem!";
                 format: LyricFormat::Plain,
                 ..Default::default()
             }),
+            candidates: Vec::new(),
         };
         assert!(matches!(
             evaluate_cache_entry(plain_old, now, false),
@@ -1976,12 +2210,14 @@ Cảm ơn mọi người đã xem!";
                 matched_duration: Some(180.0),
                 ..Default::default()
             }),
+            candidates: Vec::new(),
         };
         match evaluate_cache_entry(synced_fresh, now, false) {
-            CacheLookup::Hit(m) => {
+            CacheLookup::Hit(m, cands) => {
                 assert_eq!(m.provider, "cache:netease_yrc");
                 assert_eq!(m.format, LyricFormat::Yrc);
                 assert_eq!(m.secondary_lrc.as_deref(), Some("[00:01.00] xin chào"));
+                assert_eq!(cands.len(), 1);
             }
             _ => panic!("Expected cache hit"),
         }
@@ -2000,6 +2236,7 @@ Cảm ơn mọi người đã xem!";
                 matched_duration: Some(180.0),
                 ..Default::default()
             }),
+            candidates: Vec::new(),
         };
         assert!(matches!(
             evaluate_cache_entry(ref_old, now, false),
@@ -2144,6 +2381,7 @@ Cảm ơn mọi người đã xem!";
             not_found: true,
             ai_tried: false,
             matched: None,
+            candidates: Vec::new(),
         };
         assert!(matches!(
             evaluate_cache_entry(neg_no_ai.clone(), now, false),
@@ -2159,6 +2397,7 @@ Cảm ơn mọi người đã xem!";
             not_found: true,
             ai_tried: true,
             matched: None,
+            candidates: Vec::new(),
         };
         assert!(matches!(
             evaluate_cache_entry(neg_with_ai, now, true),
@@ -2333,5 +2572,83 @@ Cảm ơn mọi người đã xem!";
         mix_ctx.current_position = 1520.0;
         let k_m25 = resolver::build_ai_song_cache_key(&mix_ctx);
         assert_ne!(k_m3, k_m25);
+    }
+
+    #[test]
+    fn test_target_duration_prefers_actual_playing_mv_over_studio_catalog() {
+        // Playing YouTube MV = 280s, iTunes resolved studio track = 220s -> MUST target 280s!
+        assert_eq!(resolve_target_duration(280.0, Some(220.0)), Some(280.0));
+        // When media duration is unknown (0s), fall back to catalog duration
+        assert_eq!(resolve_target_duration(0.0, Some(220.0)), Some(220.0));
+    }
+
+    #[test]
+    fn test_pool_consensus_rejects_mismatched_yrc_when_two_peers_agree() {
+        let true_lrc = "\
+[00:10.00] Walking down the midnight avenue under neon skies
+[00:16.00] Shadows dancing softly while the silver moonlight shines
+[00:22.00] Every heartbeat echoes through the quiet autumn breeze
+[00:28.00] Memories returning like the whisper in the trees";
+        let wrong_yrc = "\
+[10000,3000](10000,500,0)Completely (10500,500,0)wrong (11000,500,0)unrelated (11500,500,0)beach
+[16000,3000](16000,500,0)Tropical (16500,500,0)waves (17000,500,0)under (17500,500,0)palm (18000,500,0)trees";
+
+        let lrclib_hit = MatchedLyrics {
+            raw_lrc: true_lrc.into(),
+            duration: 210.0,
+            provider: "lrclib_exact".into(),
+            format: LyricFormat::Lrc,
+            matched_duration: Some(210.0),
+            matched_title: "Midnight Avenue".into(),
+            matched_artist: "Singer".into(),
+            match_score: 940.0,
+            ..Default::default()
+        };
+        let qq_hit = MatchedLyrics {
+            raw_lrc: true_lrc.into(),
+            duration: 210.0,
+            provider: "qqmusic".into(),
+            format: LyricFormat::Lrc,
+            matched_duration: Some(210.0),
+            matched_title: "Midnight Avenue".into(),
+            matched_artist: "Singer".into(),
+            match_score: 930.0,
+            ..Default::default()
+        };
+        // NetEase YRC has higher raw score + 120 YRC format bonus, yet completely wrong body!
+        let bad_yrc = MatchedLyrics {
+            raw_lrc: wrong_yrc.into(),
+            duration: 210.0,
+            provider: "netease_yrc".into(),
+            format: LyricFormat::Yrc,
+            matched_duration: Some(210.0),
+            matched_title: "Midnight Avenue".into(),
+            matched_artist: "Singer".into(),
+            match_score: 960.0,
+            ..Default::default()
+        };
+
+        let sel = rank_and_pick_from_pool(ProviderPool {
+            amll_res: None,
+            ex_res: Some(lrclib_hit),
+            all_lrclib_candidates: &[],
+            ne_res: Some(bad_yrc),
+            qq_res: Some(qq_hit),
+            kg_res: None,
+            all_hyps: &[("Midnight Avenue".into(), "Singer".into())],
+            query_tags: &std::collections::HashSet::new(),
+            target_dur: Some(210.0),
+            duration: 210.0,
+            artist_trusted: true,
+            expected_lang: ScriptLang::EnglishLatin,
+            expected_iso_lang: "en",
+            provider_priority: &[],
+            allow_reference_fallback: false,
+        })
+        .expect("should select consensus winner");
+
+        assert_ne!(sel.winner.provider, "netease_yrc");
+        assert!(sel.winner.consensus_count >= 1);
+        assert!(sel.candidates.len() >= 2);
     }
 }

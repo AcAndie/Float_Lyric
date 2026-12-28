@@ -51,6 +51,71 @@
     return cues;
   }
 
+  // Fallback parser for YouTube `fmt=srv3` (`<p t="..." d="..."><s>...</s></p>`) and legacy `<text start="..." dur="...">`
+  function parseXmlTimedtextToCues(xmlStr) {
+    if (!xmlStr || !xmlStr.includes('<')) return [];
+    try {
+      const doc = new DOMParser().parseFromString(xmlStr, 'text/xml');
+      const cues = [];
+      const pNodes = doc.querySelectorAll('p[t]');
+      if (pNodes.length > 0) {
+        for (const p of pNodes) {
+          const startMs = Number(p.getAttribute('t'));
+          if (!Number.isFinite(startMs) || startMs < 0) continue;
+          const durMs = Number(p.getAttribute('d')) || 2800;
+          const sNodes = p.querySelectorAll('s');
+          const segs = [];
+          let fullText = '';
+          if (sNodes.length > 0) {
+            for (const s of sNodes) {
+              const raw = (s.textContent || '').replace(/\n/g, ' ');
+              if (!raw.trim()) continue;
+              const offMs = Number(s.getAttribute('t')) || 0;
+              segs.push({ text: raw.trim(), offsetMs: offMs });
+              fullText += raw;
+            }
+          } else {
+            fullText = (p.textContent || '').replace(/\n/g, ' ');
+          }
+          fullText = fullText.replace(/\s+/g, ' ').trim();
+          if (!fullText) continue;
+          cues.push({ startMs, durationMs: durMs, text: fullText, segs });
+        }
+        return cues;
+      }
+      const tNodes = doc.querySelectorAll('text[start]');
+      for (const t of tNodes) {
+        const startSec = Number(t.getAttribute('start'));
+        if (!Number.isFinite(startSec) || startSec < 0) continue;
+        const durSec = Number(t.getAttribute('dur')) || 2.8;
+        const fullText = (t.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!fullText) continue;
+        cues.push({
+          startMs: Math.round(startSec * 1000),
+          durationMs: Math.round(durSec * 1000),
+          text: fullText,
+          segs: [],
+        });
+      }
+      return cues;
+    } catch {
+      return [];
+    }
+  }
+
+  function emitCaptionStatus(videoId, status) {
+    if (!videoId) return;
+    window.postMessage(
+      {
+        source: POST_SOURCE,
+        type: 'CAPTIONS_STATUS',
+        videoId,
+        status,
+      },
+      location.origin,
+    );
+  }
+
   function extractLangFromUrl(urlStr) {
     try {
       const u = new URL(urlStr, location.origin);
@@ -502,30 +567,37 @@
     return normCode === normTarget;
   }
 
-  // Pick a background caption track respecting the song's ORIGINAL language (never force EN on a FR song!).
+  // Pick a background caption track respecting the song's ORIGINAL language:
+  // - For music videos: prefer original-language Manual CC first, then original-language Auto-ASR
+  //   (strictly used by desktop app as a hidden audio-locked timestamp/verification reference — NEVER displayed as raw ASR text!).
+  // - For non-music spoken videos: prefer vi -> en -> first track.
   function pickProactiveTrack(tracks, isMusicVideo, preferredLang = '', originalAudioLang = '') {
     if (!Array.isArray(tracks) || tracks.length === 0) return null;
     const manual = tracks.filter((t) => t.kind !== 'asr');
+    const asr = tracks.filter((t) => t.kind === 'asr');
 
     // 1. Explicit language requested by AI / desktop app (e.g. "fr" for a French song)
     if (preferredLang) {
       const exactManual = manual.find((t) => langMatchesPrefix(t.languageCode, preferredLang));
       if (exactManual) return exactManual;
+      const exactAsr = asr.find((t) => langMatchesPrefix(t.languageCode, preferredLang));
+      if (exactAsr) return exactAsr;
       // On a music video, NEVER substitute a wrong-language translation (e.g. EN instead of FR)!
       if (isMusicVideo) return null;
     }
 
-    // 2. Music video: match the video's detected original audio language FIRST (never force vi/en!)
+    // 2. Music video: match the video's detected original audio language FIRST (Manual CC -> Auto-ASR!)
     if (isMusicVideo) {
-      if (manual.length === 0) return null;
       if (originalAudioLang) {
         const origManual = manual.find((t) => langMatchesPrefix(t.languageCode, originalAudioLang));
-        // If YouTube only has translated captions (e.g. EN on a FR song), return null!
-        return origManual || null;
+        if (origManual) return origManual;
+        const origAsr = asr.find((t) => langMatchesPrefix(t.languageCode, originalAudioLang));
+        if (origAsr) return origAsr;
+        return null;
       }
-      // If original audio language is unknown and only 1 manual track exists, use it;
-      // otherwise pick the first uploader-provided manual track rather than forcing English!
-      return manual[0];
+      if (manual.length > 0) return manual[0];
+      if (asr.length > 0) return asr[0];
+      return null;
     }
 
     // 3. Non-music spoken video (talks / tutorials): prefer vi -> en -> original -> first
@@ -537,30 +609,62 @@
     return pool[0];
   }
 
+  function withTimedtextFmt(baseUrl, fmt) {
+    if (!baseUrl) return '';
+    return baseUrl.includes('fmt=')
+      ? baseUrl.replace(/fmt=[^&]+/, `fmt=${fmt}`)
+      : `${baseUrl}&fmt=${fmt}`;
+  }
+
   async function fetchSpecificCaptionTrack(videoId, chosen) {
     if (!chosen || !chosen.baseUrl) return false;
     try {
-      const url = chosen.baseUrl.includes('fmt=')
-        ? chosen.baseUrl.replace(/fmt=[^&]+/, 'fmt=json3')
-        : `${chosen.baseUrl}&fmt=json3`;
+      // 1. Prefer json3 (carries per-word tOffsetMs timestamps!)
+      const jsonUrl = withTimedtextFmt(chosen.baseUrl, 'json3');
+      const res = await origFetch.call(window, jsonUrl, { credentials: 'include' });
+      if (res.ok) {
+        const txt = await res.text();
+        if (txt && txt.trim().startsWith('{')) {
+          const cues = parseJson3ToCues(JSON.parse(txt));
+          if (cues.length > 0 && getCurrentVideoId() === videoId) {
+            emitCaptionStatus(videoId, 'ok');
+            emitCaptions(
+              videoId,
+              chosen.languageCode || '',
+              cues,
+              false,
+              chosen.kind === 'asr',
+            );
+            return true;
+          }
+        }
+      }
 
-      const res = await origFetch.call(window, url, { credentials: 'include' });
-      if (!res.ok) return false;
-      const txt = await res.text();
-      if (!txt || !txt.trim().startsWith('{')) return false;
-      const cues = parseJson3ToCues(JSON.parse(txt));
-      if (cues.length > 0 && getCurrentVideoId() === videoId) {
-        emitCaptions(
-          videoId,
-          chosen.languageCode || '',
-          cues,
-          false,
-          chosen.kind === 'asr',
-        );
-        return true;
+      // 2. Fallback to standard srv3 XML if json3 returned empty
+      const srv3Url = withTimedtextFmt(chosen.baseUrl, 'srv3');
+      const resXml = await origFetch.call(window, srv3Url, { credentials: 'include' });
+      if (resXml.ok) {
+        const xmlTxt = await resXml.text();
+        const cues = parseXmlTimedtextToCues(xmlTxt);
+        if (cues.length > 0 && getCurrentVideoId() === videoId) {
+          emitCaptionStatus(videoId, 'ok');
+          emitCaptions(
+            videoId,
+            chosen.languageCode || '',
+            cues,
+            false,
+            chosen.kind === 'asr',
+          );
+          return true;
+        }
+      }
+      if (getCurrentVideoId() === videoId) {
+        emitCaptionStatus(videoId, 'pot_gated');
       }
     } catch {
-      // Ignore if POT-gated
+      if (getCurrentVideoId() === videoId) {
+        emitCaptionStatus(videoId, 'pot_gated');
+      }
     }
     return false;
   }
@@ -598,7 +702,10 @@
     const tracks = resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
     const chosen = pickProactiveTrack(tracks, isMusicVideo, preferredLang, originalAudioLang);
     if (!chosen || !chosen.baseUrl) {
-      if (!preferredLang) resolvedVideoId = videoId;
+      if (!preferredLang) {
+        resolvedVideoId = videoId;
+        emitCaptionStatus(videoId, 'none');
+      }
       return;
     }
 

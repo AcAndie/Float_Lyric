@@ -33,6 +33,10 @@ pub struct LyricTimeMap {
     pub offset_ms: i32,
     #[serde(default)]
     pub anchors: Vec<TimeAnchor>,
+    /// True when produced by automatic alignment (YT CC / Cross-Provider);
+    /// user manual adjustments clear this flag so Auto-Sync never overwrites manual tweaks.
+    #[serde(default)]
+    pub auto_synced: bool,
 }
 
 impl Default for LyricTimeMap {
@@ -41,6 +45,7 @@ impl Default for LyricTimeMap {
             lyric_rate: 1.0,
             offset_ms: 0,
             anchors: Vec::new(),
+            auto_synced: false,
         }
     }
 }
@@ -60,12 +65,18 @@ impl LyricTimeMap {
             && self.anchors.is_empty()
     }
 
+    pub fn is_user_customized(&self) -> bool {
+        !self.auto_synced && !self.is_identity()
+    }
+
     pub fn set_offset_ms(&mut self, ms: i32) {
         self.offset_ms = ms.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
+        self.auto_synced = false;
     }
 
     pub fn set_lyric_rate(&mut self, rate: f64) {
         self.lyric_rate = Self::sanitize_lyric_rate(rate);
+        self.auto_synced = false;
     }
 
     /// Estimates `lyric_rate` for Speed Up / Slowed / Nightcore uploads when the original
@@ -115,6 +126,7 @@ impl LyricTimeMap {
 
         // Reset raw offset when user explicitly anchors so the tapped line lands dead-on immediately
         self.offset_ms = 0;
+        self.auto_synced = false;
 
         // Auto-calibrate `lyric_rate` from the closest neighbor >= 6s away if it reflects a steady tempo shift
         let idx = self

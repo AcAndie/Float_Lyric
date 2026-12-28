@@ -179,6 +179,8 @@ pub struct AppConfig {
     pub enable_netease: bool,
     pub enable_qqmusic: bool,
     pub enable_kugou: bool,
+    /// Automatically verify & align lyric timestamps using YouTube CC / Auto-ASR & multi-source consensus
+    pub auto_sync_with_cc: bool,
     pub theme: ThemeId,
     /// Optional custom hex accent color (`#rrggbb`) overriding `theme` when set
     pub custom_accent_color: Option<String>,
@@ -230,6 +232,7 @@ impl Default for AppConfig {
             enable_netease: true,
             enable_qqmusic: true,
             enable_kugou: true,
+            auto_sync_with_cc: true,
             theme: ThemeId::AuroraClassic,
             custom_accent_color: None,
             bubble_scale: 1.0,
@@ -369,6 +372,50 @@ impl AppConfig {
                 }
             }
         }
+    }
+
+    pub fn get_track_time_map_for(&self, video_id: &str, sig: &str, duration: f64) -> LyricTimeMap {
+        let vid = video_id.trim();
+        if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
+            let key = format!("vid:{vid}");
+            if let Some(m) = self.track_time_maps.get(&key) {
+                return m.clone();
+            }
+            return LyricTimeMap::default();
+        }
+        self.get_track_time_map(sig, duration)
+    }
+
+    pub fn set_track_time_map_for(
+        &mut self,
+        video_id: &str,
+        sig: &str,
+        duration: f64,
+        map: &LyricTimeMap,
+    ) {
+        let vid = video_id.trim();
+        if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
+            let key = format!("vid:{vid}");
+            self.track_time_map_order.retain(|k| k != &key);
+            if map.is_identity() {
+                self.track_time_maps.remove(&key);
+            } else {
+                self.track_time_maps.insert(key.clone(), map.clone());
+                self.track_time_map_order.push(key);
+                while self.track_time_maps.len() > MAX_TRACK_OFFSETS {
+                    if let Some(oldest) = self.track_time_map_order.first().cloned() {
+                        self.track_time_map_order.remove(0);
+                        self.track_time_maps.remove(&oldest);
+                    } else if let Some(k) = self.track_time_maps.keys().next().cloned() {
+                        self.track_time_maps.remove(&k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        self.set_track_time_map(sig, duration, map);
     }
 
     pub fn get_track_time_map(&self, sig: &str, duration: f64) -> LyricTimeMap {
@@ -594,5 +641,26 @@ mod tests {
         assert!((pal.accent_rgb[1] - 0.502).abs() < 0.01);
         assert!(pal.accent_rgb[2] < 0.01);
         assert!(pal.orb_core[0] >= 0.99 && pal.orb_core[2] >= 0.84);
+    }
+
+    #[test]
+    fn test_video_scoped_time_maps_isolated_from_spotify_and_other_videos() {
+        let mut cfg = AppConfig::default();
+        let mut mv_map = LyricTimeMap::default();
+        mv_map.set_offset_ms(-18_000);
+        assert!(mv_map.is_user_customized());
+
+        cfg.set_track_time_map_for("ytMvVid1234", "artist|song", 220.0, &mv_map);
+        // Same song on Spotify (empty video_id, same 220s bucket!) MUST NOT inherit MV's -18s intro offset!
+        let spotify_map = cfg.get_track_time_map_for("", "artist|song", 220.0);
+        assert!(spotify_map.is_identity());
+
+        // Different YouTube video (Official Audio, same 220s bucket!) MUST NOT inherit MV's -18s offset!
+        let audio_map = cfg.get_track_time_map_for("ytAudio5678", "artist|song", 220.0);
+        assert!(audio_map.is_identity());
+
+        // Same YouTube MV video retrieves its exact saved map!
+        let loaded_mv = cfg.get_track_time_map_for("ytMvVid1234", "artist|song", 220.0);
+        assert_eq!(loaded_mv.offset_ms, -18_000);
     }
 }

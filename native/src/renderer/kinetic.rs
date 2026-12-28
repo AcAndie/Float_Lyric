@@ -313,6 +313,61 @@ impl KineticState {
         Some((p, opacity, zone1_ratio, zone3_ratio))
     }
 
+    /// Elliptical "rugby-ball" horizontal envelope `E(p)`:
+    /// - Bottom (`p = 0.00`): tight cluster (`0.22`) emerging near bottom-center
+    /// - Entry  (`p = 0.25`): curved outward blossom (`~0.80`) before the orb arrives
+    /// - Middle (`p = 0.54`): widest belly (`1.00`) for spacious, readable dispersion
+    /// - Exit   (`p = 0.75`): gently curving back inward (`~0.86`)
+    /// - Top    (`p = 1.11`): softly gathered (`0.38`) as words fade away
+    #[inline]
+    pub fn rugby_envelope(p: f32) -> f32 {
+        let u = (p / (P_EXIT + EXIT_SPAN)).clamp(0.0, 1.0);
+        let arch = (u * std::f32::consts::PI).sin().max(0.0).powf(0.78);
+        let floor = 0.22 + 0.16 * u;
+        floor + (1.0 - floor) * arch
+    }
+
+    /// Evaluates curved `(x, rot_deg)` along the rugby-ball bouquet for a word with `flow_x` at height `p`.
+    #[inline]
+    pub fn evaluate_rugby_curve_x(
+        flow_x: f32,
+        fan_dir: f32,
+        tilt_deg: f32,
+        p: f32,
+        dip_w: f32,
+    ) -> (f32, f32) {
+        let pad_x = (dip_w * 0.10).max(28.0);
+        let center_x = dip_w * 0.5;
+        let max_half_spread = (dip_w * 0.38).max(32.0);
+
+        // Map `flow_x` into a volumetric lane `[-1, 1]` with gentle organic sway for center words
+        let raw_lane = ((flow_x - 0.5) / 0.32).clamp(-1.0, 1.0);
+        let shaped_lane = if raw_lane.abs() < 0.08 {
+            fan_dir * 0.55
+        } else {
+            raw_lane.signum() * raw_lane.abs().powf(0.82)
+        };
+
+        let env = Self::rugby_envelope(p);
+        let x = (center_x + shaped_lane * max_half_spread * env)
+            .clamp(pad_x, (dip_w - pad_x).max(pad_x));
+
+        // Delicate tangent tilt echoes the outward blossom (bottom) and gentle inward gather (top),
+        // settling near 0° across the middle reading belly so text remains effortlessly readable.
+        let curve_tilt = if p < P_ENTER {
+            let z = 1.0 - (p / P_ENTER).clamp(0.0, 1.0);
+            shaped_lane * 5.2 * z
+        } else if p > P_EXIT {
+            let c = ((p - P_EXIT) / EXIT_SPAN).clamp(0.0, 1.0);
+            -shaped_lane * 3.6 * c
+        } else {
+            let b = ((p - P_ENTER) / MID_SPAN).clamp(0.0, 1.0);
+            shaped_lane * (1.0 - 2.0 * b) * 1.1
+        };
+        let rot_deg = (curve_tilt + tilt_deg * 0.25).clamp(-6.5, 6.5);
+        (x, rot_deg)
+    }
+
     /// Target emphasized resting scale reached AFTER the glowing orb enters the word.
     pub fn target_post_hit_scale(emphasis: f32) -> f32 {
         let em_norm = ((emphasis - 0.76) / (1.38 - 0.76)).clamp(0.0, 1.0);
@@ -344,8 +399,9 @@ impl KineticState {
         let post = Self::target_post_hit_scale(emphasis);
         let em_norm = ((emphasis - 0.76) / (1.38 - 0.76)).clamp(0.0, 1.0);
 
-        let entry_mult = 0.84 + 0.16 * zone1_ratio.clamp(0.0, 1.0);
-        let exit_mult = 1.0 - 0.18 * zone3_ratio.clamp(0.0, 1.0);
+        // Words emerge compact in the bottom cluster (`0.72 -> 1.00`), blooming open as they fan out
+        let entry_mult = 0.72 + 0.28 * zone1_ratio.clamp(0.0, 1.0);
+        let exit_mult = 1.0 - 0.20 * zone3_ratio.clamp(0.0, 1.0);
 
         match hit_age {
             None => {
@@ -414,23 +470,12 @@ impl KineticState {
             zone3_ratio,
         );
 
-        let pad_x = (dip_w * 0.13).max(36.0);
-        let anchor_x = (dip_w * w.flow_x).clamp(pad_x, (dip_w - pad_x).max(pad_x));
-
         let bottom_y = top_bar_h + stage_h + 12.0;
         let span_y = stage_h + 16.0;
         let y = bottom_y - p * span_y;
 
-        let outer_factor = if p < P_ENTER {
-            (P_ENTER - p) / P_ENTER
-        } else if p > P_EXIT {
-            (p - P_EXIT) / 0.25
-        } else {
-            0.0
-        };
-        let x = (anchor_x + w.seed.fan_dir * outer_factor * 14.0)
-            .clamp(pad_x, (dip_w - pad_x).max(pad_x));
-        let rot_deg = w.seed.tilt_deg * outer_factor * 0.65;
+        let (x, rot_deg) =
+            Self::evaluate_rugby_curve_x(w.flow_x, w.seed.fan_dir, w.seed.tilt_deg, p, dip_w);
         let reserve_scale = Self::target_post_hit_scale(w.emphasis);
 
         Some(ActiveWordPos {
@@ -910,9 +955,17 @@ impl KineticState {
                     let dx = ax - self.slide_from_x;
                     let dy = ay - self.slide_from_y;
                     let dist = (dx * dx + dy * dy).sqrt();
-                    let arc_dip = (std::f32::consts::PI * eased).sin() * (dist * 0.09).min(12.0);
-                    self.orb_x = self.slide_from_x + dx * eased;
-                    self.orb_y = self.slide_from_y + dy * eased + arc_dip;
+                    let bow = (std::f32::consts::PI * eased).sin();
+                    // Graceful curved flight echoing the rugby-ball outer arc as the orb swoops to the word
+                    let outward_sign = if (ax - dip_w * 0.5).abs() > 8.0 {
+                        (ax - dip_w * 0.5).signum()
+                    } else {
+                        dx.signum()
+                    };
+                    let arc_x = outward_sign * bow * (dist * 0.11).min(16.0);
+                    let arc_y = bow * (dist * 0.10).min(14.0);
+                    self.orb_x = self.slide_from_x + dx * eased + arc_x;
+                    self.orb_y = self.slide_from_y + dy * eased + arc_y;
                 } else {
                     let k = (dt * 20.0).min(1.0);
                     self.orb_x += (ax - self.orb_x) * k;
@@ -1293,6 +1346,38 @@ mod tests {
             }
         }
         assert!(p >= P_EXIT, "Word must glide smoothly all the way to exit");
+    }
+
+    #[test]
+    fn test_rugby_ball_curved_trajectory_pinch_belly_gather() {
+        let dip_w = 360.0f32;
+        let center = dip_w * 0.5;
+
+        // Right-side word (`flow_x = 0.80`) traces a rugby-ball arc:
+        // tight cluster at bottom -> widest bloom at middle belly -> softly gathered at top!
+        let (x_bot, rot_bot) = KineticState::evaluate_rugby_curve_x(0.80, 0.0, 0.0, 0.0, dip_w);
+        let (x_ent, _) = KineticState::evaluate_rugby_curve_x(0.80, 0.0, 0.0, P_ENTER, dip_w);
+        let (x_mid, rot_mid) = KineticState::evaluate_rugby_curve_x(0.80, 0.0, 0.0, 0.55, dip_w);
+        let (x_top, rot_top) = KineticState::evaluate_rugby_curve_x(0.80, 0.0, 0.0, 1.08, dip_w);
+
+        let d_bot = (x_bot - center).abs();
+        let d_ent = (x_ent - center).abs();
+        let d_mid = (x_mid - center).abs();
+        let d_top = (x_top - center).abs();
+
+        assert!(d_bot < 40.0, "Bottom should emerge tightly clustered, got offset {d_bot}");
+        assert!(d_ent > d_bot * 2.5, "Word must bloom outward before orb arrives: {d_bot} -> {d_ent}");
+        assert!(d_mid > d_ent && d_mid > 110.0, "Middle belly should be widest, got {d_mid}");
+        assert!(
+            d_top < d_mid * 0.55 && d_top > d_bot,
+            "Top should gather gently inward (wider than bottom pinch, narrower than belly): bot={d_bot}, mid={d_mid}, top={d_top}"
+        );
+        // Subtle tangent tilt: outward at bottom (+), flat at belly (~0), inward at top (-)
+        assert!(rot_bot > 2.5 && rot_mid.abs() < 1.5 && rot_top < -1.5);
+
+        // Left-side word (`flow_x = 0.20`) mirrors symmetrically on the left
+        let (xl_mid, _) = KineticState::evaluate_rugby_curve_x(0.20, 0.0, 0.0, 0.55, dip_w);
+        assert!(xl_mid < center - 110.0);
     }
 
     #[test]

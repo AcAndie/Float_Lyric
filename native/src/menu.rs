@@ -69,6 +69,10 @@ pub const CMD_REMIX_RATE_125: usize = 1087;
 pub const CMD_REMIX_TAP_SYNC: usize = 1088;
 pub const CMD_REMIX_CLEAR_ANCHORS: usize = 1089;
 pub const CMD_REMIX_SAVE_LRC: usize = 1090;
+pub const CMD_TOGGLE_AUTO_SYNC_CC: usize = 1091;
+pub const CMD_RESYNC_CC: usize = 1092;
+pub const CMD_CHECK_UPDATE: usize = 1093;
+pub const CMD_INSTALL_UPDATE: usize = 1094;
 pub const CMD_QUIT: usize = 1099;
 
 // Dynamic SMTC source filtering menu IDs
@@ -93,6 +97,7 @@ pub struct MenuSnapshot {
     pub has_manual_override: bool,
     pub current_smtc_app_id: String,
     pub menu_smtc_apps: Vec<String>,
+    pub update_latest_version: Option<String>,
 }
 
 pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
@@ -112,6 +117,10 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         )
     };
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(status_line));
+    if let Some(ref latest) = snap.update_latest_version {
+        let up_lbl = format!("⬆ Cập nhật lên v{latest} ngay");
+        let _ = AppendMenuW(menu, MF_STRING, CMD_INSTALL_UPDATE, &HSTRING::from(up_lbl));
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let lock_flags = MF_STRING | if snap.cfg.locked { MF_CHECKED } else { MF_UNCHECKED };
@@ -368,6 +377,25 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             let _ = AppendMenuW(sub, f, id, label);
         }
         let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+        let cc_sync_f = MF_STRING
+            | if snap.cfg.auto_sync_with_cc {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(
+            sub,
+            cc_sync_f,
+            CMD_TOGGLE_AUTO_SYNC_CC,
+            w!("Tự đồng bộ nhịp bằng YouTube CC"),
+        );
+        let _ = AppendMenuW(
+            sub,
+            MF_STRING,
+            CMD_RESYNC_CC,
+            w!("Tự căn giờ lại (YouTube CC)"),
+        );
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             sub,
             MF_STRING,
@@ -565,6 +593,16 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         MF_STRING,
         CMD_OPEN_DATA_DIR,
         w!("Mở thư mục dữ liệu && nhật ký lỗi"),
+    );
+    let check_lbl = format!(
+        "Kiểm tra cập nhật mới (v{})",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_CHECK_UPDATE,
+        &HSTRING::from(check_lbl),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Thoát Float Lyric"));

@@ -228,7 +228,7 @@ pub fn stagger_flow_x(candidate: f32, prev1: Option<f32>, prev2: Option<f32>) ->
 /// 1. `lines` is monotonically sorted by `start_time` (safe for `partition_point` in Scroll & Karaoke).
 /// 2. Each line's words stay contiguous in `bubbles` (preserving `word_start_idx..word_end_idx` for Karaoke).
 /// 3. `bubbles` is strictly monotonic in `start_time` (safe for `partition_point` in KineticBurst).
-fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
+pub(crate) fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
     if synced.lines.len() > 1 {
         let mut order: Vec<usize> = (0..synced.lines.len()).collect();
         order.sort_by(|&a, &b| {
@@ -308,7 +308,7 @@ fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
     }
 }
 
-fn push_line_bubbles(
+pub(crate) fn push_line_bubbles(
     bubbles: &mut Vec<LyricWordBubble>,
     global_idx: &mut usize,
     line_idx: usize,
@@ -684,6 +684,11 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         if words.is_empty() {
             continue;
         }
+        // Cap vocal span naturally by word count so a short 2-3 word line preceding a 15s
+        // instrumental break doesn't crawl across 5.6 seconds!
+        let natural_max = (words.len() as f64 * 0.62 + 1.15).clamp(1.6, 5.6);
+        let natural_span = line_vocal_span.min(natural_max).max(0.65);
+        let natural_line_end = start + natural_span;
         let line_idx = lines.len();
         let weights: Vec<f64> = words
             .iter()
@@ -702,7 +707,7 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         let mut cursor = start;
         let mut timed = Vec::with_capacity(words.len());
         for (w, weight) in words.into_iter().zip(weights) {
-            let share = (weight / total_w) * line_vocal_span;
+            let share = (weight / total_w) * natural_span;
             timed.push((w, cursor, cursor + share));
             cursor += share;
         }
@@ -717,7 +722,7 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         if !clean_primary.is_empty() {
             lines.push(SyncedLine {
                 start_time: start,
-                end_time: line_end,
+                end_time: natural_line_end,
                 text: clean_primary,
                 secondary: clean_sec,
                 word_start_idx,
@@ -1969,5 +1974,17 @@ mod tests {
         assert_eq!(reparsed.lines.len(), 2);
         assert!((reparsed.lines[0].start_time - 20.0).abs() < 0.05);
         assert!((reparsed.lines[1].start_time - 28.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_short_line_before_long_instrumental_not_stretched_to_5_6s() {
+        let lrc = "[00:10.00] Em ơi\n[00:35.00] Sau đoạn nhạc dạo dài hai mươi lăm giây";
+        let synced = parse_lrc_full(lrc, 50.0);
+        assert_eq!(synced.lines.len(), 2);
+        let span = synced.lines[0].end_time - synced.lines[0].start_time;
+        assert!(
+            span <= 2.6,
+            "2-word line before 25s break must stay snappy (<=2.6s), got {span:.2}s"
+        );
     }
 }
