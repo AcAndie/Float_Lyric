@@ -76,13 +76,14 @@ impl AppState {
 
         let report_text = logger::redact_sensitive(&format!(
             "=== Float Lyric Báo cáo Lỗi / Góp ý ===\n\
-App: v{CURRENT_VERSION} | Mode: {:?} | LowRAM: {} | AutoSyncCC: {}\n\
+App: v{CURRENT_VERSION} | Mode: {:?} | LowRAM: {} | AutoSyncCC: {} | AutoSyncAudio: {}\n\
 Bài đang phát: {} — {} ({:.1}s / {:.1}s)\n\
 YouTube: {yt_url}\n\
 Nhận diện: {} — {} [{}]\n\
 Lời đang khớp: {} — {} [{}]\n\
 Đồng bộ: offset={}{:.2}s | rate={:.2}x | anchors={} | auto={}\n\
 Trạng thái Sync: {}\n\
+Audio DSP: {}\n\
 YouTube CC ref: {cc_desc}\n\
 Ứng viên: {cands_summary}\n\
 Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhanh/chậm mấy giây, sai lời bài gì...)\n\
@@ -91,6 +92,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             self.cfg.display_mode,
             self.cfg.low_ram_mode,
             self.cfg.auto_sync_with_cc,
+            self.cfg.auto_sync_with_audio,
             self.track_title,
             self.track_artist,
             self.clock.current_time(),
@@ -111,6 +113,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             } else {
                 &self.sync_status_badge
             },
+            self.audio_dsp_diag_summary(),
         ));
 
         DiagnosticsResponse {
@@ -264,6 +267,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             enable_netease: self.cfg.enable_netease,
             enable_kugou: self.cfg.enable_kugou,
             auto_sync_with_cc: self.cfg.auto_sync_with_cc,
+            auto_sync_with_audio: self.cfg.auto_sync_with_audio,
             sync_status_badge: self.sync_status_badge.clone(),
             candidate_choices,
             resolved_title: self.resolved_title.clone(),
@@ -359,6 +363,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                     self.renderer.trim_gpu_memory();
                     self.was_idle_trimmed = true;
                 }
+                actions.extend(self.refresh_audio_dsp_state());
                 actions.push(WindowAction::SetVisible(effective_vis));
             }
         }
@@ -569,17 +574,12 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         }
         if let Some(v) = patch.auto_sync_with_cc {
             if v != self.cfg.auto_sync_with_cc {
-                self.cfg.auto_sync_with_cc = v;
-                config_dirty = true;
-                self.last_auto_aligned_key.clear();
-                if v {
-                    self.reconcile_lyrics_and_cc(false);
-                } else if self.current_time_map.auto_synced {
-                    self.current_time_map = LyricTimeMap::default();
-                    self.current_offset_ms = 0;
-                    self.persist_current_time_map();
-                    self.sync_status_badge.clear();
-                }
+                actions.extend(self.set_auto_sync_with_cc(v));
+            }
+        }
+        if let Some(v) = patch.auto_sync_with_audio {
+            if v != self.cfg.auto_sync_with_audio {
+                actions.extend(self.set_auto_sync_with_audio(v));
             }
         }
         if let Some(cand_idx) = patch.select_candidate_idx {

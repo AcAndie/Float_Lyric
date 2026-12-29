@@ -74,6 +74,7 @@ pub const CMD_RESYNC_CC: usize = 1092;
 pub const CMD_CHECK_UPDATE: usize = 1093;
 pub const CMD_INSTALL_UPDATE: usize = 1094;
 pub const CMD_TOGGLE_AUTO_CHECK_UPDATES: usize = 1095;
+pub const CMD_TOGGLE_AUTO_SYNC_AUDIO: usize = 1096;
 pub const CMD_QUIT: usize = 1099;
 
 /// Escapes `&` to `&&` so dynamic song titles or app names (`Simon & Garfunkel`, `R&B`)
@@ -395,6 +396,18 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             cc_sync_f,
             CMD_TOGGLE_AUTO_SYNC_CC,
             w!("Tự đồng bộ nhịp bằng YouTube CC"),
+        );
+        let audio_sync_f = MF_STRING
+            | if snap.cfg.auto_sync_with_audio {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(
+            sub,
+            audio_sync_f,
+            CMD_TOGGLE_AUTO_SYNC_AUDIO,
+            w!("Tự đồng bộ nhịp bằng giọng hát (Audio DSP)"),
         );
         let _ = AppendMenuW(
             sub,

@@ -272,6 +272,7 @@ pub struct AppRemoteState {
     pub enable_netease: bool,
     pub enable_kugou: bool,
     pub auto_sync_with_cc: bool,
+    pub auto_sync_with_audio: bool,
     pub sync_status_badge: String,
     pub candidate_choices: Vec<CandidateChoiceInfo>,
     pub resolved_title: String,
@@ -330,6 +331,7 @@ pub struct RemoteControlPatch {
     pub enable_netease: Option<bool>,
     pub enable_kugou: Option<bool>,
     pub auto_sync_with_cc: Option<bool>,
+    pub auto_sync_with_audio: Option<bool>,
     /// 1-click candidate switcher from multi-provider pool
     pub select_candidate_idx: Option<usize>,
     /// Manual quick-fix song override from popup (persisted per track/video)
@@ -1677,5 +1679,14 @@ mod tests {
         assert!(pin.check_or_pin(&valid_chrome.to_ascii_uppercase()));
         let rival_chrome = "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba";
         assert!(!pin.check_or_pin(rival_chrome));
+    }
+
+    #[test]
+    fn test_remote_control_patch_deserializes_auto_sync_with_audio() {
+        let off: RemoteControlPatch =
+            serde_json::from_str(r#"{"autoSyncWithAudio":false}"#).unwrap();
+        assert_eq!(off.auto_sync_with_audio, Some(false));
+        let empty: RemoteControlPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.auto_sync_with_audio, None);
     }
 }

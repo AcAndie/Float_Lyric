@@ -44,8 +44,8 @@ use crate::menu::{
     CMD_SCALE_130, CMD_SCALE_80, CMD_SCALE_90, CMD_SMTC_AUTO, CMD_SMTC_BLOCK_CURRENT,
     CMD_SMTC_CLEAR_BLOCKED, CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX, CMD_SPEED_FAST, CMD_SPEED_NORM,
     CMD_SPEED_SLOW, CMD_THEME_CLASSIC, CMD_THEME_TEAL, CMD_THEME_TWILIGHT, CMD_TOGGLE_AUTOHIDE,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_AUTO_CHECK_UPDATES, CMD_TOGGLE_AUTO_SYNC_CC,
-    CMD_TOGGLE_EXCLUDE_CAPTURE,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_AUTO_CHECK_UPDATES, CMD_TOGGLE_AUTO_SYNC_AUDIO,
+    CMD_TOGGLE_AUTO_SYNC_CC, CMD_TOGGLE_EXCLUDE_CAPTURE,
     CMD_TOGGLE_FULLSCREEN_HIDE, CMD_TOGGLE_FX, CMD_TOGGLE_HEADER, CMD_TOGGLE_HOVER_FADE,
     CMD_TOGGLE_LOCK, CMD_TOGGLE_LOW_RAM, CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE, CMD_TOGGLE_TOPMOST,
     CMD_TOGGLE_TRANSLATION, CMD_TOGGLE_VISIBLE,
@@ -1202,7 +1202,6 @@ impl AppState {
         actions
     }
 
-    #[allow(dead_code)]
     pub fn set_auto_sync_with_audio(&mut self, enabled: bool) -> Vec<WindowAction> {
         if enabled == self.cfg.auto_sync_with_audio {
             return Vec::new();
@@ -1224,7 +1223,6 @@ impl AppState {
         actions
     }
 
-    #[allow(dead_code)]
     pub fn set_auto_sync_with_cc(&mut self, enabled: bool) -> Vec<WindowAction> {
         if enabled == self.cfg.auto_sync_with_cc {
             return Vec::new();
@@ -1249,7 +1247,6 @@ impl AppState {
         actions
     }
 
-    #[allow(dead_code)]
     pub fn audio_dsp_diag_summary(&self) -> String {
         let state_str = match &self.dsp_capture_state {
             AudioCaptureState::Idle => "Idle".to_string(),

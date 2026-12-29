@@ -305,6 +305,7 @@
 
   const provCountBadge = document.getElementById('provCountBadge');
   const chkAutoSyncCc = document.getElementById('chkAutoSyncCc');
+  const chkAutoSyncAudio = document.getElementById('chkAutoSyncAudio');
   const chkProvAmll = document.getElementById('chkProvAmll');
   const chkProvLrclib = document.getElementById('chkProvLrclib');
   const chkProvQq = document.getElementById('chkProvQq');
@@ -909,6 +910,7 @@
     chkAppAutoCheckUpdates.checked = st.autoCheckUpdates !== false;
 
     chkAutoSyncCc.checked = st.autoSyncWithCc !== false;
+    chkAutoSyncAudio.checked = st.autoSyncWithAudio !== false;
     chkProvAmll.checked = Boolean(st.enableAmll);
     chkProvLrclib.checked = Boolean(st.enableLrclib);
     chkProvQq.checked = Boolean(st.enableQqmusic);
@@ -1763,6 +1765,7 @@
     [chkAppAutostart, 'autostart'],
     [chkAppAutoCheckUpdates, 'autoCheckUpdates'],
     [chkAutoSyncCc, 'autoSyncWithCc'],
+    [chkAutoSyncAudio, 'autoSyncWithAudio'],
     [chkAiAutoVerify, 'aiAutoVerify'],
     [chkAiSendImages, 'aiSendImages'],
     [chkProvAmll, 'enableAmll'],

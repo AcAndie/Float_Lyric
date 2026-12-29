@@ -17,6 +17,7 @@ impl AppState {
                     self.renderer.trim_gpu_memory();
                     self.was_idle_trimmed = true;
                 }
+                actions.extend(self.refresh_audio_dsp_state());
                 actions.push(WindowAction::SetVisible(effective_vis));
             }
             CMD_TOGGLE_PLAY => {
@@ -139,21 +140,21 @@ impl AppState {
             CMD_REMIX_SAVE_LRC => self.save_warped_override(),
             CMD_TOGGLE_AUTO_SYNC_CC => {
                 let next = !self.cfg.auto_sync_with_cc;
-                self.cfg.auto_sync_with_cc = next;
-                save_config(&self.cfg);
-                self.last_auto_aligned_key.clear();
-                if next {
-                    self.reconcile_lyrics_and_cc(false);
-                    self.show_toast("Đã bật tự đồng bộ nhịp bằng YouTube CC");
+                actions.extend(self.set_auto_sync_with_cc(next));
+                self.show_toast(if next {
+                    "Đã bật tự đồng bộ nhịp bằng YouTube CC"
                 } else {
-                    if self.current_time_map.auto_synced {
-                        self.current_time_map = LyricTimeMap::default();
-                        self.current_offset_ms = 0;
-                        self.persist_current_time_map();
-                        self.sync_status_badge.clear();
-                    }
-                    self.show_toast("Đã tắt tự đồng bộ nhịp bằng YouTube CC");
-                }
+                    "Đã tắt tự đồng bộ nhịp bằng YouTube CC"
+                });
+            }
+            CMD_TOGGLE_AUTO_SYNC_AUDIO => {
+                let next = !self.cfg.auto_sync_with_audio;
+                actions.extend(self.set_auto_sync_with_audio(next));
+                self.show_toast(if next {
+                    "Đã bật tự đồng bộ nhịp bằng giọng hát (Audio DSP)"
+                } else {
+                    "Đã tắt tự đồng bộ nhịp bằng giọng hát (Audio DSP)"
+                });
             }
             CMD_RESYNC_CC => {
                 if !self.has_online_lyrics || self.showcase_active {
