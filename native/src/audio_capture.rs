@@ -56,6 +56,7 @@ const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 const RETRY_STANDBY_MS: u32 = 5_000;
 const ACTIVATE_TIMEOUT_MS: u64 = 1_500;
 const MIN_PROCESS_LOOPBACK_BUILD: u32 = 19_041;
+const DSP_AUDIBLE_PROGRESS_INTERVAL_SEC: f64 = 2.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCaptureState {
@@ -797,6 +798,16 @@ fn open_process_loopback_capture(pid: u32, app_label: String) -> Result<ActiveCa
     }
 }
 
+fn compute_drop_shift_at(map: &LyricTimeMap, media_t: f64) -> f64 {
+    let rate = LyricTimeMap::sanitize_lyric_rate(map.lyric_rate);
+    if map.anchors.is_empty() && (rate - 1.0).abs() < 1e-6 {
+        return 0.0;
+    }
+    let base_off = map.offset_ms as f64 / 1000.0;
+    let eff_off = map.media_to_lyric(media_t) - media_t;
+    eff_off - base_off
+}
+
 struct ActiveDspRuntime {
     session: DspTrackSession,
     frontend: VocalFrontEnd,
@@ -805,7 +816,9 @@ struct ActiveDspRuntime {
     plain_pacer: Option<PlainVocalPacer>,
     word_learner: Option<SyllableWordLearner>,
     audible_progress_sent: bool,
+    last_audible_progress_sec: f64,
     session_time_map: LyricTimeMap,
+    drop_shift_sec: f64,
     active_offset_sec: f64,
     clock_anchor_sec: f64,
     clock_anchor_instant: Instant,
@@ -890,6 +903,7 @@ impl ActiveDspRuntime {
             clock_anchor_instant: now,
             playback_rate,
             session_time_map,
+            drop_shift_sec: 0.0,
             active_offset_sec: initial_offset_sec,
             session,
             frontend: VocalFrontEnd::new(CAPTURE_SAMPLE_RATE),
@@ -898,6 +912,7 @@ impl ActiveDspRuntime {
             plain_pacer,
             word_learner,
             audible_progress_sent: false,
+            last_audible_progress_sec: 0.0,
             last_plain_emit: now - Duration::from_secs(1),
             frames_scratch: Vec::with_capacity(32),
             silence_scratch: Vec::new(),
@@ -932,6 +947,9 @@ impl ActiveDspRuntime {
         if large_jump {
             self.clock_anchor_sec = media_t;
             self.clock_anchor_instant = Instant::now();
+            let base_off = self.session_time_map.offset_ms as f64 / 1000.0;
+            self.drop_shift_sec = compute_drop_shift_at(&self.session_time_map, media_t);
+            self.active_offset_sec = base_off + self.drop_shift_sec;
             if let Some(ref mut aln) = self.aligner {
                 aln.reset_for_seek(self.active_offset_sec, media_t);
             }
@@ -970,22 +988,17 @@ impl ActiveDspRuntime {
             return;
         }
 
-        if let Some(ref mut aln) = self.aligner {
-            if let Some(update) = aln.push_frame(frame) {
-                let prev_offset = self.active_offset_sec;
-                let delta = (update.offset_sec - prev_offset).abs();
-                self.active_offset_sec = update.offset_sec;
-                self.session_time_map.offset_ms = (update.offset_sec * 1000.0).round() as i32;
-                if delta > 0.15 {
-                    if let Some(ref mut learner) = self.word_learner {
-                        learner.reset_active_line();
-                    }
-                }
-                let _ = event_tx.send(DspSyncEvent::LockUpdated { track_gen, update });
+        if self.aligner.is_some() {
+            let pending_update = self.aligner.as_mut().and_then(|aln| aln.push_frame(frame));
+            if let Some(update) = pending_update {
+                self.apply_aligner_lock_update(update, event_tx);
             }
 
             let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
-            let lyric_expects = aln.template().expects_vocal_at(mapped_lyric_t);
+            let lyric_expects = self
+                .aligner
+                .as_ref()
+                .is_some_and(|aln| aln.template().expects_vocal_at(mapped_lyric_t));
             let next_idx = self
                 .session
                 .lines
@@ -1000,12 +1013,7 @@ impl ActiveDspRuntime {
                     drop_anchor: Some((ds, de, hl)),
                 } = ev
                 {
-                    self.session_time_map.add_session_drop_anchor_pair(ds, de, hl);
-                    self.active_offset_sec = hl - de;
-                    aln.reset_for_seek(self.active_offset_sec, de);
-                    if let Some(ref mut learner) = self.word_learner {
-                        learner.reset_active_line();
-                    }
+                    self.apply_drop_anchor_release(ds, de, hl);
                 }
                 let _ = event_tx.send(DspSyncEvent::PauseGate {
                     track_gen,
@@ -1030,16 +1038,58 @@ impl ActiveDspRuntime {
                         audible_sec: learner.audible_sec(),
                     });
                 }
-                if !self.audible_progress_sent
-                    && learner.audible_sec() >= DSP_WORD_CACHE_MIN_AUDIBLE_SEC
-                {
-                    self.audible_progress_sent = true;
+                let cur_audible = learner.audible_sec();
+                let crossed_min =
+                    !self.audible_progress_sent && cur_audible >= DSP_WORD_CACHE_MIN_AUDIBLE_SEC;
+                let periodic_due =
+                    cur_audible - self.last_audible_progress_sec >= DSP_AUDIBLE_PROGRESS_INTERVAL_SEC;
+                if crossed_min || periodic_due {
+                    if cur_audible >= DSP_WORD_CACHE_MIN_AUDIBLE_SEC {
+                        self.audible_progress_sent = true;
+                    }
+                    self.last_audible_progress_sec = cur_audible;
                     let _ = event_tx.send(DspSyncEvent::AudibleProgress {
                         track_gen,
-                        audible_sec: learner.audible_sec(),
+                        audible_sec: cur_audible,
                     });
                 }
             }
+        }
+    }
+
+    fn apply_aligner_lock_update(
+        &mut self,
+        mut update: DspLockUpdate,
+        event_tx: &WakeSender<DspSyncEvent>,
+    ) {
+        let prev_eff = self.active_offset_sec;
+        let delta = (update.offset_sec - prev_eff).abs();
+        self.active_offset_sec = update.offset_sec;
+        let new_base_offset_sec = update.offset_sec - self.drop_shift_sec;
+        self.session_time_map.offset_ms = (new_base_offset_sec * 1000.0).round() as i32;
+        update.offset_sec = new_base_offset_sec;
+        if delta > 0.15 {
+            if let Some(ref mut learner) = self.word_learner {
+                learner.reset_active_line();
+            }
+        }
+        let _ = event_tx.send(DspSyncEvent::LockUpdated {
+            track_gen: self.session.track_gen,
+            update,
+        });
+    }
+
+    fn apply_drop_anchor_release(&mut self, ds: f64, de: f64, hl: f64) {
+        self.session_time_map.add_session_drop_anchor_pair(ds, de, hl);
+        let base_off = self.session_time_map.offset_ms as f64 / 1000.0;
+        let post_drop_eff = hl - de;
+        self.drop_shift_sec = post_drop_eff - base_off;
+        self.active_offset_sec = post_drop_eff;
+        if let Some(ref mut aln) = self.aligner {
+            aln.reset_for_seek(self.active_offset_sec, de);
+        }
+        if let Some(ref mut learner) = self.word_learner {
+            learner.reset_active_line();
         }
     }
 
@@ -1590,12 +1640,132 @@ mod tests {
         assert!(learned[0].1.timing.confidence >= 0.62);
         assert!(learned[0].2 >= 15.0);
 
-        assert_eq!(
-            audible_progress.len(),
-            1,
-            "AudibleProgress must fire exactly once on crossing 20.0s"
+        assert!(
+            audible_progress.len() >= 10,
+            "AudibleProgress must emit periodically (~2s) during 22s playback, got {}",
+            audible_progress.len()
         );
-        assert_eq!(audible_progress[0].0, 7);
-        assert!(audible_progress[0].1 >= 20.0);
+        for pair in audible_progress.windows(2) {
+            assert_eq!(pair[0].0, 7);
+            assert!(pair[1].1 > pair[0].1, "AudibleProgress must be strictly increasing");
+        }
+        assert_eq!(audible_progress.last().unwrap().0, 7);
+        assert!(audible_progress.last().unwrap().1 >= 20.0);
+    }
+
+    #[test]
+    fn test_post_drop_lock_update_does_not_double_apply_drop_offset() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
+        let wake_tx = WakeSender::new(tx, windows::Win32::Foundation::HWND(std::ptr::null_mut()));
+        let session = DspTrackSession {
+            track_gen: 11,
+            smtc_app_id: "chrome.exe".to_string(),
+            ext_driving: true,
+            mode: DspSessionMode::LiveAlignOnly,
+            duration_sec: 180.0,
+            initial_offset_sec: 0.0,
+            lyric_rate: 1.0,
+            anchors: Vec::new(),
+            start_in_mid_mode: false,
+            media_anchor_sec: 50.0,
+            playback_rate: 1.0,
+            lines: vec![SyncedLine {
+                start_time: 10.0,
+                end_time: 14.0,
+                text: "test line".to_string(),
+                secondary: None,
+                word_start_idx: 0,
+                word_end_idx: 0,
+            }],
+            words_per_line: Vec::new(),
+            learned_confidences: HashMap::new(),
+        };
+
+        let mut rt = ActiveDspRuntime::new(session);
+        // 12s DJ drop: media [50.0, 62.0] holds lyric at 50.0 (post-drop effective offset = -12.0s)
+        rt.apply_drop_anchor_release(50.0, 62.0, 50.0);
+        // Aligner emits +0.25s micro-refinement relative to -12.0s => -11.75s
+        rt.apply_aligner_lock_update(
+            DspLockUpdate {
+                offset_sec: -11.75,
+                confidence: 0.85,
+                kind: crate::dsp_sync::DspLockKind::MidRefinement,
+            },
+            &wake_tx,
+        );
+
+        assert_eq!(rt.session_time_map.offset_ms, 250);
+        assert!(
+            (rt.session_time_map.media_to_lyric(80.0) - 68.25).abs() < 1e-6,
+            "expected media_to_lyric(80.0) == 68.25, got {}",
+            rt.session_time_map.media_to_lyric(80.0)
+        );
+        match rx.try_recv().expect("expected LockUpdated event") {
+            DspSyncEvent::LockUpdated { track_gen, update } => {
+                assert_eq!(track_gen, 11);
+                assert!(
+                    (update.offset_sec - 0.25).abs() < 1e-6,
+                    "expected LockUpdated.offset_sec == 0.25, got {}",
+                    update.offset_sec
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_audible_progress_emits_periodically_for_fragmented_12s_segment() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
+        let wake_tx = WakeSender::new(tx, windows::Win32::Foundation::HWND(std::ptr::null_mut()));
+        let session = DspTrackSession {
+            track_gen: 12,
+            smtc_app_id: "chrome.exe".to_string(),
+            ext_driving: true,
+            mode: DspSessionMode::WordLearnOnly,
+            duration_sec: 120.0,
+            initial_offset_sec: 0.0,
+            lyric_rate: 1.0,
+            anchors: Vec::new(),
+            start_in_mid_mode: false,
+            media_anchor_sec: 0.0,
+            playback_rate: 1.0,
+            lines: Vec::new(),
+            words_per_line: Vec::new(),
+            learned_confidences: HashMap::new(),
+        };
+
+        let mut rt = ActiveDspRuntime::new(session);
+        // 12.2s of 50Hz audible frames (610 hops)
+        for i in 0..610 {
+            let frame = VocalFrame {
+                media_t: i as f64 * 0.02,
+                is_audible_audio: true,
+                vocal_prob: 0.65,
+                vocal_energy: 0.4,
+                onset_flux: 0.02,
+            };
+            rt.process_vocal_frame(frame, &wake_tx);
+        }
+
+        let mut progress = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let DspSyncEvent::AudibleProgress {
+                track_gen,
+                audible_sec,
+            } = ev
+            {
+                assert_eq!(track_gen, 12);
+                progress.push(audible_sec);
+            }
+        }
+        assert!(
+            !progress.is_empty(),
+            "expected periodic AudibleProgress events during 12s segment"
+        );
+        let max_reported = progress.iter().copied().fold(0.0f64, f64::max);
+        assert!(
+            max_reported >= 12.0,
+            "expected max reported audible_sec >= 12.0, got {max_reported}"
+        );
     }
 }

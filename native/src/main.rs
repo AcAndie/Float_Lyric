@@ -433,6 +433,7 @@ fn main() -> windows::core::Result<()> {
             dsp_learned_confidences: std::collections::HashMap::new(),
             dsp_session_learned_words: std::collections::HashMap::new(),
             dsp_session_audible_sec: 0.0,
+            dsp_worker_audible_sec: 0.0,
             dsp_word_attempt_recorded: false,
             ext_rx,
             control_rx,

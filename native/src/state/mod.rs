@@ -23,7 +23,7 @@ use crate::config::{
 use crate::dsp_sync::{
     delete_dsp_word_cache_in, dsp_word_cache_key, load_dsp_word_cache_in, normalized_chorus_key,
     propagate_learned_line_to_lyrics, save_dsp_word_cache_in, CachedLineWords, DspLockKind,
-    DspWordCacheEntry, PauseGateEvent, DSP_WORD_CACHE_MIN_AUDIBLE_SEC,
+    DspWordCacheEntry, LearnedLineUpdate, PauseGateEvent, DSP_WORD_CACHE_MIN_AUDIBLE_SEC,
 };
 use crate::logger;
 use crate::lrc::{
@@ -744,6 +744,7 @@ pub struct AppState {
     pub dsp_learned_confidences: HashMap<usize, f32>,
     pub dsp_session_learned_words: HashMap<usize, (Option<String>, CachedLineWords)>,
     pub dsp_session_audible_sec: f64,
+    pub dsp_worker_audible_sec: f64,
     pub dsp_word_attempt_recorded: bool,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
@@ -1094,6 +1095,7 @@ impl AppState {
         self.dsp_learned_confidences.clear();
         self.dsp_session_learned_words.clear();
         self.dsp_session_audible_sec = 0.0;
+        self.dsp_worker_audible_sec = 0.0;
         self.dsp_word_attempt_recorded = false;
     }
 
@@ -1142,6 +1144,7 @@ impl AppState {
         self.dsp_learned_confidences.clear();
         self.dsp_session_learned_words.clear();
         self.dsp_session_audible_sec = 0.0;
+        self.dsp_worker_audible_sec = 0.0;
         self.dsp_word_attempt_recorded = false;
 
         if let Some(entry) = load_dsp_word_cache_in(&dsp_word_cache_dir(), &key) {
@@ -1166,13 +1169,14 @@ impl AppState {
 
     pub fn flush_dsp_word_cache(&mut self) {
         let dir = dsp_word_cache_dir();
+        let total_audible_sec = self.dsp_session_audible_sec + self.dsp_worker_audible_sec;
         let saved = flush_dsp_word_cache_in(
             &dir,
             &self.dsp_word_cache_key,
             &mut self.dsp_word_cache_complete,
             self.dsp_eligible_line_count,
             &mut self.dsp_session_learned_words,
-            self.dsp_session_audible_sec,
+            total_audible_sec,
             &mut self.dsp_word_attempt_recorded,
         );
         if saved {
@@ -1198,6 +1202,10 @@ impl AppState {
     }
 
     pub fn reset_audio_dsp_session(&mut self) {
+        commit_worker_audible_progress(
+            &mut self.dsp_session_audible_sec,
+            &mut self.dsp_worker_audible_sec,
+        );
         self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
         self.dsp_session_time_map = None;
         self.dsp_pause_hold_sec = None;
@@ -1289,6 +1297,10 @@ impl AppState {
                     || self.dsp_pause_hold_sec.is_some()
                 {
                     self.flush_dsp_word_cache();
+                    commit_worker_audible_progress(
+                        &mut self.dsp_session_audible_sec,
+                        &mut self.dsp_worker_audible_sec,
+                    );
                     self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
                     self.dsp_capture_state = AudioCaptureState::Idle;
@@ -1308,6 +1320,10 @@ impl AppState {
                     || self.dsp_capture_state != AudioCaptureState::Idle
                 {
                     self.flush_dsp_word_cache();
+                    commit_worker_audible_progress(
+                        &mut self.dsp_session_audible_sec,
+                        &mut self.dsp_worker_audible_sec,
+                    );
                     self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
                     self.dsp_capture_state = AudioCaptureState::Idle;
@@ -1352,6 +1368,10 @@ impl AppState {
                     )
                 };
                 if session_key != self.dsp_active_session_key {
+                    commit_worker_audible_progress(
+                        &mut self.dsp_session_audible_sec,
+                        &mut self.dsp_worker_audible_sec,
+                    );
                     self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.dsp_active_session_key = session_key;
                     self.dsp_pause_hold_sec = None;
@@ -1371,6 +1391,7 @@ impl AppState {
                                 self.dsp_learned_confidences.clear();
                                 self.dsp_session_learned_words.clear();
                                 self.dsp_session_audible_sec = 0.0;
+                                self.dsp_worker_audible_sec = 0.0;
                                 self.dsp_word_attempt_recorded = false;
                             }
                         }
@@ -3057,6 +3078,51 @@ pub(crate) fn should_accept_dsp_event(
     auto_sync_with_audio && has_active_session && current_gen == event_gen
 }
 
+pub(crate) fn record_worker_audible_progress(current_worker: &mut f64, reported: f64) {
+    if reported.is_finite() && reported > *current_worker {
+        *current_worker = reported;
+    }
+}
+
+pub(crate) fn commit_worker_audible_progress(committed: &mut f64, current_worker: &mut f64) {
+    if current_worker.is_finite() && *current_worker > 0.0 {
+        *committed += *current_worker;
+    }
+    *current_worker = 0.0;
+}
+
+pub(crate) fn record_learned_line_update(
+    updated_lines: &[usize],
+    update: &LearnedLineUpdate,
+    applied_word_timings: &mut bool,
+    learned_confidences: &mut HashMap<usize, f32>,
+    session_learned_words: &mut HashMap<usize, (Option<String>, CachedLineWords)>,
+) -> bool {
+    if updated_lines.is_empty() {
+        return false;
+    }
+    *applied_word_timings = true;
+    if !updated_lines.contains(&update.line_idx) {
+        return true;
+    }
+    let should_update_conf = learned_confidences
+        .get(&update.line_idx)
+        .is_none_or(|&prev| update.timing.confidence > prev);
+    if should_update_conf {
+        learned_confidences.insert(update.line_idx, update.timing.confidence);
+    }
+    let should_buffer = session_learned_words
+        .get(&update.line_idx)
+        .is_none_or(|(_, prev)| update.timing.confidence > prev.confidence);
+    if should_buffer {
+        session_learned_words.insert(
+            update.line_idx,
+            (update.chorus_key.clone(), update.timing.clone()),
+        );
+    }
+    true
+}
+
 pub(crate) fn apply_dsp_offset_preserving_session_drops(
     persisted: &mut LyricTimeMap,
     session: &mut Option<LyricTimeMap>,
@@ -3969,6 +4035,114 @@ mod tests {
         assert_eq!(saved3.lines.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_worker_audible_progress_accumulates_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "float_lyric_state_accum_test_{}_{}",
+            std::process::id(),
+            crate::config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = "test_accum_key_01";
+        let mut committed = 0.0f64;
+        let mut worker = 0.0f64;
+        let mut complete = false;
+        let mut attempt_recorded = false;
+        let mut learned: HashMap<usize, (Option<String>, CachedLineWords)> = HashMap::new();
+
+        // Worker 1 plays 12s -> below 20s threshold
+        record_worker_audible_progress(&mut worker, 6.0);
+        record_worker_audible_progress(&mut worker, 12.0);
+        assert!(!flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            committed + worker,
+            &mut attempt_recorded
+        ));
+        commit_worker_audible_progress(&mut committed, &mut worker);
+        assert!((committed - 12.0).abs() < 1e-6);
+        assert_eq!(worker, 0.0);
+
+        // Worker 2 restarts and plays another 12s -> total 24s >= 20s!
+        record_worker_audible_progress(&mut worker, 6.0);
+        record_worker_audible_progress(&mut worker, 12.0);
+        assert!(flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            committed + worker,
+            &mut attempt_recorded
+        ));
+        let saved = load_dsp_word_cache_in(&dir, key).expect("entry saved after 12s + 12s = 24s");
+        assert_eq!(saved.attempts, 1);
+
+        // Repeated flush while worker 2 keeps running must NOT double-count attempts
+        record_worker_audible_progress(&mut worker, 14.0);
+        assert!(!flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            committed + worker,
+            &mut attempt_recorded
+        ));
+        commit_worker_audible_progress(&mut committed, &mut worker);
+        assert!((committed - 26.0).abs() < 1e-6);
+        assert_eq!(worker, 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_record_learned_line_update_only_persists_applied_line_idx() {
+        let mut applied = false;
+        let mut confs: HashMap<usize, f32> = HashMap::new();
+        let mut buffered: HashMap<usize, (Option<String>, CachedLineWords)> = HashMap::new();
+        let update = LearnedLineUpdate {
+            line_idx: 0,
+            chorus_key: Some("shine bright".to_string()),
+            timing: CachedLineWords {
+                confidence: 0.88,
+                words: vec![(0, 400), (400, 900)],
+            },
+        };
+
+        // Propagated chorus line 2 updated, but source line 0 was rejected
+        assert!(record_learned_line_update(
+            &[2],
+            &update,
+            &mut applied,
+            &mut confs,
+            &mut buffered
+        ));
+        assert!(applied, "propagated line update must mark applied_word_timings");
+        assert!(
+            !confs.contains_key(&0),
+            "rejected line_idx 0 must NOT be inserted into dsp_learned_confidences"
+        );
+        assert!(
+            !buffered.contains_key(&0),
+            "rejected line_idx 0 must NOT be inserted into dsp_session_learned_words"
+        );
+
+        // When source line 0 IS in updated_lines, it must be recorded
+        assert!(record_learned_line_update(
+            &[0, 2],
+            &update,
+            &mut applied,
+            &mut confs,
+            &mut buffered
+        ));
+        assert_eq!(confs.get(&0).copied(), Some(0.88));
+        assert!(buffered.contains_key(&0));
     }
 
     #[test]

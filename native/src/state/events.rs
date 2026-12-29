@@ -127,35 +127,22 @@ impl AppState {
                     {
                         continue;
                     }
-                    if audible_sec.is_finite() && audible_sec > self.dsp_session_audible_sec {
-                        self.dsp_session_audible_sec = audible_sec;
-                    }
+                    record_worker_audible_progress(
+                        &mut self.dsp_worker_audible_sec,
+                        audible_sec,
+                    );
                     if !update.timing.confidence.is_finite() || update.timing.words.is_empty() {
                         continue;
                     }
                     let updated_lines =
                         propagate_learned_line_to_lyrics(&self.lines, &mut self.bubbles, &update);
-                    if !updated_lines.is_empty() {
-                        self.dsp_applied_word_timings = true;
-                        self.renderer.clear_word_cache();
-                        let should_update_conf = self
-                            .dsp_learned_confidences
-                            .get(&update.line_idx)
-                            .is_none_or(|&prev| update.timing.confidence > prev);
-                        if should_update_conf {
-                            self.dsp_learned_confidences
-                                .insert(update.line_idx, update.timing.confidence);
-                        }
-                        let should_buffer = self
-                            .dsp_session_learned_words
-                            .get(&update.line_idx)
-                            .is_none_or(|(_, prev)| update.timing.confidence > prev.confidence);
-                        if should_buffer {
-                            self.dsp_session_learned_words.insert(
-                                update.line_idx,
-                                (update.chorus_key.clone(), update.timing.clone()),
-                            );
-                        }
+                    if record_learned_line_update(
+                        &updated_lines,
+                        &update,
+                        &mut self.dsp_applied_word_timings,
+                        &mut self.dsp_learned_confidences,
+                        &mut self.dsp_session_learned_words,
+                    ) {
                         self.update_dsp_status_badge();
                     }
                 }
@@ -168,10 +155,11 @@ impl AppState {
                         has_active,
                         self.dsp_track_gen,
                         track_gen,
-                    ) && audible_sec.is_finite()
-                        && audible_sec > self.dsp_session_audible_sec
-                    {
-                        self.dsp_session_audible_sec = audible_sec;
+                    ) {
+                        record_worker_audible_progress(
+                            &mut self.dsp_worker_audible_sec,
+                            audible_sec,
+                        );
                     }
                 }
             }
