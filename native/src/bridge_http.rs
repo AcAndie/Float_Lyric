@@ -15,6 +15,7 @@ use tokio::sync::{oneshot, Semaphore};
 
 pub const BRIDGE_PORT: u16 = 18973;
 const MAX_CONCURRENT_CONNS: usize = 8;
+const MAX_CONCURRENT_AI_JOBS: usize = 2;
 const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MB max payload for /update
 const MAX_CONTROL_BODY_BYTES: usize = 256 * 1024; // 256 KB max payload for /control (allows optional fresh JPEG frame on AI identify)
 const MAX_AI_TRACKLIST_BODY_BYTES: usize = 48 * 1024; // 48 KB max payload for /ai-tracklist (long 1h descriptions)
@@ -22,13 +23,14 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const AI_REQUEST_DEADLINE: Duration = Duration::from_secs(16);
 const READ_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn default_playback_rate() -> f64 {
     1.0
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionMediaPacket {
     #[serde(default)]
@@ -144,8 +146,6 @@ pub struct AiTracklistRequest {
     pub local_tracklist: Vec<LocalTracklistEntry>,
     #[serde(default)]
     pub music_attributions: Vec<MusicAttribution>,
-    #[serde(default)]
-    pub bypass_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +223,6 @@ pub struct CandidateChoiceInfo {
 pub struct DiagnosticsResponse {
     pub ok: bool,
     pub report_text: String,
-    pub github_issue_url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,9 +235,7 @@ pub struct AppRemoteState {
     pub source_badge: String,
     pub status_hint: String,
     pub bubbles_count: usize,
-    pub lines_count: usize,
     pub is_playing: bool,
-    pub playback_stopped: bool,
     pub showcase_active: bool,
     pub has_manual_override: bool,
     pub current_offset_ms: i32,
@@ -246,7 +243,6 @@ pub struct AppRemoteState {
     pub version_kind: VersionKind,
     pub is_reference_fallback: bool,
     pub anchors_count: usize,
-    pub media_position: f64,
     pub active_line_idx: Option<usize>,
     pub sync_preview_lines: Vec<SyncPreviewLine>,
     pub visible: bool,
@@ -269,6 +265,7 @@ pub struct AppRemoteState {
     pub exclude_from_capture: bool,
     pub low_ram_mode: bool,
     pub autostart: bool,
+    pub auto_check_updates: bool,
     pub enable_amll: bool,
     pub enable_lrclib: bool,
     pub enable_qqmusic: bool,
@@ -276,10 +273,6 @@ pub struct AppRemoteState {
     pub enable_kugou: bool,
     pub auto_sync_with_cc: bool,
     pub sync_status_badge: String,
-    pub sync_confidence: f32,
-    pub has_ref_cc: bool,
-    pub ref_cc_is_asr: bool,
-    pub cc_fetch_state: String,
     pub candidate_choices: Vec<CandidateChoiceInfo>,
     pub resolved_title: String,
     pub resolved_artist: String,
@@ -308,7 +301,6 @@ pub struct RemoteControlPatch {
     pub adjust_offset_ms: Option<i32>,
     pub offset_ms: Option<i32>,
     pub lyric_rate: Option<f64>,
-    pub adjust_lyric_rate: Option<f64>,
     /// Pins `lines[idx].start_time` onto the current media playback position (Remix Tap-Sync / DJ Drop jump)
     pub anchor_line_idx: Option<usize>,
     pub locked: Option<bool>,
@@ -331,6 +323,7 @@ pub struct RemoteControlPatch {
     pub exclude_from_capture: Option<bool>,
     pub low_ram_mode: Option<bool>,
     pub autostart: Option<bool>,
+    pub auto_check_updates: Option<bool>,
     pub enable_amll: Option<bool>,
     pub enable_lrclib: Option<bool>,
     pub enable_qqmusic: Option<bool>,
@@ -371,25 +364,110 @@ pub enum RequestValidation {
     Reject { status: u16, reason: &'static str },
 }
 
-pub fn is_allowed_origin(origin: &str) -> bool {
-    let o = origin.trim().to_ascii_lowercase();
-    !o.contains('\r')
-        && !o.contains('\n')
-        && (o.starts_with("chrome-extension://") || o.starts_with("moz-extension://"))
+pub fn is_allowed_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "127.0.0.1:18973" | "localhost:18973" | "[::1]:18973"
+    )
 }
 
-fn extract_allowed_origin(header_str: &str) -> Option<String> {
-    for line in header_str.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("origin") {
-                let val = v.trim();
-                if is_allowed_origin(val) {
-                    return Some(val.to_string());
+pub fn is_allowed_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    if o.contains('\r') || o.contains('\n') {
+        return false;
+    }
+    let lower = o.to_ascii_lowercase();
+    if let Some(id) = lower.strip_prefix("chrome-extension://") {
+        // Real Chrome/Edge/Brave extension IDs are exactly 32 lowercase characters in 'a'..='p'
+        return id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
+    }
+    if let Some(uuid) = lower.strip_prefix("moz-extension://") {
+        // Firefox WebExtension internal UUID: 8-4-4-4-12 hex digits
+        let bytes = uuid.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+        return bytes.iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    }
+    false
+}
+
+/// Lightweight per-session Extension Origin pin (compatible with Load unpacked):
+/// pins the first valid companion extension Origin seen on the bridge and rejects any *different*
+/// extension's Origin from calling privileged routes (`/diagnostics`, `/ai-*`, privileged `/control`).
+#[derive(Default)]
+pub(crate) struct ExtensionOriginPin(Mutex<Option<String>>);
+
+impl ExtensionOriginPin {
+    pub(crate) fn check_or_pin(&self, origin: &str) -> bool {
+        if !is_allowed_origin(origin) {
+            return false;
+        }
+        let norm = origin.trim().to_ascii_lowercase();
+        let Ok(mut guard) = self.0.lock() else {
+            return false;
+        };
+        match guard.as_deref() {
+            None => {
+                *guard = Some(norm);
+                true
+            }
+            Some(pinned) => pinned == norm,
+        }
+    }
+
+    pub(crate) fn observe(&self, origin: &str) {
+        if is_allowed_origin(origin) {
+            let norm = origin.trim().to_ascii_lowercase();
+            if let Ok(mut guard) = self.0.lock() {
+                if guard.is_none() {
+                    *guard = Some(norm);
                 }
             }
         }
     }
-    None
+}
+
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    ct.and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// Host-sensitive, file-mutating, or credential-bearing control patches must originate from the
+/// pinned companion browser extension context.
+pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool {
+    if patch.autostart.is_some()
+        || patch.auto_check_updates.is_some()
+        || patch.ai_api_key.is_some()
+        || patch.ai_base_url.is_some()
+        || patch.ai_provider.is_some()
+        || patch.ai_model.is_some()
+        || patch.ai_auto_verify.is_some()
+        || patch.ai_send_images.is_some()
+        || patch.override_query_title.is_some()
+        || patch.override_query_artist.is_some()
+    {
+        return true;
+    }
+    matches!(
+        patch.action.as_deref(),
+        Some(
+            "install_update"
+                | "open_data_dir"
+                | "clear_cache"
+                | "check_update"
+                | "trigger_ai_identify"
+                | "open_release_page"
+                | "save_warped_override"
+                | "clear_override"
+                | "refetch_lyrics"
+                | "clear_query_override"
+        )
+    )
 }
 
 /// Ensures saved API keys are NEVER reused across different OpenAI-compatible vendor endpoints
@@ -409,126 +487,261 @@ pub(crate) fn should_reuse_saved_ai_key(saved: &AiConfig, req: &AiModelsRequest)
     }
 }
 
-/// Validates HTTP request line + headers strictly:
-/// - Rejects browser origins other than extension contexts (`chrome-extension://`, `moz-extension://`)
-/// - Exact path matching (`/health`, `/state`, `/update`, `/control`)
-/// - Requires `Content-Type: application/json` on `POST /update` and `POST /control`
-/// - Rejects oversized payloads
+/// Validates raw HTTP header bytes strictly before body parsing:
+/// - Rejects headers exceeding `MAX_HEADER_BYTES` (`431`) or invalid UTF-8 (`400`)
+/// - Rejects `Transfer-Encoding` (`501`), whitespace before `:` (`400`), and duplicate framing headers (`400`)
+/// - Requires exact loopback `Host` header (`127.0.0.1:18973` / `localhost:18973` / `[::1]:18973`)
+/// - Requires strict extension `Origin` (`chrome-extension://<32 a-p>` / `moz-extension://<uuid>`)
+///   on `/diagnostics`, `/ai-tracklist`, `/ai-models`, and privileged `/control` patches
+pub fn validate_http_headers_bytes(raw_headers: &[u8]) -> (RequestValidation, Option<String>) {
+    if raw_headers.len() > MAX_HEADER_BYTES {
+        return (
+            RequestValidation::Reject {
+                status: 431,
+                reason: "Request Header Fields Too Large",
+            },
+            None,
+        );
+    }
+    let Ok(header_str) = std::str::from_utf8(raw_headers) else {
+        return (
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Invalid UTF-8 Header",
+            },
+            None,
+        );
+    };
+    validate_http_headers_with_origin(header_str)
+}
+
+#[cfg(test)]
 pub fn validate_http_headers(header_str: &str) -> RequestValidation {
+    validate_http_headers_with_origin(header_str).0
+}
+
+fn validate_http_headers_with_origin(header_str: &str) -> (RequestValidation, Option<String>) {
     let mut lines = header_str.lines();
     let first_line = lines.next().unwrap_or("").trim();
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
+    let mut host: Option<&str> = None;
     let mut origin: Option<&str> = None;
     let mut content_type: Option<&str> = None;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut has_invalid_cl = false;
+    let mut has_duplicate_header = false;
+    let mut has_transfer_encoding = false;
+    let mut has_malformed_header = false;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("origin") {
-                origin = Some(val);
-            } else if key.eq_ignore_ascii_case("content-type") {
-                content_type = Some(val);
-            } else if key.eq_ignore_ascii_case("content-length") {
-                match val.parse::<usize>() {
-                    Ok(n) => content_length = n,
-                    Err(_) => has_invalid_cl = true,
-                }
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            has_malformed_header = true;
+            continue;
+        };
+        // RFC 9112 §5.1: no whitespace or control bytes allowed in header field-name (including before ':')
+        if k.is_empty()
+            || k.bytes()
+                .any(|b| b <= b' ' || b == 0x7f || !b.is_ascii())
+        {
+            has_malformed_header = true;
+            continue;
+        }
+        let val = v.trim();
+        if k.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                has_duplicate_header = true;
             }
+            host = Some(val);
+        } else if k.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                has_duplicate_header = true;
+            }
+            origin = Some(val);
+        } else if k.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                has_duplicate_header = true;
+            }
+            content_type = Some(val);
+        } else if k.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                has_duplicate_header = true;
+            }
+            match val.parse::<usize>() {
+                Ok(n) => content_length = Some(n),
+                Err(_) => has_invalid_cl = true,
+            }
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
         }
     }
 
-    if let Some(orig) = origin {
-        if !is_allowed_origin(orig) {
-            return RequestValidation::Reject {
-                status: 403,
-                reason: "Forbidden Origin",
-            };
-        }
+    if has_malformed_header {
+        return (
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Malformed Header",
+            },
+            None,
+        );
     }
+
+    if has_duplicate_header {
+        return (
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Duplicate Header",
+            },
+            None,
+        );
+    }
+
+    if has_transfer_encoding {
+        return (
+            RequestValidation::Reject {
+                status: 501,
+                reason: "Transfer-Encoding Not Supported",
+            },
+            None,
+        );
+    }
+
+    if !host.is_some_and(is_allowed_host) {
+        return (
+            RequestValidation::Reject {
+                status: 403,
+                reason: "Forbidden Host",
+            },
+            None,
+        );
+    }
+
+    let allowed_origin = match origin {
+        Some(orig) if is_allowed_origin(orig) => Some(orig.to_string()),
+        Some(_) => {
+            return (
+                RequestValidation::Reject {
+                    status: 403,
+                    reason: "Forbidden Origin",
+                },
+                None,
+            );
+        }
+        None => None,
+    };
 
     if has_invalid_cl {
-        return RequestValidation::Reject {
-            status: 400,
-            reason: "Invalid Content-Length",
-        };
+        return (
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Invalid Content-Length",
+            },
+            allowed_origin,
+        );
     }
 
-    let is_json = content_type
-        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
-        .unwrap_or(false);
+    let content_length = content_length.unwrap_or(0);
+    let is_json = is_json_content_type(content_type);
 
-    match (method, path) {
+    let val = match (method, path) {
         ("GET", "/health") => RequestValidation::Health,
         ("GET", "/state") => RequestValidation::GetState,
-        ("GET", "/diagnostics") => RequestValidation::Diagnostics,
+        ("GET", "/diagnostics") => {
+            if allowed_origin.is_none() {
+                RequestValidation::Reject {
+                    status: 403,
+                    reason: "Extension Origin Required",
+                }
+            } else {
+                RequestValidation::Diagnostics
+            }
+        }
         ("POST", "/update") => {
             if content_length > MAX_BODY_BYTES {
-                return RequestValidation::Reject {
+                RequestValidation::Reject {
                     status: 413,
                     reason: "Payload Too Large",
-                };
-            }
-            if !is_json {
-                return RequestValidation::Reject {
+                }
+            } else if !is_json {
+                RequestValidation::Reject {
                     status: 415,
                     reason: "Unsupported Media Type",
-                };
+                }
+            } else {
+                RequestValidation::Update { content_length }
             }
-            RequestValidation::Update { content_length }
         }
         ("POST", "/control") => {
             if content_length > MAX_CONTROL_BODY_BYTES {
-                return RequestValidation::Reject {
+                RequestValidation::Reject {
                     status: 413,
                     reason: "Payload Too Large",
-                };
-            }
-            if !is_json {
-                return RequestValidation::Reject {
+                }
+            } else if !is_json {
+                RequestValidation::Reject {
                     status: 415,
                     reason: "Unsupported Media Type",
-                };
+                }
+            } else {
+                RequestValidation::Control { content_length }
             }
-            RequestValidation::Control { content_length }
         }
         ("POST", "/ai-tracklist") => {
-            if content_length > MAX_AI_TRACKLIST_BODY_BYTES {
-                return RequestValidation::Reject {
+            if allowed_origin.is_none() {
+                RequestValidation::Reject {
+                    status: 403,
+                    reason: "Extension Origin Required",
+                }
+            } else if content_length > MAX_AI_TRACKLIST_BODY_BYTES {
+                RequestValidation::Reject {
                     status: 413,
                     reason: "Payload Too Large",
-                };
-            }
-            if !is_json {
-                return RequestValidation::Reject {
+                }
+            } else if !is_json {
+                RequestValidation::Reject {
                     status: 415,
                     reason: "Unsupported Media Type",
-                };
+                }
+            } else {
+                RequestValidation::AiTracklist { content_length }
             }
-            RequestValidation::AiTracklist { content_length }
         }
         ("POST", "/ai-models") => {
-            if content_length > MAX_CONTROL_BODY_BYTES {
-                return RequestValidation::Reject {
+            if allowed_origin.is_none() {
+                RequestValidation::Reject {
+                    status: 403,
+                    reason: "Extension Origin Required",
+                }
+            } else if content_length > MAX_CONTROL_BODY_BYTES {
+                RequestValidation::Reject {
                     status: 413,
                     reason: "Payload Too Large",
-                };
-            }
-            if !is_json {
-                return RequestValidation::Reject {
+                }
+            } else if !is_json {
+                RequestValidation::Reject {
                     status: 415,
                     reason: "Unsupported Media Type",
-                };
+                }
+            } else {
+                RequestValidation::AiModels { content_length }
             }
-            RequestValidation::AiModels { content_length }
         }
-        ("OPTIONS", "/state" | "/control" | "/update" | "/health" | "/diagnostics" | "/ai-tracklist" | "/ai-models") => {
-            if origin.is_some_and(is_allowed_origin) {
+        (
+            "OPTIONS",
+            "/state"
+            | "/control"
+            | "/update"
+            | "/health"
+            | "/diagnostics"
+            | "/ai-tracklist"
+            | "/ai-models",
+        ) => {
+            if allowed_origin.is_some() {
                 RequestValidation::ExtensionPreflight
             } else {
                 RequestValidation::Reject {
@@ -545,7 +758,19 @@ pub fn validate_http_headers(header_str: &str) -> RequestValidation {
             status: 404,
             reason: "Not Found",
         },
+    };
+    (val, allowed_origin)
+}
+
+fn parse_json_body<T: serde::de::DeserializeOwned>(
+    buf: &[u8],
+    hend: usize,
+    content_length: usize,
+) -> Result<T, &'static str> {
+    if buf.len() < hend + content_length {
+        return Err("incomplete_body");
     }
+    serde_json::from_slice::<T>(&buf[hend..hend + content_length]).map_err(|_| "invalid_json")
 }
 
 async fn write_response(
@@ -563,14 +788,14 @@ async fn write_response(
         "HTTP/1.1 {status} {reason}\r\n{cors_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
 }
 
 async fn write_preflight_response(stream: &mut tokio::net::TcpStream, origin: &str) {
     let resp = format!(
         "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(resp.as_bytes())).await;
 }
 
 async fn handle_control_roundtrip(
@@ -624,20 +849,37 @@ async fn handle_control_roundtrip(
     }
 }
 
+fn build_update_response_json(
+    need_captions: bool,
+    allow_video_frame: bool,
+    preferred_cc_lang: Option<&str>,
+) -> String {
+    let mut resp_obj = serde_json::json!({
+        "ok": true,
+        "needCaptions": need_captions,
+        "allowVideoFrame": allow_video_frame,
+    });
+    if let Some(lang) = preferred_cc_lang {
+        resp_obj["preferredCcLang"] = serde_json::Value::String(lang.to_string());
+    }
+    resp_obj.to_string()
+}
+
+pub struct BridgeDeps {
+    pub tx: WakeSender<ExtensionMediaPacket>,
+    pub control_tx: WakeSender<BridgeControlRequest>,
+    pub diag_tx: WakeSender<oneshot::Sender<DiagnosticsResponse>>,
+    pub active_caption_video: Arc<Mutex<String>>,
+    pub preferred_cc_lang: Arc<Mutex<(String, String)>>,
+    pub fetcher: Arc<LyricsFetcher>,
+    pub ai_config: Arc<RwLock<AiConfig>>,
+    pub on_bind_failed: Option<WakeSender<String>>,
+}
+
 /// Hardened localhost HTTP/1.1 receiver (`127.0.0.1:18973`) for the Chrome/Edge
 /// YouTube CC, Web TTS Reader, and Remote App Settings Companion Extension.
-/// Uses ~0 MB extra RAM, zero CORS `*` exposure, bounded concurrency, and overall read deadlines.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_http_bridge(
-    tx: WakeSender<ExtensionMediaPacket>,
-    control_tx: WakeSender<BridgeControlRequest>,
-    diag_tx: WakeSender<oneshot::Sender<DiagnosticsResponse>>,
-    active_caption_video: Arc<Mutex<String>>,
-    preferred_cc_lang: Arc<Mutex<(String, String)>>,
-    fetcher: Arc<LyricsFetcher>,
-    ai_config: Arc<RwLock<AiConfig>>,
-    on_bind_failed: Option<WakeSender<String>>,
-) {
+/// Uses ~0 MB extra RAM, zero CORS `*` exposure, extension origin pinning, bounded concurrency, and deadlines.
+pub async fn run_http_bridge(mut deps: BridgeDeps) {
     let addr = format!("127.0.0.1:{BRIDGE_PORT}");
     // Brief retry loop handles seamless port handoff during `--relaunch` right after self-update
     let mut listener_opt = None;
@@ -660,38 +902,45 @@ pub async fn run_http_bridge(
     let Some(listener) = listener_opt else {
         let msg = format!("Không thể mở cổng Bridge {addr}: {last_err}");
         logger::log_warn(&msg);
-        if let Some(err_tx) = on_bind_failed {
+        if let Some(err_tx) = deps.on_bind_failed.take() {
             let _ = err_tx.send(msg);
         }
         return;
     };
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let ai_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_AI_JOBS));
+    let origin_pin = Arc::new(ExtensionOriginPin::default());
 
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             continue;
         };
         let Ok(permit) = sem.clone().try_acquire_owned() else {
-            let _ = write_response(
-                &mut stream,
-                503,
-                "Service Unavailable",
-                r#"{"ok":false,"error":"busy"}"#,
-                None,
-            )
-            .await;
+            // Write 503 off the accept loop so slow/stalled clients cannot freeze incoming connections
+            tokio::spawn(async move {
+                write_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    r#"{"ok":false,"error":"busy"}"#,
+                    None,
+                )
+                .await;
+            });
             continue;
         };
-        let tx_clone = tx.clone();
-        let control_clone = control_tx.clone();
-        let diag_clone = diag_tx.clone();
-        let cap_vid_clone = active_caption_video.clone();
-        let pref_cc_clone = preferred_cc_lang.clone();
-        let fetcher_clone = fetcher.clone();
-        let ai_cfg_clone = ai_config.clone();
+        let tx_clone = deps.tx.clone();
+        let control_clone = deps.control_tx.clone();
+        let diag_clone = deps.diag_tx.clone();
+        let cap_vid_clone = deps.active_caption_video.clone();
+        let pref_cc_clone = deps.preferred_cc_lang.clone();
+        let fetcher_clone = deps.fetcher.clone();
+        let ai_cfg_clone = deps.ai_config.clone();
+        let ai_sem_clone = ai_sem.clone();
+        let origin_pin_clone = origin_pin.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let mut http_permit = Some(permit);
             let mut ai_tracklist_job: Option<(AiTracklistRequest, Option<String>)> = None;
             let mut ai_models_job: Option<(AiModelsRequest, Option<String>)> = None;
 
@@ -715,9 +964,11 @@ pub async fn run_http_bridge(
                                 {
                                     let pos = scan_from + rel;
                                     header_end = Some(pos + 4);
-                                    let header_str = String::from_utf8_lossy(&buf[..pos]);
-                                    allowed_origin = extract_allowed_origin(&header_str);
-                                    let val = validate_http_headers(&header_str);
+                                    let (val, orig_opt) = validate_http_headers_bytes(&buf[..pos]);
+                                    allowed_origin = orig_opt;
+                                    if let Some(ref orig) = allowed_origin {
+                                        origin_pin_clone.observe(orig);
+                                    }
                                     match val {
                                         RequestValidation::Health => {
                                             write_response(
@@ -741,6 +992,20 @@ pub async fn run_http_bridge(
                                             return;
                                         }
                                         RequestValidation::Diagnostics => {
+                                            let pinned_ok = allowed_origin
+                                                .as_deref()
+                                                .is_some_and(|o| origin_pin_clone.check_or_pin(o));
+                                            if !pinned_ok {
+                                                write_response(
+                                                    &mut stream,
+                                                    403,
+                                                    "Forbidden",
+                                                    r#"{"ok":false,"error":"extension_origin_mismatch"}"#,
+                                                    None,
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                             let (d_tx, d_rx) = oneshot::channel();
                                             if diag_clone.send(d_tx).is_ok() {
                                                 if let Ok(Ok(resp)) = tokio::time::timeout(
@@ -789,10 +1054,26 @@ pub async fn run_http_bridge(
                                             .await;
                                             return;
                                         }
-                                        RequestValidation::Update { .. }
-                                        | RequestValidation::Control { .. }
-                                        | RequestValidation::AiTracklist { .. }
+                                        RequestValidation::AiTracklist { .. }
                                         | RequestValidation::AiModels { .. } => {
+                                            let pinned_ok = allowed_origin
+                                                .as_deref()
+                                                .is_some_and(|o| origin_pin_clone.check_or_pin(o));
+                                            if !pinned_ok {
+                                                write_response(
+                                                    &mut stream,
+                                                    403,
+                                                    "Forbidden",
+                                                    r#"{"ok":false,"error":"extension_origin_mismatch"}"#,
+                                                    None,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            validation = Some(val);
+                                        }
+                                        RequestValidation::Update { .. }
+                                        | RequestValidation::Control { .. } => {
                                             validation = Some(val);
                                         }
                                     }
@@ -810,34 +1091,17 @@ pub async fn run_http_bridge(
                             }
 
                             if let (Some(hend), Some(ref val)) = (header_end, &validation) {
-                                let (content_length, max_body) = match *val {
-                                    RequestValidation::Update { content_length } => {
-                                        (content_length, MAX_BODY_BYTES)
-                                    }
-                                    RequestValidation::Control { content_length } => {
-                                        (content_length, MAX_CONTROL_BODY_BYTES)
-                                    }
-                                    RequestValidation::AiTracklist { content_length } => {
-                                        (content_length, MAX_AI_TRACKLIST_BODY_BYTES)
-                                    }
-                                    RequestValidation::AiModels { content_length } => {
-                                        (content_length, MAX_CONTROL_BODY_BYTES)
+                                let content_length = match *val {
+                                    RequestValidation::Update { content_length }
+                                    | RequestValidation::Control { content_length }
+                                    | RequestValidation::AiTracklist { content_length }
+                                    | RequestValidation::AiModels { content_length } => {
+                                        content_length
                                     }
                                     _ => continue,
                                 };
                                 if buf.len() >= hend + content_length {
                                     break;
-                                }
-                                if buf.len() > hend + max_body {
-                                    write_response(
-                                        &mut stream,
-                                        413,
-                                        "Payload Too Large",
-                                        r#"{"ok":false}"#,
-                                        allowed_origin.as_deref(),
-                                    )
-                                    .await;
-                                    return;
                                 }
                             }
                         }
@@ -851,152 +1115,125 @@ pub async fn run_http_bridge(
 
                 match val {
                     RequestValidation::Update { content_length } => {
-                        if buf.len() < hend + content_length {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
-                            return;
-                        }
-                        let body = &buf[hend..hend + content_length];
-                        if let Ok(packet) = serde_json::from_slice::<ExtensionMediaPacket>(body) {
-                            let need_captions = !packet.is_stopped
-                                && !packet.is_ad
-                                && !packet.video_id.is_empty()
-                                && !packet.video_id.starts_with("tts:")
-                                && !packet.video_id.starts_with("yttrk:")
-                                && packet.captions.as_ref().is_none_or(|c| c.is_empty())
-                                && cap_vid_clone
-                                    .lock()
-                                    .map(|cur| *cur != packet.video_id)
-                                    .unwrap_or(false);
-                            let pref_lang = pref_cc_clone.lock().ok().and_then(|guard| {
-                                if !guard.1.is_empty() && guard.0 == packet.video_id {
-                                    Some(guard.1.clone())
-                                } else {
-                                    None
-                                }
-                            });
-                            let _ = tx_clone.send(packet);
-                            let resp_body = match pref_lang {
-                                Some(lang) => format!(
-                                    r#"{{"ok":true,"needCaptions":{},"preferredCcLang":"{}"}}"#,
-                                    if need_captions { "true" } else { "false" },
-                                    lang
-                                ),
-                                None => {
-                                    if need_captions {
-                                        r#"{"ok":true,"needCaptions":true}"#.to_string()
+                        match parse_json_body::<ExtensionMediaPacket>(&buf, hend, content_length) {
+                            Ok(packet) => {
+                                let need_captions = !packet.is_stopped
+                                    && !packet.is_ad
+                                    && !packet.video_id.is_empty()
+                                    && !packet.video_id.starts_with("tts:")
+                                    && !packet.video_id.starts_with("yttrk:")
+                                    && packet.captions.as_ref().is_none_or(|c| c.is_empty())
+                                    && cap_vid_clone
+                                        .lock()
+                                        .map(|cur| *cur != packet.video_id)
+                                        .unwrap_or(false);
+                                let pref_lang = pref_cc_clone.lock().ok().and_then(|guard| {
+                                    if !guard.1.is_empty() && guard.0 == packet.video_id {
+                                        Some(guard.1.clone())
                                     } else {
-                                        r#"{"ok":true,"needCaptions":false}"#.to_string()
+                                        None
                                     }
-                                }
-                            };
-                            write_response(
-                                &mut stream,
-                                200,
-                                "OK",
-                                &resp_body,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
-                        } else {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
+                                });
+                                let allow_video_frame = ai_cfg_clone
+                                    .read()
+                                    .map(|cfg| cfg.is_ready() && cfg.send_images)
+                                    .unwrap_or(false);
+                                let _ = tx_clone.send(packet);
+                                let resp_body = build_update_response_json(
+                                    need_captions,
+                                    allow_video_frame,
+                                    pref_lang.as_deref(),
+                                );
+                                write_response(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    &resp_body,
+                                    allowed_origin.as_deref(),
+                                )
+                                .await;
+                            }
+                            Err(_) => {
+                                write_response(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    r#"{"ok":false}"#,
+                                    allowed_origin.as_deref(),
+                                )
+                                .await;
+                            }
                         }
                     }
                     RequestValidation::Control { content_length } => {
-                        if buf.len() < hend + content_length {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
-                            return;
-                        }
-                        let body = &buf[hend..hend + content_length];
-                        if let Ok(patch) = serde_json::from_slice::<RemoteControlPatch>(body) {
-                            handle_control_roundtrip(
-                                &mut stream,
-                                &control_clone,
-                                Some(patch),
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
-                        } else {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
+                        match parse_json_body::<RemoteControlPatch>(&buf, hend, content_length) {
+                            Ok(patch) => {
+                                if requires_extension_origin_for_control(&patch) {
+                                    let pinned_ok = allowed_origin
+                                        .as_deref()
+                                        .is_some_and(|o| origin_pin_clone.check_or_pin(o));
+                                    if !pinned_ok {
+                                        write_response(
+                                            &mut stream,
+                                            403,
+                                            "Forbidden",
+                                            r#"{"ok":false,"error":"extension_origin_required"}"#,
+                                            None,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                                handle_control_roundtrip(
+                                    &mut stream,
+                                    &control_clone,
+                                    Some(patch),
+                                    allowed_origin.as_deref(),
+                                )
+                                .await;
+                            }
+                            Err(_) => {
+                                write_response(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    r#"{"ok":false}"#,
+                                    allowed_origin.as_deref(),
+                                )
+                                .await;
+                            }
                         }
                     }
                     RequestValidation::AiTracklist { content_length } => {
-                        if buf.len() < hend + content_length {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false,"error":"incomplete_body"}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
-                            return;
-                        }
-                        let body = &buf[hend..hend + content_length];
-                        if let Ok(req) = serde_json::from_slice::<AiTracklistRequest>(body) {
-                            ai_tracklist_job = Some((req, allowed_origin.clone()));
-                        } else {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false,"error":"invalid_json"}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
+                        match parse_json_body::<AiTracklistRequest>(&buf, hend, content_length) {
+                            Ok(req) => ai_tracklist_job = Some((req, allowed_origin.clone())),
+                            Err(err) => {
+                                let body = format!(r#"{{"ok":false,"error":"{err}"}}"#);
+                                write_response(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    &body,
+                                    allowed_origin.as_deref(),
+                                )
+                                .await;
+                            }
                         }
                     }
                     RequestValidation::AiModels { content_length } => {
-                        if buf.len() < hend + content_length {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false,"error":"incomplete_body"}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
-                            return;
-                        }
-                        let body = &buf[hend..hend + content_length];
-                        if let Ok(req) = serde_json::from_slice::<AiModelsRequest>(body) {
-                            ai_models_job = Some((req, allowed_origin.clone()));
-                        } else {
-                            write_response(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                r#"{"ok":false,"error":"invalid_json"}"#,
-                                allowed_origin.as_deref(),
-                            )
-                            .await;
+                        match parse_json_body::<AiModelsRequest>(&buf, hend, content_length) {
+                            Ok(req) => ai_models_job = Some((req, allowed_origin.clone())),
+                            Err(err) => {
+                                let body = format!(r#"{{"ok":false,"error":"{err}"}}"#);
+                                write_response(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    &body,
+                                    allowed_origin.as_deref(),
+                                )
+                                .await;
+                            }
                         }
                     }
                     _ => {}
@@ -1004,8 +1241,23 @@ pub async fn run_http_bridge(
             })
             .await;
 
+            // Release the fast HTTP connection permit BEFORE awaiting slow outbound AI calls
+            // so concurrent AI queries can never starve `/update` or `/state`!
+            drop(http_permit.take());
+
             // Execute slow AI tracklist extraction outside the 5s HTTP read deadline (16s total cap)
             if let Some((req, allowed_origin)) = ai_tracklist_job {
+                let Ok(_ai_permit) = ai_sem_clone.try_acquire_owned() else {
+                    write_response(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        r#"{"ok":false,"error":"ai_busy"}"#,
+                        allowed_origin.as_deref(),
+                    )
+                    .await;
+                    return;
+                };
                 let ai_cfg = ai_cfg_clone
                     .read()
                     .map(|g| g.clone())
@@ -1028,9 +1280,18 @@ pub async fn run_http_bridge(
                 if let Ok(json) = serde_json::to_string(&resp) {
                     write_response(&mut stream, 200, "OK", &json, allowed_origin.as_deref()).await;
                 }
-            }
-
-            if let Some((mut req, allowed_origin)) = ai_models_job {
+            } else if let Some((mut req, allowed_origin)) = ai_models_job {
+                let Ok(_ai_permit) = ai_sem_clone.try_acquire_owned() else {
+                    write_response(
+                        &mut stream,
+                        429,
+                        "Too Many Requests",
+                        r#"{"ok":false,"error":"ai_busy"}"#,
+                        allowed_origin.as_deref(),
+                    )
+                    .await;
+                    return;
+                };
                 // Only reuse saved API key when BOTH provider AND endpoint base_url match!
                 if req.api_key.trim().is_empty() {
                     if let Ok(saved) = ai_cfg_clone.read() {
@@ -1100,9 +1361,10 @@ mod tests {
 
     #[test]
     fn test_bridge_accepts_extension_and_exact_routes() {
-        let ext_post = "POST /update HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://abcdefghijklmnop\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 42";
+        let valid_ext = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let ext_post = format!("POST /update HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_ext}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 42");
         assert_eq!(
-            validate_http_headers(ext_post),
+            validate_http_headers(&ext_post),
             RequestValidation::Update { content_length: 42 }
         );
 
@@ -1124,13 +1386,12 @@ mod tests {
             }
         );
 
-        let state_ok =
-            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://abcdef";
-        assert_eq!(validate_http_headers(state_ok), RequestValidation::GetState);
+        let state_ok = format!("GET /state HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_ext}");
+        assert_eq!(validate_http_headers(&state_ok), RequestValidation::GetState);
 
-        let ctrl_ok = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://abcdef\r\nContent-Type: application/json\r\nContent-Length: 24";
+        let ctrl_ok = format!("POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_ext}\r\nContent-Type: application/json\r\nContent-Length: 24");
         assert_eq!(
-            validate_http_headers(ctrl_ok),
+            validate_http_headers(&ctrl_ok),
             RequestValidation::Control { content_length: 24 }
         );
 
@@ -1151,15 +1412,15 @@ mod tests {
             }
         );
 
-        let ext_preflight = "OPTIONS /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://abcdef";
+        let ext_preflight = format!("OPTIONS /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_ext}");
         assert_eq!(
-            validate_http_headers(ext_preflight),
+            validate_http_headers(&ext_preflight),
             RequestValidation::ExtensionPreflight
         );
 
-        let ai_tl_ok = "POST /ai-tracklist HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://abcdef\r\nContent-Type: application/json\r\nContent-Length: 512";
+        let ai_tl_ok = format!("POST /ai-tracklist HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_ext}\r\nContent-Type: application/json\r\nContent-Length: 512");
         assert_eq!(
-            validate_http_headers(ai_tl_ok),
+            validate_http_headers(&ai_tl_ok),
             RequestValidation::AiTracklist { content_length: 512 }
         );
 
@@ -1206,5 +1467,215 @@ mod tests {
             base_url: String::new(),
         };
         assert!(!should_reuse_saved_ai_key(&saved_openai, &req_gemini));
+    }
+
+    #[test]
+    fn test_bridge_blocks_dns_rebinding_duplicate_headers_and_unauthed_ai() {
+        let rebind_get = "GET /state HTTP/1.1\r\nHost: evil.example:18973";
+        assert_eq!(
+            validate_http_headers(rebind_get),
+            RequestValidation::Reject {
+                status: 403,
+                reason: "Forbidden Host"
+            }
+        );
+
+        let missing_host = "GET /health HTTP/1.1";
+        assert_eq!(
+            validate_http_headers(missing_host),
+            RequestValidation::Reject {
+                status: 403,
+                reason: "Forbidden Host"
+            }
+        );
+
+        let dup_origin = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: chrome-extension://good\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2";
+        assert_eq!(
+            validate_http_headers(dup_origin),
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Duplicate Header"
+            }
+        );
+
+        let sneaky_ct = "POST /update HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: text/plain; x=application/json\r\nContent-Length: 2";
+        assert_eq!(
+            validate_http_headers(sneaky_ct),
+            RequestValidation::Reject {
+                status: 415,
+                reason: "Unsupported Media Type"
+            }
+        );
+
+        let ai_models_no_origin = "POST /ai-models HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: application/json\r\nContent-Length: 32";
+        assert_eq!(
+            validate_http_headers(ai_models_no_origin),
+            RequestValidation::Reject {
+                status: 403,
+                reason: "Extension Origin Required"
+            }
+        );
+
+        let ai_models_ext = "POST /ai-models HTTP/1.1\r\nHost: localhost:18973\r\nOrigin: chrome-extension://abcdefghijklmnopabcdefghijklmnop\r\nContent-Type: application/json\r\nContent-Length: 32";
+        assert_eq!(
+            validate_http_headers(ai_models_ext),
+            RequestValidation::AiModels { content_length: 32 }
+        );
+
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            autostart: Some(true),
+            ..Default::default()
+        }));
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            action: Some("install_update".into()),
+            ..Default::default()
+        }));
+        assert!(!requires_extension_origin_for_control(&RemoteControlPatch {
+            offset_ms: Some(500),
+            ..Default::default()
+        }));
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            auto_check_updates: Some(false),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn test_control_blocks_unauthed_ai_quota_and_browser_launch() {
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            ai_model: Some("gpt-4.1".into()),
+            ..Default::default()
+        }));
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            ai_auto_verify: Some(true),
+            ..Default::default()
+        }));
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            action: Some("trigger_ai_identify".into()),
+            ..Default::default()
+        }));
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            action: Some("open_release_page".into()),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn test_update_response_json_escapes_preferred_cc_lang() {
+        let raw = build_update_response_json(true, false, Some("zh\"\\-Hans\n<script>"));
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).expect("response MUST always be valid JSON");
+        assert_eq!(val["ok"], serde_json::Value::Bool(true));
+        assert_eq!(val["needCaptions"], serde_json::Value::Bool(true));
+        assert_eq!(val["allowVideoFrame"], serde_json::Value::Bool(false));
+        assert_eq!(val["preferredCcLang"], "zh\"\\-Hans\n<script>");
+
+        let no_lang = build_update_response_json(false, true, None);
+        let val2: serde_json::Value = serde_json::from_str(&no_lang).unwrap();
+        assert_eq!(val2["allowVideoFrame"], serde_json::Value::Bool(true));
+        assert!(val2.get("preferredCcLang").is_none());
+    }
+
+    #[test]
+    fn test_bridge_rejects_chunked_invalid_utf8_oversized_headers_and_unauthed_diagnostics() {
+        let valid_chrome = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let valid_ff = "moz-extension://12345678-1234-4123-8123-123456789abc";
+        assert!(is_allowed_origin(valid_chrome));
+        assert!(is_allowed_origin(valid_ff));
+        // Strict origin syntax: reject short IDs, non a-p letters, paths, or trailing chars
+        assert!(!is_allowed_origin("chrome-extension://abcdef"));
+        assert!(!is_allowed_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnoz"
+        ));
+        assert!(!is_allowed_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/evil"
+        ));
+        assert!(!is_allowed_origin("moz-extension://not-a-uuid"));
+
+        // Reject Transfer-Encoding (request smuggling guard)
+        let chunked = format!(
+            "POST /update HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_chrome}\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json"
+        );
+        assert!(matches!(
+            validate_http_headers(&chunked),
+            RequestValidation::Reject {
+                status: 400 | 501,
+                ..
+            }
+        ));
+
+        // Reject space before colon in header name (RFC 9112 §5.1)
+        let obs_space = format!(
+            "GET /state HTTP/1.1\r\nHost : 127.0.0.1:18973\r\nOrigin: {valid_chrome}"
+        );
+        assert_eq!(
+            validate_http_headers(&obs_space),
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Malformed Header"
+            }
+        );
+
+        // Require extension Origin for /diagnostics
+        let unauthed_diag = "GET /diagnostics HTTP/1.1\r\nHost: 127.0.0.1:18973";
+        assert_eq!(
+            validate_http_headers(unauthed_diag),
+            RequestValidation::Reject {
+                status: 403,
+                reason: "Extension Origin Required"
+            }
+        );
+        let authed_diag = format!(
+            "GET /diagnostics HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nOrigin: {valid_chrome}"
+        );
+        assert_eq!(
+            validate_http_headers(&authed_diag),
+            RequestValidation::Diagnostics
+        );
+
+        // Require extension Origin for file-mutating /control actions
+        for action in [
+            "save_warped_override",
+            "clear_override",
+            "refetch_lyrics",
+            "clear_query_override",
+        ] {
+            assert!(
+                requires_extension_origin_for_control(&RemoteControlPatch {
+                    action: Some(action.into()),
+                    ..Default::default()
+                }),
+                "action {action} must require extension Origin"
+            );
+        }
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
+            override_query_title: Some("New Song".into()),
+            ..Default::default()
+        }));
+
+        // Reject invalid UTF-8 header bytes and oversized headers (> MAX_HEADER_BYTES)
+        let bad_utf8 = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nX-Bad: \xff\xfe";
+        assert_eq!(
+            validate_http_headers_bytes(bad_utf8).0,
+            RequestValidation::Reject {
+                status: 400,
+                reason: "Invalid UTF-8 Header"
+            }
+        );
+        let huge_hdr = vec![b'a'; MAX_HEADER_BYTES + 10];
+        assert_eq!(
+            validate_http_headers_bytes(&huge_hdr).0,
+            RequestValidation::Reject {
+                status: 431,
+                reason: "Request Header Fields Too Large"
+            }
+        );
+
+        // ExtensionOriginPin accepts first extension and blocks rival extension origin
+        let pin = ExtensionOriginPin::default();
+        assert!(pin.check_or_pin(valid_chrome));
+        assert!(pin.check_or_pin(&valid_chrome.to_ascii_uppercase()));
+        let rival_chrome = "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba";
+        assert!(!pin.check_or_pin(rival_chrome));
     }
 }

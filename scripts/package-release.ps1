@@ -77,29 +77,59 @@ $Guide = @"
 
 2. CAP NHAT KHI CO BAN MOI (1-CLICK):
    - Moi khi co ban moi tren GitHub, App se tu bao tren Popup Extension.
-   - Bam nut "Cap nhat 1-click" -> App tu tai, cap nhat ca file .exe
-     lan thu muc youtube-extension va tu khoi dong lai!
+   - Bam nut "Cap nhat 1-click" -> App tu tai, xac thuc ma SHA-256 (SHA256SUMS.txt),
+     cap nhat ca file .exe lan thu muc youtube-extension va tu khoi dong lai!
    - Sau khi App mo lai, bam them nut "Nap lai Extension" ngay tren Popup
      la xong (khong can vao chrome://extensions, khong mat cai dat!).
 
 3. GUI GOP Y / BAO BAI SAI LOI HOAC LECH GIO:
-   - Mo Popup Extension -> tab "Chinh App" -> cuon xuong muc "Cap nhat & Gop y"
-     -> bam nut "Copy bao loi / Gop y" roi dan (Ctrl+V) gui cho tac gia!
+   - Mo Popup Extension -> tab "Cai dat" -> cuon xuong muc "Cap nhat & Gop y"
+     -> bam nut "Copy bao loi" roi dan (Ctrl+V) gui cho tac gia!
 
 Phim tat nhanh:
   Ctrl + Alt + L : Khoa xuyen chuot & an khung / Mo khoa keo vi tri
   Ctrl + Alt + H : An / Hien khung loi nhac
   Ctrl + Alt + [ / ] : Lui / Som loi +/-0.10s
   Ctrl + Alt + T : Tap-to-Sync (Neo cau dau / Remix)
+  Alt + Shift + R : Doc / Tam dung doc trang web (Extension)
 "@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "HUONG-DAN-CAI-DAT.txt"), $Guide, [System.Text.UTF8Encoding]::new($false))
 
-# 4. Pack into standard ZIP (Deflate + CRC-32, forward slashes)
+# 4. Pack into standard ZIP (Deflate + CRC-32, guaranteed POSIX forward slashes even on PS 5.1)
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($StageDir, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+$zipStream = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::Create)
+try {
+    $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        $stageFull = (Resolve-Path $StageDir).Path.TrimEnd('\', '/')
+        Get-ChildItem -Path $StageDir -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($stageFull.Length + 1).Replace('\', '/')
+            $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
+            $inStream = [System.IO.File]::OpenRead($_.FullName)
+            try {
+                $outStream = $entry.Open()
+                try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+            } finally {
+                $inStream.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+} finally {
+    $zipStream.Dispose()
+}
 
 Remove-Item -Recurse -Force $StageDir
 
+# 5. Generate SHA256SUMS.txt for updater integrity verification
+$ShaPath = Join-Path $DistDir "SHA256SUMS.txt"
+$zipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$exeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaContent = "$zipHash  FloatLyric-v$Version-win64.zip`n$exeHash  float-lyric.exe`n"
+[System.IO.File]::WriteAllText($ShaPath, $shaContent, [System.Text.UTF8Encoding]::new($false))
+
 $SizeMb = [Math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
-Write-Host "==> Created $ZipPath ($SizeMb MB)" -ForegroundColor Green
-Write-Host "    Upload this zip to GitHub Releases (tag v$Version) for 1-click auto-update!" -ForegroundColor Yellow
+Write-Host "==> Created $ZipPath ($SizeMb MB) + $ShaPath" -ForegroundColor Green
+Write-Host "    Upload zip, exe & SHA256SUMS.txt to GitHub Releases (tag v$Version) for verified 1-click auto-update!" -ForegroundColor Yellow

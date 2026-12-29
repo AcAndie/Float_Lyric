@@ -6,8 +6,8 @@ use crate::logger;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
 use crate::providers::{
-    artist_similarity, choose_secondary_lrc, is_version_mismatch, token_similarity,
-    BROWSER_USER_AGENT,
+    artist_similarity, choose_secondary_lrc, is_definitive_http_miss, is_version_mismatch,
+    token_similarity, BROWSER_USER_AGENT,
 };
 use base64::Engine;
 use serde::Deserialize;
@@ -15,10 +15,14 @@ use std::collections::HashSet;
 
 #[derive(Debug, Deserialize)]
 struct QqMusicuResp {
+    #[serde(default)]
+    code: i32,
     req_0: Option<QqReq0>,
 }
 #[derive(Debug, Deserialize)]
 struct QqReq0 {
+    #[serde(default)]
+    code: i32,
     data: Option<QqReq0Data>,
 }
 #[derive(Debug, Deserialize)]
@@ -69,12 +73,48 @@ struct QqLyricResp {
 }
 
 fn decode_basic_html_entities(s: &str) -> String {
-    s.replace("&apos;", "'")
+    // Unescape `&amp;` first (handles QQ Music's double-encoded `&amp;apos;` / `&amp;#39;`)
+    // plus common numeric entities (`&#10;`, `&#32;`, `&#38;`, `&#40;`, `&#41;`, `&#58;`).
+    s.replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&apos;", "'")
         .replace("&#39;", "'")
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
+        .replace("&#34;", "\"")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&#10;", "\n")
+        .replace("&#13;", "")
+        .replace("&#32;", " ")
+        .replace("&#40;", "(")
+        .replace("&#41;", ")")
+        .replace("&#58;", ":")
+}
+
+fn strip_qq_placeholder_lines(raw: &str) -> String {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut body = line.trim();
+        while body.starts_with('[') {
+            if let Some(close) = body.find(']') {
+                let tag = &body[1..close];
+                let looks_ts = tag
+                    .split_once(':')
+                    .is_some_and(|(m, s)| m.chars().all(|c| c.is_ascii_digit()) && !s.is_empty());
+                if looks_ts {
+                    body = body[close + 1..].trim();
+                    continue;
+                }
+            }
+            break;
+        }
+        // QQ Music uses `//` as an untranslated/empty translation placeholder line
+        if body == "//" || body == "///" {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
 }
 
 fn decode_b64_lrc(b64: &str) -> Option<String> {
@@ -86,7 +126,9 @@ fn decode_b64_lrc(b64: &str) -> Option<String> {
         .decode(trimmed)
         .ok()?;
     let text = String::from_utf8(bytes).ok()?;
-    let cleaned = decode_basic_html_entities(text.trim_start_matches('\u{feff}'));
+    let cleaned = strip_qq_placeholder_lines(&decode_basic_html_entities(
+        text.trim_start_matches('\u{feff}'),
+    ));
     if cleaned.trim().is_empty() {
         None
     } else {
@@ -221,12 +263,19 @@ pub async fn search(
     };
 
     if !search_res.status().is_success() {
-        return (true, None);
+        return (is_definitive_http_miss(search_res.status()), None);
     }
 
     let Ok(parsed) = search_res.json::<QqMusicuResp>().await else {
-        return (true, None);
+        return (false, None);
     };
+    if parsed.code != 0 || parsed.req_0.as_ref().is_some_and(|r| r.code != 0) {
+        logger::log_warn(&format!(
+            "QQ Music search error code={} (skipping negative-cache mark)",
+            parsed.code
+        ));
+        return (false, None);
+    }
     let songs = parsed
         .req_0
         .and_then(|r| r.data)
@@ -246,7 +295,8 @@ pub async fn search(
         &expected_iso_lang,
     );
 
-    // Probe top 3 candidates until one returns valid synced lyrics passing language guard!
+    // Probe top 3 candidates and pick the highest-scoring valid match (never blindly take #1 if #2 scores higher!)
+    let mut best_match: Option<MatchedLyrics> = None;
     for (best, _pre, t_sim, a_sim, singers) in ranked.into_iter().take(3) {
         let Ok(lrc_res) = client
             .get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
@@ -313,28 +363,37 @@ pub async fn search(
         let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
         let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
 
-        return (
-            true,
-            Some(MatchedLyrics {
-                raw_lrc,
-                duration: song_dur,
-                provider: "qqmusic".to_string(),
-                is_plain: false,
-                format: LyricFormat::Lrc,
-                secondary_lrc,
-                is_reference_fallback: version_mismatch,
-                matched_duration: matched_dur,
-                matched_title: best_name,
-                matched_artist: singers,
-                match_score: final_score,
-                title_sim: t_sim,
-                artist_sim: a_sim.unwrap_or(0.0),
-                ..Default::default()
-            }),
-        );
+        let cand = MatchedLyrics {
+            raw_lrc,
+            duration: song_dur,
+            provider: "qqmusic".to_string(),
+            is_plain: false,
+            format: LyricFormat::Lrc,
+            secondary_lrc,
+            is_reference_fallback: version_mismatch,
+            matched_duration: matched_dur,
+            matched_title: best_name,
+            matched_artist: singers,
+            match_score: final_score,
+            title_sim: t_sim,
+            artist_sim: a_sim.unwrap_or(0.0),
+            ..Default::default()
+        };
+        if best_match
+            .as_ref()
+            .is_none_or(|cur| cand.match_score > cur.match_score)
+        {
+            let good_dur = target_dur
+                .is_none_or(|td| matched_dur.is_none_or(|d| (d - td).abs() <= 8.0));
+            let decisive = !cand.is_reference_fallback && cand.match_score >= 920.0 && good_dur;
+            best_match = Some(cand);
+            if decisive {
+                break;
+            }
+        }
     }
 
-    (true, None)
+    (true, best_match)
 }
 
 #[cfg(test)]
@@ -383,9 +442,18 @@ mod tests {
 
     #[test]
     fn test_qq_b64_decode_and_html_entities() {
-        let raw = "[00:05.00] Don&apos;t stop &amp; shine";
+        let raw = "[00:05.00] Don&apos;t stop &amp; shine &amp;apos;ok&#32;&#40;hi&#41;&#10;[00:09.00] Next";
         let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
         let decoded = decode_b64_lrc(&b64).expect("base64 decode");
-        assert_eq!(decoded, "[00:05.00] Don't stop & shine");
+        assert_eq!(decoded, "[00:05.00] Don't stop & shine 'ok (hi)\n[00:09.00] Next");
+    }
+
+    #[test]
+    fn test_qq_decode_filters_double_slash_placeholders() {
+        let raw = "[00:05.00]//\n[00:09.00] // \n[00:12.00]Real translated line";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let decoded = decode_b64_lrc(&b64).expect("base64 decode");
+        assert!(!decoded.contains("//"), "QQ '//' placeholder lines must be stripped: {decoded}");
+        assert!(decoded.contains("[00:12.00]Real translated line"));
     }
 }

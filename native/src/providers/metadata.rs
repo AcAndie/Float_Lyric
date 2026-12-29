@@ -281,6 +281,13 @@ fn strip_lyric_markup(raw: &str) -> String {
             break;
         }
         match ch {
+            '\n' | '\r' => {
+                // Reset unclosed delimiter flags per line so one stray `(` or `<` never blanks the sample
+                in_sq = false;
+                in_ang = false;
+                in_paren = false;
+                out.push('\n');
+            }
             '[' => in_sq = true,
             ']' => {
                 in_sq = false;
@@ -693,6 +700,10 @@ pub fn count_meaningful_lyric_lines(raw: &str) -> usize {
     for raw_line in trimmed_raw.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // Skip NetEase YRC JSON credit/metadata header lines (`{"t":0,"c":[...]}`)
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
             continue;
         }
         // Skip ID-tag metadata lines like `[ti:Song]`, `[ar:Artist]`, `[by:Uploader]`
@@ -1491,5 +1502,27 @@ pub fn score_lyric_candidate(
         Some(score)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+
+    #[test]
+    fn test_yrc_json_credit_only_rejected_as_stub() {
+        let yrc_credits_only = concat!(
+            "{\"t\":0,\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"Tester\"}]}\n",
+            "{\"t\":1000,\"c\":[{\"tx\":\"作曲: \"},{\"tx\":\"Composer\"}]}\n",
+            "{\"t\":2000,\"c\":[{\"tx\":\"编曲: \"},{\"tx\":\"Arranger\"}]}\n",
+            "{\"t\":3000,\"c\":[{\"tx\":\"制作人: \"},{\"tx\":\"Producer\"}]}\n",
+            "{\"t\":4000,\"c\":[{\"tx\":\"混音: \"},{\"tx\":\"Mixer\"}]}\n"
+        );
+        assert_eq!(
+            count_meaningful_lyric_lines(yrc_credits_only),
+            0,
+            "NetEase YRC JSON metadata header lines must NOT be counted as meaningful lyrics"
+        );
+        assert!(is_placeholder_or_stub_lrc(yrc_credits_only, Some(200.0)));
     }
 }

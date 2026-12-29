@@ -6,10 +6,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
-const MAX_CACHED_LAYOUTS: usize = 80;
+const MAX_CACHED_LAYOUTS: usize = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextStyleKind {
@@ -40,6 +41,7 @@ pub struct CachedLayout {
 }
 
 struct CacheEntry {
+    text: String,
     data: CachedLayout,
     last_used: u64,
 }
@@ -78,6 +80,7 @@ pub struct TextLayoutCache {
     word_format: IDWriteTextFormat,
     line_font_px: i32,
     line_format: IDWriteTextFormat,
+    sub_line_font_px: i32,
     sub_line_format: IDWriteTextFormat,
     ui_format: IDWriteTextFormat,
     ui_center_format: IDWriteTextFormat,
@@ -141,6 +144,7 @@ impl TextLayoutCache {
             word_format,
             line_font_px: 21,
             line_format,
+            sub_line_font_px: 15,
             sub_line_format,
             ui_format,
             ui_center_format,
@@ -161,7 +165,8 @@ impl TextLayoutCache {
     ) -> windows::core::Result<IDWriteTextFormat> {
         unsafe {
             let font = HSTRING::from(font_family);
-            let locale = HSTRING::from("vi-VN");
+            // Neutral locale lets DirectWrite choose proper Han-unified glyphs for JA/ZH/KO/VI/EN
+            let locale = HSTRING::from("");
             let fmt = factory.CreateTextFormat(
                 &font,
                 None,
@@ -176,7 +181,7 @@ impl TextLayoutCache {
                 &locale,
             )?;
             let _ = fmt.SetWordWrapping(if wrap {
-                DWRITE_WORD_WRAPPING_WRAP
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
@@ -190,6 +195,17 @@ impl TextLayoutCache {
             } else {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR
             });
+            // Enable character ellipsis trimming on non-wrapping UI labels (headers) so text never overflows buttons
+            if !wrap {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                if let Ok(ellipsis) = factory.CreateEllipsisTrimmingSign(&fmt) {
+                    let _ = fmt.SetTrimming(&trim, &ellipsis);
+                }
+            }
             Ok(fmt)
         }
     }
@@ -220,36 +236,46 @@ impl TextLayoutCache {
         }
     }
 
-    pub fn ensure_line_fonts(&mut self, font_px: i32) {
-        if self.line_font_px == font_px {
+    /// Sets the subtitle/translation font directly (no double 0.68x shrink!) for Kinetic bilingual strip.
+    pub fn ensure_sub_line_font(&mut self, sub_px: f32) {
+        let clamped = sub_px.clamp(11.5, 24.0);
+        let key_px = clamped.round() as i32;
+        if self.sub_line_font_px == key_px {
             return;
         }
-        if let Ok(main_fmt) = Self::create_text_format(
-            &self.dwrite_factory,
-            &self.font_family,
-            font_px as f32,
-            true,
-            true,
-            true,
-            true,
-        ) {
-            self.line_format = main_fmt;
-            self.line_font_px = font_px;
-            self.entries.retain(|k, _| k.style != TextStyleKind::Line);
-        }
-        let sub_px = (font_px as f32 * 0.68).clamp(11.5, 22.0);
         if let Ok(sub_fmt) = Self::create_text_format(
             &self.dwrite_factory,
             &self.font_family,
-            sub_px,
+            clamped,
             false,
             true,
             true,
             true,
         ) {
             self.sub_line_format = sub_fmt;
+            self.sub_line_font_px = key_px;
             self.entries.retain(|k, _| k.style != TextStyleKind::SubLine);
         }
+    }
+
+    pub fn ensure_line_fonts(&mut self, font_px: i32) {
+        if self.line_font_px != font_px {
+            if let Ok(main_fmt) = Self::create_text_format(
+                &self.dwrite_factory,
+                &self.font_family,
+                font_px as f32,
+                true,
+                true,
+                true,
+                true,
+            ) {
+                self.line_format = main_fmt;
+                self.line_font_px = font_px;
+                self.entries.retain(|k, _| k.style != TextStyleKind::Line);
+            }
+        }
+        let sub_px = (font_px as f32 * 0.68).clamp(11.5, 22.0);
+        self.ensure_sub_line_font(sub_px);
     }
 
     fn evict_lru_if_needed(&mut self) {
@@ -277,7 +303,8 @@ impl TextLayoutCache {
     ) -> Option<CachedLayout> {
         let font_px = match style {
             TextStyleKind::Word => self.word_font_px,
-            TextStyleKind::Line | TextStyleKind::SubLine => self.line_font_px,
+            TextStyleKind::Line => self.line_font_px,
+            TextStyleKind::SubLine => self.sub_line_font_px,
             TextStyleKind::UiLeading | TextStyleKind::UiCenter => 11,
         };
         let key = TextCacheKey {
@@ -290,8 +317,10 @@ impl TextLayoutCache {
         };
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = self.frame_tick;
-            return Some(entry.data.clone());
+            if entry.text == text {
+                entry.last_used = self.frame_tick;
+                return Some(entry.data.clone());
+            }
         }
 
         self.evict_lru_if_needed();
@@ -322,6 +351,7 @@ impl TextLayoutCache {
             self.entries.insert(
                 key,
                 CacheEntry {
+                    text: text.to_string(),
                     data: data.clone(),
                     last_used: self.frame_tick,
                 },

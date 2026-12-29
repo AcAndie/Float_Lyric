@@ -1,15 +1,11 @@
 :root {
   --bg: #090e1a;
-  --bg-elevated: #0e1526;
   --card: #11192c;
   --card-inset: #0a101e;
   --card-hover: #162139;
   --border: rgba(148, 163, 184, 0.13);
   --border-strong: rgba(148, 163, 184, 0.24);
   --app-accent: #5eead4;
-  --accent-soft: rgba(94, 234, 212, 0.14);
-  --accent-border: rgba(94, 234, 212, 0.42);
-  --sky: #38bdf8;
   --text: #f1f5f9;
   --text-2: #cbd5e1;
   --muted: #8b9bb4;
@@ -563,11 +559,14 @@ body {
   border-color: rgba(251, 113, 133, 0.48);
   color: #ffe4e6;
 }
-.btn-active {
-  background: color-mix(in srgb, var(--app-accent) 18%, var(--card-inset));
-  border-color: color-mix(in srgb, var(--app-accent) 60%, transparent);
-  color: #f0fdfa;
-  font-weight: 600;
+.tab-btn:focus-visible,
+.dock-btn:focus-visible,
+.btn:focus-visible,
+.mode-card:focus-visible,
+.corner-btn:focus-visible,
+.swatch:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
 }
 
 /* ==================== OFFSET & SEGMENTED STEPPERS ==================== */
@@ -911,6 +910,10 @@ input[type="range"]:focus-visible::-webkit-slider-thumb {
 .switch input:disabled + .switch-track {
   opacity: 0.45;
 }
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+}
 
 /* ==================== APPEARANCE TAB (MODES, COLORS, SCREEN PICKER) ==================== */
 .mode-grid {
@@ -997,6 +1000,10 @@ input[type="range"]:focus-visible::-webkit-slider-thumb {
 .color-picker-wrap.selected {
   border-color: #ffffff;
   box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--app-accent);
+}
+.color-picker-wrap:focus-within {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
 }
 .color-picker-wrap input[type="color"] {
   position: absolute;

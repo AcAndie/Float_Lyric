@@ -54,8 +54,21 @@
     'main',
   ];
 
-  const NOISE_CLASS_RE =
-    /\b(ads?|advert|banner|comment|comments|sidebar|widget|menu|nav|breadcrumb|share|social|related|recommend|footer|header|popup|modal|cookie|pagination|chapter-nav|chap-nav)\b/i;
+  // Match standalone noise tokens (never match hyphenated layout wrappers like `has-sidebar` or `article-header-body`!)
+  const NOISE_TOKEN_RE =
+    /^(ads?|advert|banner|comment|comments|sidebar|widget|menu|nav|navbar|breadcrumb|breadcrumbs|share|social|related|recommend|footer|header|popup|modal|cookie|pagination|chapter-nav|chap-nav|site-header|site-footer|main-nav|top-nav|side-bar)$/i;
+
+  function hasNoiseClassOrId(el) {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (cls) {
+      for (const tok of cls.split(/\s+/)) {
+        if (tok && NOISE_TOKEN_RE.test(tok)) return true;
+      }
+    }
+    const id = (el.id || '').trim();
+    if (id && NOISE_TOKEN_RE.test(id)) return true;
+    return false;
+  }
 
   const BOILERPLATE_LINE_RE =
     /^(chương\s*(trước|sau|tiếp(\s*theo)?)|báo\s*lỗi(\s*chương)?|danh\s*sách\s*chương|bình\s*luận|quảng\s*cáo|nguồn\s*truyện|đọc\s*truyện\s*tại|previous\s*chapter|next\s*chapter|table\s*of\s*contents)\s*[:\-–—]?$/i;
@@ -64,7 +77,6 @@
     'link[rel="next"]',
     'a[rel="next"]',
     '#next_chap',
-    'a#next_chap',
     '.next-chap a',
     'a.next-chap',
     'a.next_chap',
@@ -81,7 +93,6 @@
   let extractedSentences = [];
   let extractedTitle = '';
   let extractedNextUrl = '';
-  let activePageParaEl = null;
   let readModeHost = null;
   let readModeShadow = null;
   let readModeActiveIdx = -1;
@@ -90,9 +101,7 @@
     if (!el || el.nodeType !== 1) return false;
     if (IGNORED_TAGS.has(el.tagName)) return true;
     if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
-    const cls = typeof el.className === 'string' ? el.className : '';
-    const id = el.id || '';
-    if (NOISE_CLASS_RE.test(cls) || NOISE_CLASS_RE.test(id)) return true;
+    if (hasNoiseClassOrId(el)) return true;
     try {
       const st = window.getComputedStyle(el);
       if (
@@ -121,8 +130,8 @@
     const text = cleanText(rawText);
     if (!text || text.length < 2 || BOILERPLATE_LINE_RE.test(text)) return [];
 
-    // Split on natural sentence boundaries (. ! ? … ;) keeping quotes/punctuation attached
-    const rough = text.match(/[^.!?;…\n]+(?:[.!?;…]+["”’')\]]*|$)/g) || [text];
+    // Split on natural Latin & CJK sentence boundaries (. ! ? … ; 。 ！ ？ ；) keeping quotes attached
+    const rough = text.match(/[^.!?;…！？。；\n]+(?:[.!?;…！？。；]+["”’')\]」』》】]*|$)/g) || [text];
     const out = [];
 
     for (let seg of rough) {
@@ -133,10 +142,12 @@
         continue;
       }
 
-      // Break overly long sentences gently along commas or spaces so TTS & Float Lyric stay crisp
+      // Break overly long sentences gently along commas, CJK commas, or spaces so TTS & Float Lyric stay crisp
       let rest = seg;
       while (rest.length > 175) {
         let cut = rest.lastIndexOf(', ', 165);
+        if (cut < 55) cut = rest.lastIndexOf('，', 165);
+        if (cut < 55) cut = rest.lastIndexOf('、', 165);
         if (cut < 55) cut = rest.lastIndexOf(' - ', 165);
         if (cut < 55) cut = rest.lastIndexOf(' ', 165);
         if (cut < 40) cut = 165;
@@ -147,15 +158,19 @@
       if (rest) out.push(rest);
     }
 
-    // Merge tiny trailing fragments (<20 chars) into the preceding sentence for smoother reading
+    // Merge tiny trailing fragments (<20 chars for Latin, <4 chars for CJK) into the preceding sentence
     const merged = [];
+    const hasCjkRe = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
     for (const s of out) {
+      const isCjk = hasCjkRe.test(s);
+      const minLen = isCjk ? 4 : 20;
       if (
         merged.length > 0 &&
-        s.length < 20 &&
+        s.length < minLen &&
         merged[merged.length - 1].length + s.length + 1 <= 185
       ) {
-        merged[merged.length - 1] = `${merged[merged.length - 1]} ${s}`;
+        const sep = isCjk && hasCjkRe.test(merged[merged.length - 1]) ? '' : ' ';
+        merged[merged.length - 1] = `${merged[merged.length - 1]}${sep}${s}`;
       } else {
         merged.push(s);
       }
@@ -181,11 +196,22 @@
     }
 
     // Readability-style density fallback across block containers
+    // Pre-filter cheaply by tag/hidden/noise/textContent length BEFORE calling getComputedStyle/innerText!
     let bestEl = document.body;
     let bestScore = 0;
     const blocks = document.querySelectorAll('article, main, section, div');
     for (const el of blocks) {
-      if (el.id === 'fl-read-mode-root' || isElementHidden(el)) continue;
+      if (
+        el.id === 'fl-read-mode-root' ||
+        IGNORED_TAGS.has(el.tagName) ||
+        el.hidden ||
+        el.getAttribute('aria-hidden') === 'true' ||
+        hasNoiseClassOrId(el)
+      ) {
+        continue;
+      }
+      if ((el.textContent || '').length < 240) continue;
+      if (isElementHidden(el)) continue;
       const text = cleanText(el.innerText || '');
       if (text.length < 240) continue;
       const pCount = el.querySelectorAll('p').length;
@@ -223,9 +249,10 @@
       if (!node) return;
       if (node.nodeType === 3) {
         const val = node.nodeValue || '';
-        if (val.trim()) {
-          inlineBuf += (inlineBuf ? ' ' : '') + val;
-          if (node.parentElement && node.parentElement !== container) {
+        if (val) {
+          // Concatenate inline text nodes naturally without injecting spurious spaces inside `<b>H</b>ello`
+          inlineBuf += val;
+          if (val.trim() && node.parentElement && node.parentElement !== container) {
             inlineAnchor = node.parentElement;
           }
         }
@@ -298,6 +325,8 @@
     try {
       const u = new URL(href, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      // Restrict next-chapter navigation strictly to same-origin to prevent ad/external hijack
+      if (u.origin !== location.origin) return false;
       if (u.href === location.href || u.href === `${location.href}#`) return false;
       if (u.pathname === location.pathname && u.search === location.search) return false;
       return true;
@@ -310,6 +339,7 @@
     for (const sel of NEXT_CHAP_SELECTORS) {
       const el = document.querySelector(sel);
       if (!el) continue;
+      if (el.tagName !== 'LINK' && isElementHidden(el)) continue;
       if (el.classList?.contains('disabled') || el.hasAttribute('disabled')) continue;
       const href = el.getAttribute('href');
       if (isValidNavUrl(href)) {
@@ -319,7 +349,7 @@
 
     const anchors = document.querySelectorAll('a[href]');
     for (const a of anchors) {
-      if (a.classList?.contains('disabled')) continue;
+      if (a.classList?.contains('disabled') || isElementHidden(a)) continue;
       const txt = cleanText(a.textContent || a.getAttribute('title') || a.getAttribute('aria-label') || '');
       if (!txt || txt.length > 36) continue;
       if (NEXT_TEXT_RE.test(txt)) {
@@ -429,7 +459,6 @@
     document.querySelectorAll('.fl-tts-active-para').forEach((el) => {
       el.classList.remove('fl-tts-active-para');
     });
-    activePageParaEl = null;
   }
 
   function closeReadMode() {
@@ -441,6 +470,19 @@
     }
   }
 
+  function safeSend(payload) {
+    try {
+      const res = chrome.runtime.sendMessage(payload);
+      if (res && typeof res.then === 'function') {
+        return res.catch(() => null);
+      }
+      return Promise.resolve(res ?? null);
+    } catch {
+      // Extension context may be invalidated on reload
+      return Promise.resolve(null);
+    }
+  }
+
   function ensureReadModeOverlay(title, sentences, nextUrl) {
     if (readModeHost && readModeShadow) return;
 
@@ -448,7 +490,7 @@
     readModeHost.id = 'fl-read-mode-root';
     readModeHost.style.cssText =
       'position:fixed;inset:0;z-index:2147483640;display:block;pointer-events:auto;';
-    readModeShadow = readModeHost.attachShadow({ mode: 'open' });
+    readModeShadow = readModeHost.attachShadow({ mode: 'closed' });
 
     const style = document.createElement('style');
     style.textContent = `
@@ -475,6 +517,11 @@
       }
       button:hover { background: rgba(51, 65, 85, 0.95); border-color: rgba(125, 211, 252, 0.55); }
       button.primary { background: rgba(14, 165, 233, 0.24); border-color: rgba(125, 211, 252, 0.5); color: #e0f2fe; }
+      .bar-err {
+        display: none; padding: 8px 22px; font-size: 12px; color: #fda4af;
+        background: rgba(159, 18, 57, 0.25); border-bottom: 1px solid rgba(251, 113, 133, 0.35);
+        flex-shrink: 0;
+      }
       .scroll {
         flex: 1; overflow-y: auto; padding: 28px 20px 96px;
         scroll-behavior: smooth;
@@ -499,6 +546,11 @@
 
     const shell = document.createElement('div');
     shell.className = 'shell';
+    if (typeof shell.setAttribute === 'function') {
+      shell.setAttribute('role', 'dialog');
+      shell.setAttribute('aria-modal', 'true');
+      shell.setAttribute('aria-label', title || 'Float Lyric Read Mode');
+    }
 
     const bar = document.createElement('div');
     bar.className = 'bar';
@@ -514,12 +566,21 @@
     const actions = document.createElement('div');
     actions.className = 'bar-actions';
 
+    const errBanner = document.createElement('div');
+    errBanner.className = 'bar-err';
+    errBanner.id = 'fl-rm-err';
+
     if (nextUrl) {
       const nextBtn = document.createElement('button');
       nextBtn.className = 'primary';
       nextBtn.textContent = 'Chương sau →';
-      nextBtn.addEventListener('click', () => {
-        chrome.runtime.sendMessage({ type: 'FL_TTS_NEXT_CHAPTER' });
+      nextBtn.addEventListener('click', async () => {
+        errBanner.style.display = 'none';
+        const res = await safeSend({ type: 'FL_TTS_NEXT_CHAPTER' });
+        if (res && !res.ok && res.error) {
+          errBanner.textContent = `⚠ ${res.error}`;
+          errBanner.style.display = 'block';
+        }
       });
       actions.appendChild(nextBtn);
     }
@@ -528,7 +589,7 @@
     closeBtn.textContent = 'Đóng Read Mode (Esc)';
     closeBtn.addEventListener('click', () => {
       closeReadMode();
-      chrome.runtime.sendMessage({ type: 'FL_TTS_READ_MODE_CLOSED' });
+      safeSend({ type: 'FL_TTS_READ_MODE_CLOSED' });
     });
     actions.appendChild(closeBtn);
 
@@ -549,21 +610,26 @@
       p.dataset.idx = String(idx);
       p.textContent = s;
       p.addEventListener('click', () => {
-        chrome.runtime.sendMessage({ type: 'FL_TTS_JUMP', index: idx });
+        safeSend({ type: 'FL_TTS_JUMP', index: idx });
       });
       article.appendChild(p);
     });
 
     scroll.appendChild(article);
-    shell.append(bar, scroll);
+    shell.append(bar, errBanner, scroll);
     readModeShadow.append(style, shell);
     document.documentElement.appendChild(readModeHost);
+    try {
+      if (typeof closeBtn.focus === 'function') closeBtn.focus();
+    } catch {
+      // Ignore focus errors on restricted pages
+    }
   }
 
   function onKeyDown(e) {
     if (e.key === 'Escape' && readModeHost) {
       closeReadMode();
-      chrome.runtime.sendMessage({ type: 'FL_TTS_READ_MODE_CLOSED' });
+      safeSend({ type: 'FL_TTS_READ_MODE_CLOSED' });
     }
   }
   window.addEventListener('keydown', onKeyDown);
@@ -600,7 +666,6 @@
     if (typeof paraIdx === 'number' && paraIdx >= 0 && paraElements[paraIdx]) {
       const el = paraElements[paraIdx];
       el.classList.add('fl-tts-active-para');
-      activePageParaEl = el;
       try {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       } catch {
@@ -647,6 +712,12 @@
       return false;
     }
 
+    if (msg.type === 'FL_READER_PROBE_NEXT') {
+      const nextUrl = extractedNextUrl || findNextChapterUrl();
+      sendResponse({ ok: true, nextUrl });
+      return false;
+    }
+
     if (msg.type === 'FL_READER_CLEAR') {
       clearPageHighlight();
       if (msg.closeOverlay) {
@@ -661,6 +732,7 @@
 
   window.__floatLyricReaderCleanup = () => {
     clearPageHighlight();
+    document.getElementById('fl-tts-page-style')?.remove();
     closeReadMode();
     window.removeEventListener('keydown', onKeyDown);
     try {

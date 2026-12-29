@@ -26,6 +26,18 @@ jobs:
         with:
           workspaces: native -> target
 
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $verMatch = Select-String -Path native/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $verMatch) { throw "Could not read version from native/Cargo.toml" }
+          $expectedTag = "v$($verMatch.Matches[0].Groups[1].Value)"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Release tag '$($env:GITHUB_REF_NAME)' does not match native/Cargo.toml version '$expectedTag'!"
+          }
+          Write-Host "Verified release tag matches Cargo.toml: $expectedTag"
+
       - name: Run unit tests & Clippy
         shell: pwsh
         run: |
@@ -44,4 +56,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/FloatLyric-*-win64.zip
+            dist/SHA256SUMS.txt
             native/target/release/float-lyric.exe

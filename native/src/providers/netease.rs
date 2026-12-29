@@ -1,3 +1,4 @@
+use crate::logger;
 use crate::lrc::{detect_lyric_format, has_lrc_timestamps, LyricFormat};
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
@@ -10,6 +11,8 @@ use std::collections::HashSet;
 
 #[derive(Deserialize)]
 struct NeSearchResp {
+    #[serde(default)]
+    code: i32,
     result: Option<NeSearchResult>,
 }
 #[derive(Deserialize)]
@@ -42,6 +45,8 @@ struct NeAlbum {
 }
 #[derive(Deserialize)]
 struct NeLyricResp {
+    #[serde(default)]
+    code: i32,
     lrc: Option<NeLrcObj>,
     yrc: Option<NeLrcObj>,
     tlyric: Option<NeLrcObj>,
@@ -81,12 +86,19 @@ async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Ve
         .await
     {
         if search_res.status().is_success() {
-            any_http_ok = true;
             if let Ok(parsed) = search_res.json::<NeSearchResp>().await {
-                if let Some(songs) = parsed.result.and_then(|r| r.songs) {
-                    if !songs.is_empty() {
-                        return (true, songs);
+                if parsed.code == 0 || parsed.code == 200 {
+                    any_http_ok = true;
+                    if let Some(songs) = parsed.result.and_then(|r| r.songs) {
+                        if !songs.is_empty() {
+                            return (true, songs);
+                        }
                     }
+                } else {
+                    logger::log_warn(&format!(
+                        "NetEase web search anti-bot/error code={} (skipping negative-cache mark)",
+                        parsed.code
+                    ));
                 }
             }
         }
@@ -109,10 +121,17 @@ async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Ve
         .await
     {
         if search_res.status().is_success() {
-            any_http_ok = true;
             if let Ok(parsed) = search_res.json::<NeSearchResp>().await {
-                if let Some(songs) = parsed.result.and_then(|r| r.songs) {
-                    return (true, songs);
+                if parsed.code == 0 || parsed.code == 200 {
+                    any_http_ok = true;
+                    if let Some(songs) = parsed.result.and_then(|r| r.songs) {
+                        return (true, songs);
+                    }
+                } else {
+                    logger::log_warn(&format!(
+                        "NetEase cloudsearch anti-bot/error code={}",
+                        parsed.code
+                    ));
                 }
             }
         }
@@ -131,11 +150,21 @@ async fn fetch_netease_lyric_resp(client: &reqwest::Client, song_id: u64) -> Opt
         .header("Referer", "https://music.163.com/")
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("Accept", "application/json, text/plain, */*")
+        .header("Cookie", "os=pc; appver=2.9.7")
         .send()
         .await
     {
         if res.status().is_success() {
-            lrc_json = res.json::<NeLyricResp>().await.ok();
+            if let Ok(parsed) = res.json::<NeLyricResp>().await {
+                if parsed.code == 0 || parsed.code == 200 {
+                    lrc_json = Some(parsed);
+                } else {
+                    logger::log_warn(&format!(
+                        "NetEase lyric/v1 rejected id={song_id} code={}",
+                        parsed.code
+                    ));
+                }
+            }
         }
     }
 
@@ -159,11 +188,16 @@ async fn fetch_netease_lyric_resp(client: &reqwest::Client, song_id: u64) -> Opt
             .header("Referer", "https://music.163.com/")
             .header("User-Agent", BROWSER_USER_AGENT)
             .header("Accept", "application/json, text/plain, */*")
+            .header("Cookie", "os=pc; appver=2.9.7")
             .send()
             .await
         {
             if res.status().is_success() {
-                lrc_json = res.json::<NeLyricResp>().await.ok();
+                if let Ok(parsed) = res.json::<NeLyricResp>().await {
+                    if parsed.code == 0 || parsed.code == 200 {
+                        lrc_json = Some(parsed);
+                    }
+                }
             }
         }
     }
@@ -239,6 +273,12 @@ pub async fn search(
 
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
+    // Probe top 3 candidates and keep the highest-scoring lyric (preferring YRC word-level bonus)
+    let mut best_match: Option<MatchedLyrics> = None;
+    let rank_cand = |m: &MatchedLyrics| -> f64 {
+        m.match_score + if m.format == LyricFormat::Yrc { 70.0 } else { 0.0 }
+    };
+
     for (song, _pre, t_sim, a_sim, a_names) in ranked.into_iter().take(3) {
         let Some(resp) = fetch_netease_lyric_resp(&client, song.id).await else {
             continue;
@@ -255,6 +295,7 @@ pub async fn search(
         let album_name = song.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
         let cand_label = format!("{} {album_name}", song.name);
         let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
+        let mut song_cand: Option<MatchedLyrics> = None;
 
         // Prefer YRC word-level karaoke when available AND passes language guard
         if let Some(yrc_raw) = resp.yrc.and_then(|y| y.lyric) {
@@ -271,49 +312,45 @@ pub async fn search(
                     expected_lang,
                     &expected_iso_lang,
                 ) {
-                    let secondary_lrc = choose_secondary_lrc(&yrc_raw, tlyric, romalrc);
-                    return (
-                        true,
-                        Some(MatchedLyrics {
-                            raw_lrc: yrc_raw,
-                            duration: song_dur,
-                            provider: "netease_yrc".to_string(),
-                            is_plain: false,
-                            format: LyricFormat::Yrc,
-                            secondary_lrc,
-                            is_reference_fallback: version_mismatch,
-                            matched_duration: matched_dur,
-                            matched_title: song.name,
-                            matched_artist: a_names,
-                            match_score: final_score,
-                            title_sim: t_sim,
-                            artist_sim: a_sim.unwrap_or(0.0),
-                            ..Default::default()
-                        }),
-                    );
+                    let secondary_lrc = choose_secondary_lrc(&yrc_raw, tlyric.clone(), romalrc.clone());
+                    song_cand = Some(MatchedLyrics {
+                        raw_lrc: yrc_raw,
+                        duration: song_dur,
+                        provider: "netease_yrc".to_string(),
+                        is_plain: false,
+                        format: LyricFormat::Yrc,
+                        secondary_lrc,
+                        is_reference_fallback: version_mismatch,
+                        matched_duration: matched_dur,
+                        matched_title: song.name.clone(),
+                        matched_artist: a_names.clone(),
+                        match_score: final_score,
+                        title_sim: t_sim,
+                        artist_sim: a_sim.unwrap_or(0.0),
+                        ..Default::default()
+                    });
                 }
             }
         }
 
-        // Standard synced LRC + language validation
-        if let Some(raw_lrc) = resp.lrc.and_then(|l| l.lyric) {
-            if has_lrc_timestamps(&raw_lrc) {
-                if let Some(final_score) = score_lyric_candidate(
-                    t_sim,
-                    a_sim,
-                    artist_trusted,
-                    matched_dur,
-                    target_dur,
-                    &cand_label,
-                    &raw_lrc,
-                    &query_tags,
-                    expected_lang,
-                    &expected_iso_lang,
-                ) {
-                    let secondary_lrc = choose_secondary_lrc(&raw_lrc, tlyric, romalrc);
-                    return (
-                        true,
-                        Some(MatchedLyrics {
+        // Standard synced LRC fallback if YRC wasn't available or failed validation
+        if song_cand.is_none() {
+            if let Some(raw_lrc) = resp.lrc.and_then(|l| l.lyric) {
+                if has_lrc_timestamps(&raw_lrc) {
+                    if let Some(final_score) = score_lyric_candidate(
+                        t_sim,
+                        a_sim,
+                        artist_trusted,
+                        matched_dur,
+                        target_dur,
+                        &cand_label,
+                        &raw_lrc,
+                        &query_tags,
+                        expected_lang,
+                        &expected_iso_lang,
+                    ) {
+                        let secondary_lrc = choose_secondary_lrc(&raw_lrc, tlyric, romalrc);
+                        song_cand = Some(MatchedLyrics {
                             raw_lrc,
                             duration: song_dur,
                             provider: "netease".to_string(),
@@ -328,12 +365,30 @@ pub async fn search(
                             title_sim: t_sim,
                             artist_sim: a_sim.unwrap_or(0.0),
                             ..Default::default()
-                        }),
-                    );
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(cand) = song_cand {
+            if best_match
+                .as_ref()
+                .is_none_or(|cur| rank_cand(&cand) > rank_cand(cur))
+            {
+                let good_dur = target_dur
+                    .is_none_or(|td| matched_dur.is_none_or(|d| (d - td).abs() <= 8.0));
+                let decisive = cand.format == LyricFormat::Yrc
+                    && !cand.is_reference_fallback
+                    && cand.match_score >= 920.0
+                    && good_dur;
+                best_match = Some(cand);
+                if decisive {
+                    break;
                 }
             }
         }
     }
 
-    (true, None)
+    (true, best_match)
 }

@@ -19,6 +19,60 @@ pub struct KaraokeUtf16Cursor {
     pub partial: Option<(u32, u32, f32)>,
 }
 
+/// Caches DirectWrite `HitTestTextRange` rects for the completed `full_len` prefix so steady
+/// karaoke frames (while sweeping within a single word) skip redundant HitTestTextRange calls.
+#[derive(Default)]
+pub struct KaraokeHitCache {
+    key: Option<(u64, u32, u32, u32, u32, u32, u32)>,
+    text: String,
+    rects: Vec<DWRITE_HIT_TEST_METRICS>,
+}
+
+impl KaraokeHitCache {
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.text.clear();
+        self.rects.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn get_full_rects(
+        &mut self,
+        layout: &IDWriteTextLayout,
+        line_text: &str,
+        full_len: u32,
+        max_w: f32,
+        main_h: f32,
+        scale_q: u32,
+        origin_x: f32,
+        origin_y: f32,
+    ) -> &[DWRITE_HIT_TEST_METRICS] {
+        if full_len == 0 {
+            return &[];
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(line_text, &mut h);
+        let text_hash = std::hash::Hasher::finish(&h);
+        let key = (
+            text_hash,
+            full_len,
+            (max_w * 2.0).round().max(0.0) as u32,
+            (main_h * 2.0).round().max(0.0) as u32,
+            scale_q,
+            (origin_x * 4.0).round().max(0.0) as u32,
+            (origin_y * 4.0).round().max(0.0) as u32,
+        );
+        if self.key == Some(key) && self.text == line_text {
+            return &self.rects;
+        }
+        self.rects = hit_test_utf16_range(layout, 0, full_len, origin_x, origin_y);
+        self.key = Some(key);
+        self.text.clear();
+        self.text.push_str(line_text);
+        &self.rects
+    }
+}
+
 /// Maps current playback timestamp `t` onto exact UTF-16 character ranges inside `line.text`,
 /// so DirectWrite `HitTestTextRange` highlights wrapped multi-line lyrics line-by-line accurately!
 pub fn compute_karaoke_utf16_cursor(
@@ -53,7 +107,9 @@ pub fn compute_karaoke_utf16_cursor(
         };
     }
 
-    // Align each word bubble sequentially inside `line.text` to obtain exact UTF-16 ranges
+    // Align each word bubble sequentially inside `line.text` to obtain exact UTF-16 ranges,
+    // preferring word-boundary matches for Latin/alphanumeric words so short words like "a"/"in"
+    // never match mid-word inside a previous skipped token.
     let mut byte_cursor = 0usize;
     let mut u16_cursor = 0u32;
     let mut matched_any = false;
@@ -61,7 +117,7 @@ pub fn compute_karaoke_utf16_cursor(
 
     for w in slice {
         let found_rel = if byte_cursor < line.text.len() {
-            line.text[byte_cursor..].find(&w.text)
+            find_word_match(&line.text[byte_cursor..], &w.text)
         } else {
             None
         };
@@ -108,6 +164,58 @@ pub fn compute_karaoke_utf16_cursor(
     KaraokeUtf16Cursor {
         full_len: 0,
         partial: Some((0, total_u16, frac)),
+    }
+}
+
+fn find_word_match(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let needs_boundary = needle.chars().all(|c| c.is_ascii_alphanumeric());
+    if !needs_boundary {
+        return haystack.find(needle);
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(needle) {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        let right_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+        if left_ok && right_ok {
+            return Some(start);
+        }
+        pos = start + 1;
+    }
+    haystack.find(needle)
+}
+
+/// Computes exact clip rectangle for a partially-sung hit-test box, honoring RTL (`bidiLevel % 2 == 1`)
+/// and eliminating horizontal double-glow overlap seams with the preceding `full_len` rect.
+pub(crate) fn compute_partial_clip_rect(m: &DWRITE_HIT_TEST_METRICS, fill_w: f32) -> D2D_RECT_F {
+    let w = fill_w.clamp(0.0, m.width.max(0.0));
+    let is_rtl = (m.bidiLevel & 1) == 1;
+    if is_rtl {
+        D2D_RECT_F {
+            left: m.left + m.width - w,
+            top: m.top - 1.0,
+            right: m.left + m.width,
+            bottom: m.top + m.height + 1.0,
+        }
+    } else {
+        D2D_RECT_F {
+            left: m.left,
+            top: m.top - 1.0,
+            right: m.left + w,
+            bottom: m.top + m.height + 1.0,
+        }
     }
 }
 
@@ -182,6 +290,7 @@ pub unsafe fn draw_karaoke_stage(
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     text_cache: &mut TextLayoutCache,
+    hit_cache: &mut KaraokeHitCache,
     snap: &RenderSnapshot<'_>,
     dip_w: f32,
     top_bar_h: f32,
@@ -197,28 +306,44 @@ pub unsafe fn draw_karaoke_stage(
     }
 
     let accent_rgb = snap.cfg.effective_palette().accent_rgb;
+    let whisper_reserve =
+        if snap.cfg.show_track_header && !snap.track_title.is_empty() && snap.is_playing {
+            20.0
+        } else {
+            4.0
+        };
+    let usable_h = (stage_h - whisper_reserve).max(48.0);
+    let stage_clip = D2D_RECT_F {
+        left: 2.0,
+        top: top_bar_h,
+        right: (dip_w - 2.0).max(20.0),
+        bottom: top_bar_h + usable_h,
+    };
+    ctx.PushAxisAlignedClip(&stage_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-    if let Some(wait_sec) = instrumental_break_remaining(lines, snap.effective_time) {
+    if instrumental_break_remaining(lines, snap.effective_time).is_some() {
+        let phase_t = (snap.now_sec % (std::f64::consts::TAU * 100.0)) as f32;
         draw_breathing_dots(
             ctx,
             brush,
             dip_w * 0.5,
-            top_bar_h + stage_h * 0.5,
-            snap.now_sec as f32,
-            wait_sec,
+            top_bar_h + usable_h * 0.5,
+            phase_t,
             accent_rgb,
             master_alpha,
         );
+        ctx.PopAxisAlignedClip();
         return;
     }
 
     let Some(active_idx) = find_active_line_idx(lines, snap.effective_time) else {
+        ctx.PopAxisAlignedClip();
         return;
     };
     let line = &lines[active_idx];
     let max_w = (dip_w - 28.0).max(80.0);
-    let main_h = (stage_h * 0.44).clamp(36.0, 82.0);
-    let main_y = top_bar_h + stage_h * 0.22;
+    let main_h = (usable_h * 0.50).clamp(32.0, 86.0);
+    let main_y = top_bar_h + (usable_h * 0.14).max(4.0);
     let [ar, ag, ab] = accent_rgb;
 
     let cursor = compute_karaoke_utf16_cursor(line, snap.bubbles, snap.effective_time);
@@ -251,21 +376,25 @@ pub unsafe fn draw_karaoke_stage(
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         );
 
-        // 1. Fully sung prefix — each wrapped line receives its own exact bounding clip rect!
+        // 1. Fully sung prefix — cached exact non-overlapping bounding clip rect per line (zero seam bands!)
         if cursor.full_len > 0 {
-            let rects = hit_test_utf16_range(
+            let scale_q = (snap.cfg.bubble_scale * 100.0).round().max(0.0) as u32;
+            let rects = hit_cache.get_full_rects(
                 &cached.layout,
-                0,
+                &line.text,
                 cursor.full_len,
+                max_w,
+                main_h,
+                scale_q,
                 origin.x,
                 origin.y,
             );
             for m in rects {
                 let clip = D2D_RECT_F {
-                    left: m.left - 2.0,
-                    top: m.top - 2.0,
-                    right: m.left + m.width + 2.0,
-                    bottom: m.top + m.height + 2.0,
+                    left: m.left,
+                    top: m.top - 1.0,
+                    right: m.left + m.width,
+                    bottom: m.top + m.height + 1.0,
                 };
                 draw_sung_clipped(
                     ctx,
@@ -279,7 +408,7 @@ pub unsafe fn draw_karaoke_stage(
             }
         }
 
-        // 2. Currently singing word/segment — sweeps sequentially across its rect(s) by `frac`
+        // 2. Currently singing word/segment — sweeps sequentially (RTL-aware) across its rect(s) by `frac`
         if let Some((p_start, p_len, frac)) = cursor.partial {
             if p_len > 0 && frac > 0.001 {
                 let rects = hit_test_utf16_range(
@@ -296,12 +425,7 @@ pub unsafe fn draw_karaoke_stage(
                         break;
                     }
                     let fill_w = remaining.min(m.width.max(0.0));
-                    let clip = D2D_RECT_F {
-                        left: m.left - 2.0,
-                        top: m.top - 2.0,
-                        right: m.left + fill_w + 1.0,
-                        bottom: m.top + m.height + 2.0,
-                    };
+                    let clip = compute_partial_clip_rect(&m, fill_w);
                     draw_sung_clipped(
                         ctx,
                         brush,
@@ -319,7 +443,7 @@ pub unsafe fn draw_karaoke_stage(
 
     // Second row: bilingual translation if enabled & available, else subtle next-line preview
     let sub_y = main_y + main_h + 2.0;
-    let sub_h = (stage_h * 0.28).clamp(22.0, 44.0);
+    let sub_h = (top_bar_h + usable_h - sub_y).clamp(18.0, 44.0);
     if snap.cfg.show_translation {
         if let Some(ref sec) = line.secondary {
             draw_sub_line_cached(
@@ -333,6 +457,7 @@ pub unsafe fn draw_karaoke_stage(
                 sub_h,
                 rgba(ar, ag, ab, master_alpha * 0.90),
             );
+            ctx.PopAxisAlignedClip();
             return;
         }
     }
@@ -349,6 +474,7 @@ pub unsafe fn draw_karaoke_stage(
             rgba(0.90, 0.95, 1.0, master_alpha * 0.50),
         );
     }
+    ctx.PopAxisAlignedClip();
 }
 
 #[cfg(test)]
@@ -376,5 +502,33 @@ mod tests {
 
         let c_end = compute_karaoke_utf16_cursor(line, &synced.bubbles, 16.0);
         assert_eq!(c_end.full_len, line.text.encode_utf16().count() as u32);
+    }
+
+    #[test]
+    fn test_karaoke_rtl_clip_and_word_boundary_matching() {
+        // RTL (`bidiLevel = 1`) sweeps right-to-left from `m.left + m.width`
+        let rtl_m = DWRITE_HIT_TEST_METRICS {
+            left: 100.0,
+            top: 20.0,
+            width: 80.0,
+            height: 24.0,
+            bidiLevel: 1,
+            ..Default::default()
+        };
+        let rtl_clip = compute_partial_clip_rect(&rtl_m, 30.0);
+        assert!((rtl_clip.right - 180.0).abs() < 0.01);
+        assert!((rtl_clip.left - 150.0).abs() < 0.01);
+
+        // LTR (`bidiLevel = 0`) sweeps left-to-right with zero -2px seam overlap
+        let ltr_m = DWRITE_HIT_TEST_METRICS {
+            bidiLevel: 0,
+            ..rtl_m
+        };
+        let ltr_clip = compute_partial_clip_rect(&ltr_m, 30.0);
+        assert!((ltr_clip.left - 100.0).abs() < 0.01);
+        assert!((ltr_clip.right - 130.0).abs() < 0.01);
+
+        // Word-boundary matching: short word "a" does NOT falsely match inside "Wait"
+        assert_eq!(find_word_match("Wait, a star", "a"), Some(6));
     }
 }

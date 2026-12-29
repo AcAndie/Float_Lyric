@@ -77,7 +77,7 @@ pub struct PreparedKineticFrame {
     pub visible_positions: Vec<ActiveWordPos>,
     pub word_layouts: Vec<(usize, CachedLayout)>,
     pub active_word_idx: Option<usize>,
-    pub active_pos: Option<(u64, f32, f32)>,
+    pub has_active_word: bool,
     pub active_emphasis: f32,
     pub active_impact_flash: f32,
 }
@@ -145,6 +145,13 @@ impl KineticState {
         self.trail.clear();
         self.sparks.clear();
         self.ripples.clear();
+    }
+
+    pub fn clamp_orb_to_bounds(&mut self, dip_w: f32, dip_h: f32) {
+        self.orb_x = self.orb_x.clamp(8.0, (dip_w - 8.0).max(8.0));
+        self.orb_y = self.orb_y.clamp(8.0, (dip_h - 8.0).max(8.0));
+        self.slide_from_x = self.orb_x;
+        self.slide_from_y = self.orb_y;
     }
 
     pub fn has_active_particles(&self) -> bool {
@@ -512,21 +519,39 @@ impl KineticState {
         }
 
         let edge_pad = 8.0f32;
+        let max_word_w = (dip_w - edge_pad * 2.0).max(24.0);
         let clamp_x = |x: f32, half_w: f32| -> f32 {
             let lo = (half_w + edge_pad).min(dip_w * 0.5);
             let hi = (dip_w - half_w - edge_pad).max(lo);
             x.clamp(lo, hi)
+        };
+        let rotated_half_extents = |w: f32, h: f32, scale: f32, rot_deg: f32| -> (f32, f32) {
+            let rad = rot_deg.to_radians().abs();
+            let (s, c) = rad.sin_cos();
+            let hw = (w * c + h * s) * scale * 0.5;
+            let hh = (w * s + h * c) * scale * 0.5;
+            (hw, hh)
         };
 
         // Deterministic chronological order: oldest (highest y) first -> newest (lowest y) last
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (positions[i].word_idx, positions[i].id));
 
-        // 1. Clamp every word strictly inside canvas, reserving width for post-hit bloom
-        //    so blooming words expand symmetrically in place without hitting borders!
+        // 1. Fit oversized single words inside canvas width and clamp every word inside borders,
+        //    reserving width for post-hit bloom so blooming words expand cleanly without clipping!
         for &i in &order {
+            if sizes[i].0 > 1.0 {
+                let fit_max_scale = max_word_w / sizes[i].0;
+                if positions[i].scale > fit_max_scale {
+                    positions[i].scale = fit_max_scale.max(0.45);
+                }
+                if positions[i].reserve_scale > fit_max_scale {
+                    positions[i].reserve_scale = fit_max_scale.max(0.45);
+                }
+            }
             let eff_scale = positions[i].scale.max(positions[i].reserve_scale);
-            let half_w = sizes[i].0 * eff_scale * 0.5;
+            let (half_w, _) =
+                rotated_half_extents(sizes[i].0, sizes[i].1, eff_scale, positions[i].rot_deg);
             positions[i].x = clamp_x(positions[i].x, half_w);
         }
 
@@ -535,14 +560,34 @@ impl KineticState {
             for a in 0..n {
                 let i = order[a];
                 for &j in &order[(a + 1)..n] {
-                    let hh_i = sizes[i].1 * positions[i].scale * 0.5;
-                    let hh_j = sizes[j].1 * positions[j].scale * 0.5;
+                    let (_, hh_i) = rotated_half_extents(
+                        sizes[i].0,
+                        sizes[i].1,
+                        positions[i].scale,
+                        positions[i].rot_deg,
+                    );
+                    let (_, hh_j) = rotated_half_extents(
+                        sizes[j].0,
+                        sizes[j].1,
+                        positions[j].scale,
+                        positions[j].rot_deg,
+                    );
                     if (positions[i].y - positions[j].y).abs() >= hh_i + hh_j + 4.0 {
                         continue;
                     }
 
-                    let hw_i = sizes[i].0 * positions[i].scale * 0.5;
-                    let hw_j = sizes[j].0 * positions[j].scale * 0.5;
+                    let (hw_i, _) = rotated_half_extents(
+                        sizes[i].0,
+                        sizes[i].1,
+                        positions[i].scale.max(positions[i].reserve_scale),
+                        positions[i].rot_deg,
+                    );
+                    let (hw_j, _) = rotated_half_extents(
+                        sizes[j].0,
+                        sizes[j].1,
+                        positions[j].scale.max(positions[j].reserve_scale),
+                        positions[j].rot_deg,
+                    );
                     let min_dx = hw_i + hw_j + 10.0;
                     let dx = positions[j].x - positions[i].x;
                     let abs_dx = dx.abs();
@@ -592,46 +637,55 @@ impl KineticState {
         }
 
         // 3. Upward-only chronological vertical separation ONLY for pairs that remain
-        //    horizontally blocked (saturated dense row). Older words glide UPWARD toward exit,
-        //    and newer words are NEVER shoved downward — guaranteeing strictly monotonic upward motion!
-        for _ in 0..4 {
-            for a in (0..n).rev() {
-                let i = order[a]; // chronologically older (higher on screen)
-                for &j in &order[(a + 1)..n] {
-                    // chronologically newer (lower on screen)
-                    let hw_i = sizes[i].0 * positions[i].scale * 0.5;
-                    let hw_j = sizes[j].0 * positions[j].scale * 0.5;
-                    if (positions[j].x - positions[i].x).abs() >= hw_i + hw_j + 6.0 {
-                        continue;
-                    }
-                    let hh_i = sizes[i].1 * positions[i].scale * 0.5;
-                    let hh_j = sizes[j].1 * positions[j].scale * 0.5;
-                    let min_dy = hh_i + hh_j + 4.0;
-                    let cur_dy = positions[j].y - positions[i].y;
-                    if cur_dy < min_dy {
-                        let needed = min_dy - cur_dy;
-                        positions[i].y -= needed;
-                    }
+        //    horizontally blocked (saturated dense row). A single reverse pass from newest
+        //    to oldest settles all pairs globally because `x` is fixed and `y[i]` only moves up.
+        for a in (0..n).rev() {
+            let i = order[a]; // chronologically older (higher on screen)
+            for &j in &order[(a + 1)..n] {
+                // chronologically newer (lower on screen)
+                let (hw_i, hh_i) = rotated_half_extents(
+                    sizes[i].0,
+                    sizes[i].1,
+                    positions[i].scale,
+                    positions[i].rot_deg,
+                );
+                let (hw_j, hh_j) = rotated_half_extents(
+                    sizes[j].0,
+                    sizes[j].1,
+                    positions[j].scale,
+                    positions[j].rot_deg,
+                );
+                if (positions[j].x - positions[i].x).abs() >= hw_i + hw_j + 6.0 {
+                    continue;
+                }
+                let min_dy = hh_i + hh_j + 4.0;
+                let cur_dy = positions[j].y - positions[i].y;
+                if cur_dy < min_dy {
+                    let needed = min_dy - cur_dy;
+                    positions[i].y -= needed;
                 }
             }
         }
 
-        // 4. Soft spatial opacity envelope near outer top/bottom edges so displaced words
-        //    fade cleanly rather than hard-clipping or crowding at the window boundary.
+        // 4. Soft spatial opacity envelope using glyph top/bottom edges (`pos.y ± hh`) so displaced
+        //    words fade cleanly before touching the window boundary or bilingual strip.
         let top_fade_start = top_bar_h - 4.0;
         let top_fade_end = top_bar_h + (stage_h * 0.14).clamp(14.0, 32.0);
         let bot_fade_end = top_bar_h + stage_h + 10.0;
         let bot_fade_start = top_bar_h + stage_h - (stage_h * 0.09).clamp(10.0, 22.0);
 
-        for pos in positions.iter_mut().take(n) {
-            let top_env = if pos.y < top_fade_end {
-                ((pos.y - top_fade_start) / (top_fade_end - top_fade_start).max(1.0))
+        for (idx, pos) in positions.iter_mut().enumerate().take(n) {
+            let (_, hh) = rotated_half_extents(sizes[idx].0, sizes[idx].1, pos.scale, pos.rot_deg);
+            let top_edge = pos.y - hh;
+            let bot_edge = pos.y + hh;
+            let top_env = if top_edge < top_fade_end {
+                ((top_edge - top_fade_start) / (top_fade_end - top_fade_start).max(1.0))
                     .clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let bot_env = if pos.y > bot_fade_start {
-                ((bot_fade_end - pos.y) / (bot_fade_end - bot_fade_start).max(1.0))
+            let bot_env = if bot_edge > bot_fade_start {
+                ((bot_fade_end - bot_edge) / (bot_fade_end - bot_fade_start).max(1.0))
                     .clamp(0.0, 1.0)
             } else {
                 1.0
@@ -722,6 +776,13 @@ impl KineticState {
         self.last_ref_time = Some(ref_time);
         if timeline_jumped {
             self.word_motions.clear();
+            self.word_impacts.clear();
+            self.trail.clear();
+            self.ripples.clear();
+            self.sparks.clear();
+            self.last_active_id = 0;
+            self.slide_progress = 1.0;
+            self.impact_triggered_for_active = true;
         }
 
         let target_cadence = Self::estimate_target_cadence(list, snap.is_live_wall_mode, ref_time);
@@ -846,13 +907,17 @@ impl KineticState {
                     .insert(w.id, WordImpact { hit_age: 0.0 });
                 just_impacted_active = true;
             }
+        } else if self.slide_progress < 1.0 {
+            // Settle in-flight orb progress even when paused/stopped/instrumental so
+            // `has_active_particles()` finishes cleanly and VSyncPacer returns to 0% CPU.
+            self.slide_progress =
+                (self.slide_progress + dt / self.orb_flight_dur.max(0.02)).min(1.0);
         }
 
         // Integrate per-word vertical progress `p` strictly forward (`p += v(p) * dt_flow > 0`)!
         let bottom_y = top_bar_h + stage_h + 12.0;
         let span_y = (stage_h + 16.0).max(1.0);
         let mut visible_positions: Vec<ActiveWordPos> = Vec::with_capacity(candidate_indices.len());
-        let mut prev_dx_map: Vec<f32> = Vec::with_capacity(candidate_indices.len());
 
         for &(idx, rel_t) in &candidate_indices {
             let w = &list[idx];
@@ -892,10 +957,9 @@ impl KineticState {
             if let Some(mut pos) = Self::build_word_pos_from_p(
                 w, idx, p_now, is_active, hit_age, dip_w, top_bar_h, stage_h,
             ) {
-                // Start from gently decayed previous X offset for smooth horizontal flow
+                // Start from gently decayed previous X offset for smooth relaxation when neighbors clear
                 let seeded_dx = prev_dx * (-dt * 2.2).exp();
                 pos.x += seeded_dx;
-                prev_dx_map.push(prev_dx);
                 visible_positions.push(pos);
             }
         }
@@ -916,24 +980,20 @@ impl KineticState {
             }
         }
 
-        // Resolve 2D overlaps (horizontal first + upward-only chronological vertical fallback)
+        // Resolve 2D overlaps LAST (horizontal first + upward-only vertical fallback) so no post-lerp
+        // pulls separated words back on top of each other!
         Self::resolve_overlaps_2d(&mut visible_positions, &sizes, dip_w, top_bar_h, stage_h);
 
-        // Smooth horizontal correction & persist strictly monotonic upward `p` back into `word_motions`
-        let x_lerp = (dt * 11.0).min(1.0);
+        // Persist strictly monotonic upward `p` and resolved horizontal offset `dx` back into `word_motions`
         let mut live_ids: HashSet<u64> = HashSet::with_capacity(visible_positions.len() + 1);
-        for (vi, pos) in visible_positions.iter_mut().enumerate() {
+        for pos in visible_positions.iter_mut() {
             live_ids.insert(pos.id);
-            let target_dx = pos.x - pos.base_x;
-            let prev_dx = prev_dx_map[vi];
-            let smooth_dx = prev_dx + (target_dx - prev_dx) * x_lerp;
-            pos.x = pos.base_x + smooth_dx;
-
+            let resolved_dx = pos.x - pos.base_x;
             let resolved_p = (bottom_y - pos.y) / span_y;
             if let Some(m) = self.word_motions.get_mut(&pos.id) {
                 // Upward-only monotonic clamp: NEVER let any word slip downward!
                 m.p = m.p.max(resolved_p);
-                m.dx = smooth_dx;
+                m.dx = resolved_dx;
                 pos.y = bottom_y - m.p * span_y;
             }
         }
@@ -988,11 +1048,17 @@ impl KineticState {
             }
 
             if snap.is_playing && active_pos.is_some() {
-                self.trail.push(TrailPoint {
-                    x: self.orb_x,
-                    y: self.orb_y,
-                    age: 0.0,
-                });
+                let should_push = self
+                    .trail
+                    .last()
+                    .is_none_or(|last| last.age >= 0.012);
+                if should_push {
+                    self.trail.push(TrailPoint {
+                        x: self.orb_x,
+                        y: self.orb_y,
+                        age: 0.0,
+                    });
+                }
             }
         } else {
             self.trail.clear();
@@ -1004,8 +1070,8 @@ impl KineticState {
             tp.age += dt;
             tp.age <= 0.26
         });
-        if self.trail.len() > 18 {
-            let excess = self.trail.len() - 18;
+        if self.trail.len() > 24 {
+            let excess = self.trail.len() - 24;
             self.trail.drain(0..excess);
         }
 
@@ -1015,10 +1081,11 @@ impl KineticState {
             r.alpha > 0.01
         });
 
+        let spark_drag = 0.94_f32.powf(dt * 60.0);
         self.sparks.retain_mut(|sp| {
             sp.life += dt;
-            sp.vx *= 0.94;
-            sp.vy *= 0.94;
+            sp.vx *= spark_drag;
+            sp.vy *= spark_drag;
             sp.x += sp.vx * dt;
             sp.y += sp.vy * dt;
             sp.life < sp.max_life
@@ -1045,7 +1112,7 @@ impl KineticState {
             visible_positions,
             word_layouts,
             active_word_idx,
-            active_pos,
+            has_active_word: active_pos.is_some(),
             active_emphasis,
             active_impact_flash,
         }
@@ -1157,7 +1224,7 @@ impl KineticState {
             }
 
             // Radiant light orb: crisp flying pearl that flares & absorbs into the word on impact!
-            if prepared.active_pos.is_some() {
+            if prepared.has_active_word {
                 let pulse = 1.0 + ((snap.now_sec as f32) * 4.2).sin() * 0.05;
                 let em_boost =
                     ((prepared.active_emphasis - 0.85) / 0.53).clamp(0.0, 1.0);
@@ -1539,5 +1606,145 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_kinetic_paused_without_active_word_settles_particles() {
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+        };
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory")
+        };
+        let mut cache = TextLayoutCache::new(dwrite).expect("TextLayoutCache::new");
+        let cfg = crate::config::AppConfig::default();
+        let mut ks = KineticState::new(195.0, 117.5);
+        // Simulate pausing mid-flight with no active word (e.g., stopped or instrumental gap)
+        ks.last_active_id = 42;
+        ks.slide_progress = 0.25;
+        ks.orb_flight_dur = 0.12;
+        ks.impact_triggered_for_active = false;
+
+        let snap = RenderSnapshot {
+            bubbles: &[],
+            lines: &[],
+            is_live_wall_mode: false,
+            track_title: "",
+            track_artist: "",
+            source_badge: "",
+            status_hint: "",
+            toast_text: "",
+            effective_time: 10.0,
+            now_sec: 10.0,
+            dt: 0.016,
+            is_playing: false,
+            paused_fade_alpha: 1.0,
+            paused_fade_target: 1.0,
+            hover_dim_alpha: 1.0,
+            hover_dim_target: 1.0,
+            cfg: &cfg,
+        };
+        for _ in 0..40 {
+            let _ = ks.prepare(&snap, &mut cache, 390.0, 0.0, 235.0, 1.0, 0.016);
+        }
+        assert!(
+            !ks.has_active_particles(),
+            "KineticState spun forever while paused with no active word (slide_progress={})",
+            ks.slide_progress
+        );
+    }
+
+    #[test]
+    fn test_kinetic_prepare_zero_overlap_after_smoothing_and_seek_clears_fx() {
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+        };
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory")
+        };
+        let mut cache = TextLayoutCache::new(dwrite).expect("TextLayoutCache::new");
+        let cfg = crate::config::AppConfig::default();
+        let mut ks = KineticState::new(195.0, 117.5);
+
+        // Two wide words at identical timestamps and identical flow_x (guaranteed horizontal collision!)
+        let bubbles = vec![
+            LyricWordBubble {
+                id: 1,
+                text: "Midnight".to_string(),
+                start_time: 10.0,
+                end_time: 11.0,
+                spawn_wall_sec: None,
+                line_index: 0,
+                flow_x: 0.50,
+                seed: crate::lrc::LaunchSeed {
+                    fan_dir: 0.0,
+                    tilt_deg: 0.0,
+                },
+                emphasis: 1.0,
+            },
+            LyricWordBubble {
+                id: 2,
+                text: "Starlight".to_string(),
+                start_time: 10.0,
+                end_time: 11.0,
+                spawn_wall_sec: None,
+                line_index: 0,
+                flow_x: 0.50,
+                seed: crate::lrc::LaunchSeed {
+                    fan_dir: 0.0,
+                    tilt_deg: 0.0,
+                },
+                emphasis: 1.0,
+            },
+        ];
+
+        let snap = RenderSnapshot {
+            bubbles: &bubbles,
+            lines: &[],
+            is_live_wall_mode: false,
+            track_title: "",
+            track_artist: "",
+            source_badge: "",
+            status_hint: "",
+            toast_text: "",
+            effective_time: 10.2,
+            now_sec: 10.2,
+            dt: 0.016,
+            is_playing: true,
+            paused_fade_alpha: 1.0,
+            paused_fade_target: 1.0,
+            hover_dim_alpha: 1.0,
+            hover_dim_target: 1.0,
+            cfg: &cfg,
+        };
+
+        let prep = ks.prepare(&snap, &mut cache, 390.0, 0.0, 235.0, 1.0, 0.016);
+        assert_eq!(prep.visible_positions.len(), 2);
+        let p0 = &prep.visible_positions[0];
+        let p1 = &prep.visible_positions[1];
+        let (_, l0) = &prep.word_layouts[0];
+        let (_, l1) = &prep.word_layouts[1];
+        let overlap_x = (p0.x - p1.x).abs() < (l0.width * p0.scale + l1.width * p1.scale) * 0.5;
+        let overlap_y = (p0.y - p1.y).abs() < (l0.height * p0.scale + l1.height * p1.scale) * 0.5;
+        assert!(
+            !(overlap_x && overlap_y),
+            "Post-solver x_lerp undid 2D separation! p0=({:.1},{:.1}) p1=({:.1},{:.1})",
+            p0.x,
+            p0.y,
+            p1.x,
+            p1.y
+        );
+
+        // Seeking +25s MUST clear stale FX particles & trail
+        ks.trail.push(TrailPoint { x: 10.0, y: 10.0, age: 0.0 });
+        ks.ripples.push(BurstRipple { x: 10.0, y: 10.0, radius: 5.0, max_radius: 20.0, alpha: 0.5 });
+        let snap_seek = RenderSnapshot {
+            effective_time: 35.0,
+            now_sec: 35.0,
+            ..snap
+        };
+        let _ = ks.prepare(&snap_seek, &mut cache, 390.0, 0.0, 235.0, 1.0, 0.016);
+        assert!(ks.trail.is_empty(), "Timeline seek left stale orb trail!");
+        assert!(ks.ripples.is_empty(), "Timeline seek left stale ripples!");
     }
 }

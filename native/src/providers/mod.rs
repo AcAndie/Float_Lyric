@@ -61,17 +61,16 @@ pub struct SearchPlan {
     pub base_hyps: Vec<(String, String)>,
     /// Version-preserving hypotheses (e.g. `"Cắt Đôi Nỗi Sầu Vinahouse Remix"`) tried FIRST for remixes
     pub remix_hyps: Vec<(String, String)>,
-    #[allow(dead_code)]
     pub query_tags: HashSet<&'static str>,
-    #[allow(dead_code)]
     pub version_kind: VersionKind,
 }
 
-const LINEAR_TEMPO_TAGS: &[&str] = &["speed up", "sped up", "nightcore", "slowed", "reverb", "pitched"];
+const LINEAR_TEMPO_TAGS: &[&str] = &["speed up", "nightcore", "slowed", "reverb", "pitched"];
+const LINEAR_TEMPO_MODIFIERS: &[&str] = &["version", "edit"];
 
 const UNAMBIGUOUS_PHRASE_TAGS: &[(&str, &str)] = &[
     (" speed up ", "speed up"),
-    (" sped up ", "sped up"),
+    (" sped up ", "speed up"),
     (" lo fi ", "lofi"),
     (" lofi ver ", "lofi"),
     (" piano version ", "piano version"),
@@ -105,7 +104,7 @@ const UNAMBIGUOUS_WORD_TAGS: &[(&str, &str)] = &[
     ("reverb", "reverb"),
     ("pitched", "pitched"),
     ("speedup", "speed up"),
-    ("spedup", "sped up"),
+    ("spedup", "speed up"),
     ("lofi", "lofi"),
     ("karaoke", "karaoke"),
     ("instrumental", "instrumental"),
@@ -113,13 +112,12 @@ const UNAMBIGUOUS_WORD_TAGS: &[(&str, &str)] = &[
     ("bootleg", "bootleg"),
     ("8d", "8d"),
     ("edm", "edm"),
-    ("dj", "dj"),
     ("cukak", "remix"),
     ("orinn", "remix"),
 ];
 
 /// Tokens that indicate an alternate version ONLY inside brackets `(...)`/`[...]` or after `-`/`|`,
-/// preventing false positives on ordinary song titles like "Live Forever", "Discover", "Our House".
+/// preventing false positives on ordinary song titles/artists like "Live Forever", "DJ Snake", "Our House".
 const CONTEXTUAL_WORD_TAGS: &[(&str, &str)] = &[
     ("live", "live"),
     ("cover", "cover"),
@@ -134,9 +132,22 @@ const CONTEXTUAL_WORD_TAGS: &[(&str, &str)] = &[
     ("version", "version"),
 ];
 
+#[inline]
+pub(crate) fn is_definitive_http_miss(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::NOT_FOUND
+}
+
 pub fn strip_vietnamese_diacritics(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        // Drop NFD Unicode combining diacritical marks (e.g. `e` + U+0302 + U+0323 -> `e`, `o` + U+031B -> `o`)
+        let code = ch as u32;
+        if (0x0300..=0x036F).contains(&code)
+            || (0x1AB0..=0x1AFF).contains(&code)
+            || (0x1DC0..=0x1DFF).contains(&code)
+        {
+            continue;
+        }
         let mapped = match ch {
             'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ'
             | 'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ' | 'Ặ' | 'Ẳ' | 'Ẵ'
@@ -349,11 +360,113 @@ fn normalized_word_pad(s: &str) -> (Vec<String>, String) {
     (words, padded)
 }
 
+const KNOWN_DJ_ARTISTS: &[&str] = &[
+    "dj snake",
+    "dj khaled",
+    "dj mustard",
+    "dj premier",
+    "dj shadow",
+    "dj tiesto",
+    "dj tiësto",
+    "dj okawari",
+    "dj soda",
+    "dj mie",
+    "dj jazzy jeff",
+    "dj drama",
+    "dj fresh",
+    "dj cassidy",
+    "dj quik",
+    "dj paul",
+    "dj koo",
+];
+
+fn strip_known_dj_artists(s: &str) -> String {
+    let mut out = s.to_string();
+    loop {
+        let lower = out.to_lowercase();
+        let mut found: Option<(usize, usize)> = None;
+        for &artist in KNOWN_DJ_ARTISTS {
+            if let Some(pos) = lower.find(artist) {
+                let end = pos + artist.len();
+                let left_ok = pos == 0
+                    || !lower[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric);
+                let right_ok = end == lower.len()
+                    || !lower[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric);
+                if left_ok && right_ok {
+                    found = Some((pos, end));
+                    break;
+                }
+            }
+        }
+        let Some((pos, end)) = found else {
+            break;
+        };
+        // Only splice cleanly if byte indices lie on valid char boundaries in `out`
+        if out.is_char_boundary(pos) && out.is_char_boundary(end) {
+            out.replace_range(pos..end, " ");
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Checks if an unbracketed 2nd dash segment is clearly a version suffix (e.g. `Live`, `Cover`,
+/// `Club Mix`, `Acoustic Ver`) rather than a standard Western song title (`Live Forever`, `In Da Club`, `My House`).
+fn is_short_version_dash_suffix(seg: &str) -> bool {
+    let (cwords, _) = normalized_word_pad(seg);
+    if cwords.is_empty() || cwords.len() > 3 {
+        return false;
+    }
+    let is_ver_word = |w: &str| -> bool {
+        CONTEXTUAL_WORD_TAGS.iter().any(|&(tok, _)| tok == w)
+            || UNAMBIGUOUS_WORD_TAGS.iter().any(|&(tok, _)| tok == w)
+            || matches!(
+                w,
+                "acoustic"
+                    | "instrumental"
+                    | "karaoke"
+                    | "radio"
+                    | "original"
+                    | "official"
+                    | "audio"
+                    | "video"
+                    | "mv"
+                    | "session"
+                    | "unplugged"
+                    | "piano"
+                    | "guitar"
+                    | "dance"
+                    | "bass"
+                    | "deep"
+                    | "future"
+                    | "tech"
+                    | "tropical"
+                    | "viet"
+                    | "vn"
+                    | "nhac"
+                    | "tre"
+                    | "dj"
+            )
+    };
+    let has_ctx_tag = cwords
+        .iter()
+        .any(|w| CONTEXTUAL_WORD_TAGS.iter().any(|&(tok, _)| tok == w));
+    has_ctx_tag && cwords.iter().all(|w| is_ver_word(w))
+}
+
 /// Word-boundary & context-aware version tag detector covering Remix, Vinahouse, EDM,
 /// Speed Up, Slowed + Reverb, Nightcore, Mashup, Nonstop, Live, Acoustic, Cover, and Lofi.
 pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
     let mut tags = HashSet::new();
-    let (words, padded) = normalized_word_pad(s);
+    let cleaned_dj = strip_known_dj_artists(s);
+    let (words, padded) = normalized_word_pad(&cleaned_dj);
     if words.is_empty() {
         return tags;
     }
@@ -372,11 +485,34 @@ pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
         }
     }
 
-    // Contextual tags inside `(...)`, `[...]`, `【...】`, `「...」`, or after `|` / `｜` / ` - `
-    let mut ctx_parts = extract_bracket_segments(s);
-    for sep in [" | ", " ｜ ", " - ", " – ", " — "] {
-        if let Some((_, tail)) = s.split_once(sep) {
+    // Contextual tags inside `(...)`, `[...]`, `【...】`, `「...」` (known DJ artists already stripped!)
+    let bracket_parts = extract_bracket_segments(&cleaned_dj);
+    for part in &bracket_parts {
+        let (cwords, _) = normalized_word_pad(part);
+        for w in &cwords {
+            if w == "dj" {
+                tags.insert("dj");
+            }
+        }
+    }
+    let mut ctx_parts = bracket_parts;
+    // Pipe suffixes (`Song | Acoustic Live`) remain contextual
+    for sep in [" | ", " ｜ "] {
+        if let Some((_, tail)) = cleaned_dj.split_once(sep) {
             ctx_parts.push(tail.to_string());
+        }
+    }
+    // Dash suffixes: do NOT treat the 2nd segment of `Artist - Title` (e.g. `Oasis - Live Forever`,
+    // `50 Cent - In Da Club`, `Flo Rida - My House`, `P!nk - Cover Me In Sunshine`) as remix context!
+    // Only inspect 3rd+ dash segments (`Artist - Title - Acoustic Version`) or pure short version suffixes.
+    for sep in [" - ", " – ", " — "] {
+        if cleaned_dj.contains(sep) {
+            let parts: Vec<&str> = cleaned_dj.split(sep).collect();
+            for (idx, part) in parts.iter().enumerate().skip(1) {
+                if idx >= 2 || is_short_version_dash_suffix(part) {
+                    ctx_parts.push((*part).to_string());
+                }
+            }
         }
     }
     for part in ctx_parts {
@@ -402,7 +538,12 @@ pub fn classify_version_kind(tags: &HashSet<&'static str>) -> VersionKind {
     if tags.is_empty() {
         return VersionKind::Original;
     }
-    if tags.iter().all(|t| LINEAR_TEMPO_TAGS.contains(t)) {
+    let has_linear = tags.iter().any(|t| LINEAR_TEMPO_TAGS.contains(t));
+    if has_linear
+        && tags
+            .iter()
+            .all(|t| LINEAR_TEMPO_TAGS.contains(t) || LINEAR_TEMPO_MODIFIERS.contains(t))
+    {
         VersionKind::LinearTempoShift
     } else {
         VersionKind::StructuralRemix
@@ -671,6 +812,13 @@ pub fn clean_single_text(raw: &str) -> String {
         }
     }
 
+    // Strip trailing lyric quote subtitles common on V-Pop / Lofi uploads (e.g. `Đạt Long Vinh ~ Anh xin mời em...`)
+    if let Some(pos) = s.find(" ~ ") {
+        if pos >= 2 {
+            s.truncate(pos);
+        }
+    }
+
     for ft in [" feat.", " feat ", " ft.", " ft ", " prod.", " prod "] {
         if let Some(pos) = find_ascii_case_insensitive(&s, ft, false) {
             s.truncate(pos);
@@ -861,15 +1009,34 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
             !c.is_empty() && !metadata::is_pure_noise_segment(&c)
         })
         .collect();
+    // Strip trailing re-up / Lofi channel collab suffix (`Về Quê Ngoại x Bolero Lofi` -> `Về Quê Ngoại`)
+    let strip_reup_collab = |seg: &str| -> String {
+        for sep in [" x ", " X "] {
+            if let Some((lhs, rhs)) = seg.split_once(sep) {
+                let l = lhs.trim();
+                let r = rhs.trim();
+                let rhs_is_channel = !clean_channel.is_empty()
+                    && token_similarity(&clean_channel, r) >= 0.45;
+                if l.chars().count() >= 2 && (rhs_is_channel || is_likely_reup_channel(r)) {
+                    return l.to_string();
+                }
+            }
+        }
+        seg.to_string()
+    };
+
     let meaningful_pipes: Vec<String> = raw_meaningful_pipes
         .iter()
-        .map(|p| clean_single_text(p))
+        .map(|p| strip_reup_collab(&clean_single_text(p)))
+        .filter(|p| !p.is_empty() && !metadata::is_pure_noise_segment(p))
         .collect();
 
     // If a bilingual Vietsub pipe contains a native CJK/Kana/Hangul segment AFTER a Latin/Vietnamese
     // segment (e.g. `Biển, Đảo Và Em - Mã Dã | 马也_Crabbit - 海屿你`), prioritize the native segment FIRST!
     if raw_meaningful_pipes.len() >= 2
-        && !metadata::has_cjk_or_kana_or_hangul(&meaningful_pipes[0])
+        && meaningful_pipes
+            .first()
+            .is_some_and(|first| !metadata::has_cjk_or_kana_or_hangul(first))
     {
         if let Some(&native_raw) = raw_meaningful_pipes
             .iter()
@@ -1056,7 +1223,6 @@ fn extract_remix_descriptor(raw_title: &str, query_tags: &HashSet<&'static str>)
         "vinahouse",
         "remix",
         "speed up",
-        "sped up",
         "slowed",
         "nightcore",
         "lofi",
@@ -1157,4 +1323,45 @@ pub fn track_offset_key(sig: &str, duration: f64) -> String {
 
 pub fn track_cache_key(sig: &str, duration: f64, pcfg: ProviderConfig) -> String {
     format!("v3|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
+}
+
+#[cfg(test)]
+mod p0_tests {
+    use super::*;
+
+    #[test]
+    fn test_pipe_reup_collab_noise_does_not_panic() {
+        let hyps = generate_query_hypotheses("Official x Bolero Lofi | Hot x Bolero Lofi", "");
+        assert!(hyps.len() <= 5);
+        let hyps2 = generate_query_hypotheses("MV x 7clouds | 2026 x 7clouds", "");
+        assert!(hyps2.len() <= 5);
+    }
+
+    #[test]
+    fn test_remix_classifier_bracketed_dj_snake_and_normal_artist_title() {
+        // Bracketed famous DJ artists MUST NOT be tagged as Remix
+        assert!(detect_version_tags("Lean On (feat. MØ & DJ Snake)").is_empty());
+        assert!(detect_version_tags("I'm the One (feat. DJ Khaled, Justin Bieber)").is_empty());
+        assert!(detect_version_tags("Wild Thoughts [feat. Rihanna & DJ Khaled]").is_empty());
+
+        // Standard Western `Artist - Title` tracks containing contextual words MUST NOT be tagged as Remix
+        assert!(detect_version_tags("Oasis - Live Forever").is_empty());
+        assert!(detect_version_tags("50 Cent - In Da Club").is_empty());
+        assert!(detect_version_tags("Flo Rida - My House").is_empty());
+        assert!(detect_version_tags("P!nk - Cover Me In Sunshine").is_empty());
+        assert!(detect_version_tags("Swedish House Mafia - Don't You Worry Child").is_empty());
+
+        // True remixes / live / cover versions MUST still be detected
+        assert!(detect_version_tags("Oasis - Live Forever (Live at Knebworth)").contains("live"));
+        assert!(detect_version_tags("Lạc Trôi - Sơn Tùng M-TP - Acoustic Version").contains("acoustic"));
+        assert!(detect_version_tags("Cắt Đôi Nỗi Sầu (DJ Thai Hoang Remix)").contains("remix"));
+        assert!(detect_version_tags("Cắt Đôi Nỗi Sầu (DJ Thai Hoang)").contains("dj"));
+    }
+
+    #[test]
+    fn test_strip_vietnamese_diacritics_handles_nfd_combining_marks() {
+        // NFD decomposed "Việt Nam Trời Đêm"
+        let nfd = "Vie\u{0302}\u{0323}t Nam Tro\u{031B}\u{0300}i \u{0110}e\u{0302}m";
+        assert_eq!(strip_vietnamese_diacritics(nfd), "viet nam troi dem");
+    }
 }

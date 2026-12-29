@@ -1,18 +1,25 @@
 use crate::clock::LyricTimeMap;
+use crate::logger;
 use crate::providers::track_offset_key;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 const MAX_TRACK_OFFSETS: usize = 500;
 const MAX_QUERY_OVERRIDES: usize = 300;
+const DPAPI_PREFIX: &str = "dpapi:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +28,35 @@ pub enum AiProvider {
     Disabled,
     Gemini,
     OpenAiCompatible,
+}
+
+fn lru_upsert<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut Vec<String>,
+    key: String,
+    val: V,
+    max_len: usize,
+) {
+    order.retain(|k| k != &key);
+    map.insert(key.clone(), val);
+    order.push(key);
+    while map.len() > max_len {
+        if let Some(oldest) = order.first().cloned() {
+            order.remove(0);
+            map.remove(&oldest);
+        } else if let Some(first_k) = map.keys().next().cloned() {
+            map.remove(&first_k);
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn default_true() -> bool {
@@ -36,7 +72,7 @@ pub struct AiConfig {
     pub base_url: String,
     #[serde(default = "default_true")]
     pub auto_verify: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub send_images: bool,
 }
 
@@ -48,16 +84,39 @@ impl Default for AiConfig {
             model: "gemini-2.5-flash-lite".to_string(),
             base_url: "https://api.openai.com/v1".to_string(),
             auto_verify: true,
-            send_images: true,
+            send_images: false,
         }
     }
 }
 
 pub fn is_local_ai_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://[::1]")
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    if parsed.port_or_known_default() == Some(crate::bridge_http::BRIDGE_PORT) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    )
 }
 
 impl AiConfig {
@@ -191,6 +250,9 @@ pub struct AppConfig {
     pub enable_kugou: bool,
     /// Automatically verify & align lyric timestamps using YouTube CC / Auto-ASR & multi-source consensus
     pub auto_sync_with_cc: bool,
+    /// Silently check GitHub Releases 4 seconds after startup (user can disable for offline/privacy)
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub theme: ThemeId,
     /// Optional custom hex accent color (`#rrggbb`) overriding `theme` when set
     pub custom_accent_color: Option<String>,
@@ -217,8 +279,8 @@ pub struct AppConfig {
     /// When AI is configured & ready, proactively verify new tracks upfront (AI-First) instead of rescue-only
     #[serde(default = "default_true")]
     pub ai_auto_verify: bool,
-    /// Send compressed YouTube thumbnail & live video frame to Multimodal Vision AI to OCR on-screen titles
-    #[serde(default = "default_true")]
+    /// Send compressed YouTube thumbnail & live video frame to Multimodal Vision AI to OCR on-screen titles (opt-in)
+    #[serde(default)]
     pub ai_send_images: bool,
     /// Persistent user-corrected `(title, artist)` query overrides keyed by raw track/video key
     pub track_query_overrides: HashMap<String, (String, String)>,
@@ -249,6 +311,7 @@ impl Default for AppConfig {
             enable_qqmusic: true,
             enable_kugou: true,
             auto_sync_with_cc: true,
+            auto_check_updates: true,
             theme: ThemeId::AuroraClassic,
             custom_accent_color: None,
             bubble_scale: 1.0,
@@ -267,7 +330,7 @@ impl Default for AppConfig {
             ai_model: "gemini-2.5-flash-lite".to_string(),
             ai_base_url: "https://api.openai.com/v1".to_string(),
             ai_auto_verify: true,
-            ai_send_images: true,
+            ai_send_images: false,
             track_query_overrides: HashMap::new(),
             track_query_override_order: Vec::new(),
         }
@@ -332,19 +395,13 @@ impl AppConfig {
         if k.is_empty() || t.is_empty() {
             return;
         }
-        self.track_query_override_order.retain(|x| x != k);
-        self.track_query_overrides.insert(k.to_string(), (t, a));
-        self.track_query_override_order.push(k.to_string());
-        while self.track_query_overrides.len() > MAX_QUERY_OVERRIDES {
-            if let Some(oldest) = self.track_query_override_order.first().cloned() {
-                self.track_query_override_order.remove(0);
-                self.track_query_overrides.remove(&oldest);
-            } else if let Some(first_k) = self.track_query_overrides.keys().next().cloned() {
-                self.track_query_overrides.remove(&first_k);
-            } else {
-                break;
-            }
-        }
+        lru_upsert(
+            &mut self.track_query_overrides,
+            &mut self.track_query_override_order,
+            k.to_string(),
+            (t, a),
+            MAX_QUERY_OVERRIDES,
+        );
     }
 
     pub fn clear_track_query_override(&mut self, key: &str) {
@@ -355,7 +412,7 @@ impl AppConfig {
         self.track_query_override_order.retain(|x| x != key);
     }
 
-    pub fn get_track_offset(&self, sig: &str, duration: f64) -> i32 {
+    fn get_legacy_track_offset(&self, sig: &str, duration: f64) -> i32 {
         if sig.is_empty() {
             return 0;
         }
@@ -366,31 +423,12 @@ impl AppConfig {
         *self.track_offsets.get(sig).unwrap_or(&0)
     }
 
-    pub fn set_track_offset(&mut self, sig: &str, duration: f64, offset_ms: i32) {
-        if sig.is_empty() {
-            return;
-        }
-        let key = track_offset_key(sig, duration);
-        self.track_offset_order.retain(|k| k != &key);
-        if offset_ms == 0 {
-            self.track_offsets.remove(&key);
-            if key != sig {
-                self.track_offsets.remove(sig);
-                self.track_offset_order.retain(|k| k != sig);
-            }
-        } else {
-            self.track_offsets.insert(key.clone(), offset_ms);
-            self.track_offset_order.push(key);
-            while self.track_offsets.len() > MAX_TRACK_OFFSETS {
-                if let Some(oldest) = self.track_offset_order.first().cloned() {
-                    self.track_offset_order.remove(0);
-                    self.track_offsets.remove(&oldest);
-                } else if let Some(k) = self.track_offsets.keys().next().cloned() {
-                    self.track_offsets.remove(&k);
-                } else {
-                    break;
-                }
-            }
+    fn clear_legacy_track_offset(&mut self, sig: &str, key: &str) {
+        self.track_offsets.remove(key);
+        self.track_offset_order.retain(|k| k != key);
+        if key != sig {
+            self.track_offsets.remove(sig);
+            self.track_offset_order.retain(|k| k != sig);
         }
     }
 
@@ -416,22 +454,17 @@ impl AppConfig {
         let vid = video_id.trim();
         if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
             let key = format!("vid:{vid}");
-            self.track_time_map_order.retain(|k| k != &key);
             if map.is_identity() {
                 self.track_time_maps.remove(&key);
+                self.track_time_map_order.retain(|k| k != &key);
             } else {
-                self.track_time_maps.insert(key.clone(), map.clone());
-                self.track_time_map_order.push(key);
-                while self.track_time_maps.len() > MAX_TRACK_OFFSETS {
-                    if let Some(oldest) = self.track_time_map_order.first().cloned() {
-                        self.track_time_map_order.remove(0);
-                        self.track_time_maps.remove(&oldest);
-                    } else if let Some(k) = self.track_time_maps.keys().next().cloned() {
-                        self.track_time_maps.remove(&k);
-                    } else {
-                        break;
-                    }
-                }
+                lru_upsert(
+                    &mut self.track_time_maps,
+                    &mut self.track_time_map_order,
+                    key,
+                    map.clone(),
+                    MAX_TRACK_OFFSETS,
+                );
             }
             return;
         }
@@ -449,7 +482,8 @@ impl AppConfig {
         if let Some(m) = self.track_time_maps.get(sig) {
             return m.clone();
         }
-        let legacy_off = self.get_track_offset(sig, duration);
+        // Read-only migration fallback from legacy `track_offsets` saved by older versions
+        let legacy_off = self.get_legacy_track_offset(sig, duration);
         let mut map = LyricTimeMap::default();
         map.set_offset_ms(legacy_off);
         map
@@ -460,37 +494,47 @@ impl AppConfig {
             return;
         }
         let key = track_offset_key(sig, duration);
-        self.track_time_map_order.retain(|k| k != &key);
         if map.is_identity() {
             self.track_time_maps.remove(&key);
+            self.track_time_map_order.retain(|k| k != &key);
             if key != sig {
                 self.track_time_maps.remove(sig);
                 self.track_time_map_order.retain(|k| k != sig);
             }
-            self.set_track_offset(sig, duration, 0);
+            self.clear_legacy_track_offset(sig, &key);
         } else {
-            self.track_time_maps.insert(key.clone(), map.clone());
-            self.track_time_map_order.push(key);
-            while self.track_time_maps.len() > MAX_TRACK_OFFSETS {
-                if let Some(oldest) = self.track_time_map_order.first().cloned() {
-                    self.track_time_map_order.remove(0);
-                    self.track_time_maps.remove(&oldest);
-                } else if let Some(k) = self.track_time_maps.keys().next().cloned() {
-                    self.track_time_maps.remove(&k);
-                } else {
-                    break;
-                }
-            }
-            self.set_track_offset(sig, duration, map.offset_ms);
+            lru_upsert(
+                &mut self.track_time_maps,
+                &mut self.track_time_map_order,
+                key,
+                map.clone(),
+                MAX_TRACK_OFFSETS,
+            );
         }
     }
 }
 
 pub fn app_data_dir() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("FloatLyric");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    static APP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    APP_DIR
+        .get_or_init(|| {
+            let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+            let dir = base.join("FloatLyric");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
+}
+
+pub(crate) fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) {
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::write(path, bytes);
+            let _ = fs::remove_file(&tmp);
+        }
+    }
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -511,43 +555,213 @@ pub fn resolve_cache_dir() -> PathBuf {
     dir
 }
 
+/// Encrypts a secret string for the current Windows user via DPAPI (`CryptProtectData`).
+pub fn protect_secret_dpapi(plaintext: &str) -> Option<String> {
+    if plaintext.is_empty() {
+        return Some(String::new());
+    }
+    let bytes = plaintext.as_bytes();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(bytes.len()).ok()?,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            w!("FloatLyricApiKey"),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_ok()
+    };
+    if !ok || out_blob.pbData.is_null() {
+        return None;
+    }
+    let protected = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        encoded
+    };
+    Some(format!("{DPAPI_PREFIX}{protected}"))
+}
+
+/// Decrypts a DPAPI-protected string (`dpapi:<base64>`) for the current Windows user.
+pub fn unprotect_secret_dpapi(stored: &str) -> Option<String> {
+    let b64 = stored.strip_prefix(DPAPI_PREFIX)?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(raw.len()).ok()?,
+        pbData: raw.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_ok()
+    };
+    if !ok || out_blob.pbData.is_null() {
+        return None;
+    }
+    let decrypted = unsafe {
+        let len = out_blob.cbData as usize;
+        let slice = std::slice::from_raw_parts(out_blob.pbData, len);
+        let text = String::from_utf8(slice.to_vec()).ok();
+        // Zeroize decrypted plaintext buffer in OS heap before freeing
+        for i in 0..len {
+            std::ptr::write_volatile(out_blob.pbData.add(i), 0);
+        }
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        text
+    };
+    decrypted
+}
+
+fn sanitize_loaded_config(cfg: &mut AppConfig) {
+    if !cfg.bubble_scale.is_finite() {
+        cfg.bubble_scale = 1.0;
+    } else {
+        cfg.bubble_scale = cfg.bubble_scale.clamp(0.70, 1.50);
+    }
+    if !cfg.float_speed.is_finite() {
+        cfg.float_speed = 1.0;
+    } else {
+        cfg.float_speed = cfg.float_speed.clamp(0.55, 1.80);
+    }
+    if !cfg.backdrop_opacity.is_finite() {
+        cfg.backdrop_opacity = 0.0;
+    } else {
+        cfg.backdrop_opacity = cfg.backdrop_opacity.clamp(0.0, 0.75);
+    }
+    if let Some(ref c) = cfg.custom_accent_color {
+        cfg.custom_accent_color = normalize_hex_color(c);
+    }
+    if !cfg.ai_base_url.trim().is_empty()
+        && crate::providers::resolver::validate_ai_base_url(&cfg.ai_base_url).is_err()
+    {
+        logger::log_warn("Rejected invalid/unsafe ai_base_url in native_config.json; resetting to default");
+        cfg.ai_base_url = "https://api.openai.com/v1".to_string();
+    }
+    for map in cfg.track_time_maps.values_mut() {
+        map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(map.lyric_rate);
+        map.offset_ms = map
+            .offset_ms
+            .clamp(crate::clock::MIN_OFFSET_MS, crate::clock::MAX_OFFSET_MS);
+        map.anchors.retain(|a| {
+            a.media_sec.is_finite()
+                && a.lyric_sec.is_finite()
+                && a.media_sec >= 0.0
+                && a.lyric_sec >= 0.0
+        });
+        map.anchors.sort_by(|a, b| a.media_sec.total_cmp(&b.media_sec));
+    }
+}
+
+pub(crate) fn prepare_config_for_disk(cfg: &AppConfig) -> AppConfig {
+    let mut disk_cfg = cfg.clone();
+    // In-memory `ai_api_key` is ALWAYS plaintext; unconditionally encrypt via DPAPI
+    // so an API key starting with "dpapi:" can NEVER bypass encryption onto disk!
+    if !disk_cfg.ai_api_key.is_empty() {
+        match protect_secret_dpapi(&disk_cfg.ai_api_key) {
+            Some(enc) => disk_cfg.ai_api_key = enc,
+            None => {
+                logger::log_warn(
+                    "DPAPI CryptProtectData failed; refusing to persist plaintext AI API key",
+                );
+                disk_cfg.ai_api_key.clear();
+            }
+        }
+    }
+    disk_cfg
+}
+
 pub fn load_config() -> AppConfig {
     let path = app_data_dir().join("native_config.json");
-    if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            // Backfill LRU order lists for configs migrated from older versions
-            if cfg.track_offset_order.is_empty() && !cfg.track_offsets.is_empty() {
-                cfg.track_offset_order = cfg.track_offsets.keys().cloned().collect();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        match serde_json::from_str::<AppConfig>(&raw) {
+            Ok(mut cfg) => {
+                // Backfill LRU order lists for configs migrated from older versions
+                if cfg.track_offset_order.is_empty() && !cfg.track_offsets.is_empty() {
+                    cfg.track_offset_order = cfg.track_offsets.keys().cloned().collect();
+                }
+                if cfg.track_time_map_order.is_empty() && !cfg.track_time_maps.is_empty() {
+                    cfg.track_time_map_order = cfg.track_time_maps.keys().cloned().collect();
+                }
+                if cfg.track_query_override_order.is_empty()
+                    && !cfg.track_query_overrides.is_empty()
+                {
+                    cfg.track_query_override_order =
+                        cfg.track_query_overrides.keys().cloned().collect();
+                }
+                // Decrypt DPAPI-protected AI API key, or transparently migrate legacy plaintext key on disk
+                if cfg.ai_api_key.starts_with(DPAPI_PREFIX) {
+                    match unprotect_secret_dpapi(&cfg.ai_api_key) {
+                        Some(plain) => cfg.ai_api_key = plain,
+                        None => {
+                            logger::log_warn("Failed to decrypt DPAPI AI API key (different user/machine?); clearing key");
+                            cfg.ai_api_key.clear();
+                        }
+                    }
+                } else if !cfg.ai_api_key.trim().is_empty() {
+                    logger::log_info("Migrating legacy plaintext AI API key to Windows DPAPI storage");
+                    save_config(&cfg);
+                }
+                sanitize_loaded_config(&mut cfg);
+                return cfg;
             }
-            if cfg.track_time_map_order.is_empty() && !cfg.track_time_maps.is_empty() {
-                cfg.track_time_map_order = cfg.track_time_maps.keys().cloned().collect();
+            Err(e) => {
+                logger::log_warn(&format!(
+                    "native_config.json parse failed ({e}); preserving backup as native_config.json.corrupt.bak"
+                ));
+                let bak = path.with_extension("json.corrupt.bak");
+                let _ = fs::copy(&path, &bak);
             }
-            if cfg.track_query_override_order.is_empty() && !cfg.track_query_overrides.is_empty() {
-                cfg.track_query_override_order =
-                    cfg.track_query_overrides.keys().cloned().collect();
-            }
-            return cfg;
         }
     }
     AppConfig::default()
 }
 
 /// Atomically writes `native_config.json` via temporary sibling file + rename.
+/// Encrypts `ai_api_key` with Windows DPAPI before writing to disk so secrets are never stored in plaintext.
 pub fn save_config(cfg: &AppConfig) {
     let dir = app_data_dir();
     let path = dir.join("native_config.json");
     let tmp = dir.join("native_config.json.tmp");
-    if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::copy(&tmp, &path);
-            let _ = fs::remove_file(&tmp);
+    let disk_cfg = prepare_config_for_disk(cfg);
+    match serde_json::to_string_pretty(&disk_cfg) {
+        Ok(json) => {
+            if let Err(e) = fs::write(&tmp, json) {
+                logger::log_warn(&format!("Failed to write temp config: {e}"));
+                return;
+            }
+            if let Err(e) = fs::rename(&tmp, &path) {
+                if let Err(e2) = fs::copy(&tmp, &path) {
+                    logger::log_warn(&format!("Failed to persist native_config.json ({e}; copy: {e2})"));
+                }
+                let _ = fs::remove_file(&tmp);
+            }
         }
+        Err(e) => logger::log_warn(&format!("Failed to serialize native_config.json: {e}")),
     }
 }
 
-/// Prunes old disk cache entries (> `max_age_days` or exceeding `max_files` newest entries).
-pub fn prune_disk_cache(max_age_days: u64, max_files: usize) {
-    let dir = cache_dir();
+fn prune_dir_entries(dir: PathBuf, max_age_days: u64, max_files: usize) {
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
@@ -580,6 +794,16 @@ pub fn prune_disk_cache(max_age_days: u64, max_files: usize) {
     }
 }
 
+/// Prunes old `lrc_cache` entries (> `max_age_days` or exceeding `max_files` newest entries).
+pub fn prune_disk_cache(max_age_days: u64, max_files: usize) {
+    prune_dir_entries(cache_dir(), max_age_days, max_files);
+}
+
+/// Prunes old `resolve_cache` entries (iTunes/Deezer/AI resolution cache) to prevent unbounded growth.
+pub fn prune_resolve_cache(max_age_days: u64, max_files: usize) {
+    prune_dir_entries(resolve_cache_dir(), max_age_days, max_files);
+}
+
 pub fn fnv1a_hex(input: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in input.as_bytes() {
@@ -606,14 +830,43 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey)
+        if enabled {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
             .ok()
-            .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
+            .map_err(|e| format!("RegCreateKeyExW failed: {e}"))?;
+        } else {
+            let err = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey);
+            if err == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            err.ok().map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
+        }
+        let _guard = RegKeyGuard(hkey);
 
-        let res = if enabled {
+        if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("current_exe failed: {e}"))?;
             let quoted = format!("\"{}\"", exe.display());
@@ -631,12 +884,13 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
                 .ok()
                 .map_err(|e| format!("RegSetValueExW failed: {e}"))
         } else {
-            let _ = RegDeleteValueW(hkey, RUN_VALUE);
-            Ok(())
-        };
-
-        let _ = RegCloseKey(hkey);
-        res
+            let err = RegDeleteValueW(hkey, RUN_VALUE);
+            if err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("RegDeleteValueW failed: {:?}", err))
+            }
+        }
     }
 }
 
@@ -682,5 +936,79 @@ mod tests {
         // Same YouTube MV video retrieves its exact saved map!
         let loaded_mv = cfg.get_track_time_map_for("ytMvVid1234", "artist|song", 220.0);
         assert_eq!(loaded_mv.offset_ms, -18_000);
+    }
+
+    #[test]
+    fn test_dpapi_roundtrip_and_local_ai_url_boundaries_and_vision_opt_in() {
+        assert!(!AiConfig::default().send_images);
+        assert!(!AppConfig::default().ai_send_images);
+
+        assert!(is_local_ai_url("http://localhost:11434/v1"));
+        assert!(is_local_ai_url("http://127.0.0.1:11434"));
+        assert!(is_local_ai_url("http://[::1]:11434/v1"));
+        assert!(!is_local_ai_url("http://localhost.evil.com/v1"));
+        assert!(!is_local_ai_url("http://127.0.0.1.evil.com/v1"));
+        assert!(!is_local_ai_url("https://api.openai.com/v1"));
+
+        let secret = "AIzaSyTestSecretKey_1234567890";
+        let encrypted = protect_secret_dpapi(secret).expect("DPAPI CryptProtectData should work");
+        assert!(encrypted.starts_with(DPAPI_PREFIX));
+        assert!(!encrypted.contains(secret));
+        let decrypted = unprotect_secret_dpapi(&encrypted).expect("DPAPI decrypt should match");
+        assert_eq!(decrypted, secret);
+    }
+
+    #[test]
+    fn test_auto_check_updates_defaults_true_and_persists_false() {
+        assert!(AppConfig::default().auto_check_updates);
+        let parsed_empty: AppConfig = serde_json::from_str("{}").expect("default deserialization");
+        assert!(parsed_empty.auto_check_updates);
+        let parsed_off: AppConfig =
+            serde_json::from_str(r#"{"auto_check_updates":false}"#).expect("false deserialization");
+        assert!(!parsed_off.auto_check_updates);
+    }
+
+    #[test]
+    fn test_is_local_ai_url_rejects_userinfo_and_bridge_port() {
+        assert!(!is_local_ai_url("http://localhost:80@evil.com/v1"));
+        assert!(!is_local_ai_url("http://127.0.0.1:80@evil.com/v1"));
+        assert!(!is_local_ai_url("http://127.0.0.1:18973/v1"));
+        assert!(!is_local_ai_url("http://localhost:18973"));
+        assert!(is_local_ai_url("https://localhost:11434/v1"));
+    }
+
+    #[test]
+    fn test_dpapi_prefix_input_never_stored_plaintext() {
+        let cfg = AppConfig {
+            ai_api_key: "dpapi:my_raw_secret_key_12345".to_string(),
+            ..Default::default()
+        };
+        let disk = prepare_config_for_disk(&cfg);
+        assert!(disk.ai_api_key.starts_with(DPAPI_PREFIX));
+        assert!(!disk.ai_api_key.contains("my_raw_secret_key_12345"));
+        let roundtrip = unprotect_secret_dpapi(&disk.ai_api_key)
+            .expect("DPAPI decrypt should recover original key");
+        assert_eq!(roundtrip, "dpapi:my_raw_secret_key_12345");
+    }
+
+    #[test]
+    fn test_time_map_migrates_legacy_offset_without_dual_writing() {
+        let mut cfg = AppConfig::default();
+        cfg.track_offsets.insert("artist|legacy".into(), -1500);
+        // Legacy entry is still read via get_track_time_map
+        assert_eq!(cfg.get_track_time_map("artist|legacy", 200.0).offset_ms, -1500);
+
+        // Writing a new time map does NOT dual-write into legacy `track_offsets`
+        let mut tm = LyricTimeMap::default();
+        tm.set_offset_ms(2500);
+        cfg.set_track_time_map("artist|fresh", 200.0, &tm);
+        assert!(!cfg.track_offsets.contains_key("artist|fresh"));
+        assert_eq!(cfg.track_offsets.len(), 1);
+        assert_eq!(cfg.get_track_time_map("artist|fresh", 200.0).offset_ms, 2500);
+
+        // Resetting migrated track back to identity also clears the legacy key
+        cfg.set_track_time_map("artist|legacy", 200.0, &LyricTimeMap::default());
+        assert_eq!(cfg.get_track_time_map("artist|legacy", 200.0).offset_ms, 0);
+        assert!(cfg.track_offsets.is_empty());
     }
 }

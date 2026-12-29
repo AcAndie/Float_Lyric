@@ -1,7 +1,9 @@
 use crate::lrc::LyricFormat;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
-use crate::providers::{artist_similarity, is_version_mismatch, token_similarity};
+use crate::providers::{
+    artist_similarity, is_definitive_http_miss, is_version_mismatch, token_similarity,
+};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -129,7 +131,7 @@ pub async fn fetch_exact(
         return (false, None);
     };
     if !res.status().is_success() {
-        return (true, None);
+        return (is_definitive_http_miss(res.status()), None);
     }
     let Ok(item) = res.json::<LrclibItem>().await else {
         return (true, None);
@@ -205,12 +207,14 @@ pub async fn fetch_search(
 
     match req.send().await {
         Ok(res) => {
-            let items = if res.status().is_success() {
-                res.json::<Vec<LrclibItem>>().await.unwrap_or_default()
+            if res.status().is_success() {
+                match res.json::<Vec<LrclibItem>>().await {
+                    Ok(items) => (true, items),
+                    Err(_) => (false, Vec::new()),
+                }
             } else {
-                Vec::new()
-            };
-            (true, items)
+                (is_definitive_http_miss(res.status()), Vec::new())
+            }
         }
         Err(_) => (false, Vec::new()),
     }

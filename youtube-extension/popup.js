@@ -323,6 +323,7 @@
   const btnReloadExt = document.getElementById('btnReloadExt');
   const btnOpenRelease = document.getElementById('btnOpenRelease');
   const appVersionMeta = document.getElementById('appVersionMeta');
+  const chkAppAutoCheckUpdates = document.getElementById('chkAppAutoCheckUpdates');
   const btnCheckUpdate = document.getElementById('btnCheckUpdate');
   const btnCheckUpdateLabel = document.getElementById('btnCheckUpdateLabel');
   const btnCopyFeedback = document.getElementById('btnCopyFeedback');
@@ -336,6 +337,7 @@
   let appState = null;
   let activeDragCount = 0;
   let controlInFlight = 0;
+  let stateFetchGen = 0;
   let controlQueue = Promise.resolve();
   let appPollTimer = null;
   let lastRenderedSyncTrackKey = '';
@@ -349,19 +351,11 @@
   let lastPrefilledResolvedKey = '';
   let userEditedFixFields = false;
   let aiIdentifyPending = false;
+  let aiIdentifySent = false;
   let aiIdentifyTimer = null;
   let pendingExtReloadTarget = '';
 
   const EXT_VERSION = chrome.runtime.getManifest?.().version || '';
-
-  chrome.storage.local
-    .get(PENDING_EXT_RELOAD_KEY)
-    .then((d) => {
-      if (d && typeof d[PENDING_EXT_RELOAD_KEY] === 'string') {
-        pendingExtReloadTarget = d[PENDING_EXT_RELOAD_KEY];
-      }
-    })
-    .catch(() => {});
 
   function presetMatchesSavedKey(presetKey) {
     if (!appState?.aiHasApiKey) return false;
@@ -480,7 +474,7 @@
     if (ms < 0) appOffsetValue.classList.add('neg');
     else if (ms === 0) appOffsetValue.classList.add('zero');
     btnOffReset.classList.toggle('has-offset', Math.abs(ms || 0) >= 1);
-    appOffsetRange.value = String(Math.max(-30000, Math.min(30000, ms)));
+    appOffsetRange.value = String(Math.max(-60000, Math.min(60000, ms)));
   }
 
   function formatMmSs(sec) {
@@ -504,7 +498,7 @@
 
       if (filtered.length === 0) {
         const empty = document.createElement('div');
-        empty.className = 'hint';
+        empty.className = 'hint-note';
         empty.style.margin = '6px 0';
         empty.textContent =
           lines.length === 0 ? 'Chưa có câu lời nào để neo' : 'Không thấy câu lời khớp từ khóa';
@@ -568,7 +562,7 @@
 
     if (activeDragCount === 0) {
       appLyricRateLabel.textContent = `${rate.toFixed(2)}x`;
-      appLyricRateRange.value = Math.max(0.7, Math.min(1.5, rate)).toFixed(2);
+      appLyricRateRange.value = Math.max(0.55, Math.min(1.85, rate)).toFixed(2);
     }
     for (const btn of ratePresetButtons) {
       const presetVal = Number(btn.dataset.rate || 1.0);
@@ -748,8 +742,14 @@
       st.statusHint &&
         (st.statusHint.includes('AI đang nhận diện') || st.statusHint.includes('AI đang phân tích')),
     );
-    if (aiIdentifyPending && !aiRunningHint && (st.matchedTitle || st.aiReason || st.statusHint)) {
+    if (
+      aiIdentifyPending &&
+      aiIdentifySent &&
+      !aiRunningHint &&
+      (st.matchedTitle || st.aiReason || st.statusHint)
+    ) {
       aiIdentifyPending = false;
+      aiIdentifySent = false;
       if (aiIdentifyTimer !== null) {
         clearTimeout(aiIdentifyTimer);
         aiIdentifyTimer = null;
@@ -811,7 +811,7 @@
       aiKeyState.textContent = sameVendorKey ? 'Đã lưu key' : '';
     }
     chkAiAutoVerify.checked = st.aiAutoVerify !== false;
-    chkAiSendImages.checked = st.aiSendImages !== false;
+    chkAiSendImages.checked = Boolean(st.aiSendImages);
 
     if (!st.visible) {
       appLyricHint.textContent =
@@ -858,7 +858,13 @@
     }
     renderRemixUi(st);
     const isTtsSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
-    btnAppResyncCc.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTtsSource || st.bubblesCount === 0;
+    const isCcSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('YouTube CC'));
+    btnAppResyncCc.disabled =
+      !st.trackTitle ||
+      Boolean(st.showcaseActive) ||
+      isTtsSource ||
+      isCcSource ||
+      st.bubblesCount === 0;
     btnAppRefetch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTtsSource;
     btnAppClearOverride.classList.toggle('hidden', !st.hasManualOverride);
 
@@ -900,6 +906,7 @@
     chkAppExcludeCap.checked = Boolean(st.excludeFromCapture);
     chkAppLowRam.checked = Boolean(st.lowRamMode);
     chkAppAutostart.checked = Boolean(st.autostart);
+    chkAppAutoCheckUpdates.checked = st.autoCheckUpdates !== false;
 
     chkAutoSyncCc.checked = st.autoSyncWithCc !== false;
     chkProvAmll.checked = Boolean(st.enableAmll);
@@ -932,10 +939,35 @@
     const latest = up?.latestVersion || '';
     const notes = (up?.releaseNotes || '').trim();
     const canSelf = up?.canSelfUpdate !== false;
+    const extUpdated = up?.extensionUpdated === true;
     const hideBannerOnReader = currentPage === 'reader';
 
-    // If app just finished relaunching onto the newly installed version, offer 1-click Extension reload!
-    if (pendingExtReloadTarget && curAppVer && curAppVer === pendingExtReloadTarget) {
+    // Clear stale reload banner once Extension has actually reloaded to match the App version!
+    if (pendingExtReloadTarget && EXT_VERSION && curAppVer && EXT_VERSION === curAppVer) {
+      pendingExtReloadTarget = '';
+      chrome.storage.local.remove(PENDING_EXT_RELOAD_KEY).catch(() => {});
+    }
+
+    // Record reload target ONLY when the updater confirms `extensionUpdated === true`
+    if (
+      stage === 'ready_to_restart' &&
+      extUpdated &&
+      latest &&
+      latest !== EXT_VERSION &&
+      pendingExtReloadTarget !== latest
+    ) {
+      pendingExtReloadTarget = latest;
+      chrome.storage.local.set({ [PENDING_EXT_RELOAD_KEY]: latest }).catch(() => {});
+    }
+
+    // Offer 1-click Extension reload ONLY when extension files were actually updated AND versions still differ
+    const extNeedsReload =
+      Boolean(curAppVer) &&
+      (!EXT_VERSION || EXT_VERSION !== curAppVer) &&
+      ((extUpdated && stage !== 'available' && stage !== 'downloading' && stage !== 'ready_to_restart') ||
+        (Boolean(pendingExtReloadTarget) && curAppVer === pendingExtReloadTarget));
+
+    if (extNeedsReload) {
       updateBanner.classList.remove('hidden');
       tabSettingsDot.classList.add('live');
       updateBannerTitle.textContent = `App đã cập nhật lên v${curAppVer}`;
@@ -951,7 +983,12 @@
       return;
     }
 
-    if (stage === 'available' || stage === 'downloading' || stage === 'installing' || stage === 'ready_to_restart') {
+    if (stage === 'error' && pendingExtReloadTarget) {
+      pendingExtReloadTarget = '';
+      chrome.storage.local.remove(PENDING_EXT_RELOAD_KEY).catch(() => {});
+    }
+
+    if (stage === 'available' || stage === 'downloading' || stage === 'ready_to_restart') {
       tabSettingsDot.classList.add('live');
       updateBanner.classList.toggle('hidden', hideBannerOnReader || !appConnected);
       btnReloadExt.classList.add('hidden');
@@ -963,7 +1000,7 @@
         updateBannerTitle.textContent = `Có bản Float Lyric mới v${latest}`;
         btnInstallUpdate.disabled = false;
         btnInstallUpdateLabel.textContent = canSelf ? 'Cập nhật 1-click' : 'Tải trên GitHub';
-      } else if (stage === 'downloading' || stage === 'installing') {
+      } else if (stage === 'downloading') {
         updateBannerTitle.textContent = `Đang tải & cài v${latest}...`;
         btnInstallUpdate.disabled = true;
         btnInstallUpdateLabel.textContent = 'Đang cập nhật...';
@@ -1000,11 +1037,16 @@
   }
 
   async function fetchAppState() {
+    const myGen = ++stateFetchGen;
     try {
       const res = await fetch(`${BRIDGE_BASE}/state`, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data && data.ok) {
+          // Ignore stale poll responses if the user started dragging a slider or queued a control patch in-flight
+          if (myGen !== stateFetchGen || activeDragCount > 0 || controlInFlight > 0) {
+            return true;
+          }
           renderAppState(data);
           return true;
         }
@@ -1021,34 +1063,53 @@
   }
 
   function sendAppControl(patch) {
+    stateFetchGen += 1;
     controlInFlight += 1;
-    controlQueue = controlQueue
-      .then(async () => {
+    const reqPromise = controlQueue.then(async () => {
+      try {
         const res = await fetch(`${BRIDGE_BASE}/control`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
         });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.ok) {
-            appState = data;
-            // Only repaint controls once all queued rapid clicks settle so UI never flickers stale states
-            if (controlInFlight <= 1) {
-              renderAppState(data);
-            }
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = null;
+        }
+        if (res.ok && data && data.ok) {
+          appState = data;
+          // Only repaint controls once all queued rapid clicks settle so UI never flickers stale states
+          if (controlInFlight <= 1) {
+            renderAppState(data);
           }
-        } else if (res.status === 404) {
+          return { ok: true, state: data, status: res.status, error: '' };
+        }
+        if (res.status === 404) {
           setConnectionVisual(false, true);
         }
-      })
-      .catch(() => {
+        const errMsg =
+          (data && typeof data.error === 'string' && data.error) ||
+          `Float Lyric Desktop từ chối yêu cầu (HTTP ${res.status}).`;
+        return { ok: false, state: null, status: res.status, error: errMsg };
+      } catch {
         setConnectionVisual(false, false);
-      })
-      .finally(() => {
+        return {
+          ok: false,
+          state: null,
+          status: 0,
+          error: 'Không kết nối được Float Lyric Desktop (hãy kiểm tra app đang chạy).',
+        };
+      } finally {
         controlInFlight = Math.max(0, controlInFlight - 1);
-      });
-    return controlQueue;
+      }
+    });
+    controlQueue = reqPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return reqPromise;
   }
 
   function updateAiPresetUi(presetKey, hasKey, preferredModel = '', liveModels = []) {
@@ -1189,10 +1250,15 @@
   function bindLiveInput(el, onPreview, buildPatch) {
     let lastSentAt = 0;
     let pendingTimer = null;
+    let keyHoldTimer = null;
     let isDragging = false;
     const isRange = el.type === 'range';
 
     const endDrag = () => {
+      if (keyHoldTimer !== null) {
+        clearTimeout(keyHoldTimer);
+        keyHoldTimer = null;
+      }
       if (isDragging) {
         isDragging = false;
         activeDragCount = Math.max(0, activeDragCount - 1);
@@ -1214,6 +1280,14 @@
           isDragging = true;
           activeDragCount += 1;
         }
+      });
+      el.addEventListener('keydown', () => {
+        if (!isDragging) {
+          isDragging = true;
+          activeDragCount += 1;
+        }
+        if (keyHoldTimer !== null) clearTimeout(keyHoldTimer);
+        keyHoldTimer = setTimeout(endDrag, 450);
       });
       window.addEventListener('pointerup', endDrag);
       window.addEventListener('pointercancel', endDrag);
@@ -1257,7 +1331,27 @@
     void sendAppControl({ visible: next });
   });
 
-  btnAppPlayPause.addEventListener('click', () => {
+  btnAppPlayPause.addEventListener('click', async () => {
+    const src = String(appState?.sourceBadge || '');
+    const appPlayingYoutube =
+      !src || /youtube|list \(/i.test(src);
+    if (
+      !appState?.showcaseActive &&
+      appPlayingYoutube &&
+      activeTab?.id &&
+      activeTab?.url &&
+      /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url)
+    ) {
+      try {
+        const resp = await chrome.tabs.sendMessage(activeTab.id, { type: 'FL_YT_TOGGLE_PLAY' });
+        if (resp?.ok) {
+          setTimeout(() => void fetchAppState(), 140);
+          return;
+        }
+      } catch {
+        // Fallback to desktop SMTC toggle
+      }
+    }
     void sendAppControl({ action: 'toggle_play' });
   });
 
@@ -1405,17 +1499,20 @@
   btnAiIdentify.addEventListener('click', async () => {
     if (btnAiIdentify.disabled) return;
     aiIdentifyPending = true;
+    aiIdentifySent = false;
     btnAiIdentify.disabled = true;
     btnAiIdentifyLabel.textContent = 'Đang phân tích...';
     if (aiIdentifyTimer !== null) clearTimeout(aiIdentifyTimer);
     aiIdentifyTimer = setTimeout(() => {
       aiIdentifyPending = false;
+      aiIdentifySent = false;
       aiIdentifyTimer = null;
       if (appState) renderAppState(appState);
     }, 11000);
     // Grab a fresh live video frame right now (especially useful on 1-hour mixes or after dark MV intros!)
     let freshFrame = '';
     if (
+      appState?.aiSendImages &&
       activeTab?.id &&
       activeTab?.url &&
       /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url)
@@ -1434,6 +1531,7 @@
     }
     const patch = { action: 'trigger_ai_identify' };
     if (freshFrame) patch.videoFrameJpeg = freshFrame;
+    aiIdentifySent = true;
     void sendAppControl(patch);
   });
 
@@ -1441,7 +1539,15 @@
   selAiPreset.addEventListener('change', () => {
     const key = selAiPreset.value;
     const preset = AI_PRESETS[key] || AI_PRESETS.disabled;
-    if (preset.baseUrl && key !== 'custom') {
+    if (key === 'custom') {
+      const curUrl = (inpAiBaseUrl.value || '').trim().toLowerCase();
+      const isPresetUrl = Object.values(AI_PRESETS).some(
+        (p) => p.baseUrl && curUrl === p.baseUrl.toLowerCase(),
+      );
+      if (isPresetUrl) {
+        inpAiBaseUrl.value = '';
+      }
+    } else if (preset.baseUrl) {
       inpAiBaseUrl.value = preset.baseUrl;
     }
     inpAiApiKey.value = '';
@@ -1520,9 +1626,41 @@
     }
     btnSaveAiSettings.disabled = true;
     try {
-      await sendAppControl(patch);
+      const result = await sendAppControl(patch);
+      if (!result?.ok || !result.state) {
+        // Preserve the user's typed API key & show actual failure instead of a false green success!
+        aiModelsOk.style.display = 'none';
+        aiModelsErr.textContent =
+          result?.error || 'Lưu cài đặt AI thất bại — kiểm tra kết nối Float Lyric Desktop.';
+        aiModelsErr.style.display = 'block';
+        return;
+      }
+
+      const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
+      if (
+        preset.provider === 'open_ai_compatible' &&
+        normUrl(baseUrl) &&
+        normUrl(result.state.aiBaseUrl) !== normUrl(baseUrl)
+      ) {
+        aiModelsOk.style.display = 'none';
+        aiModelsErr.textContent =
+          'Endpoint URL không hợp lệ hoặc bị chặn bởi bộ lọc chống SSRF (chỉ chấp nhận HTTPS hoặc http://localhost cho Ollama).';
+        aiModelsErr.style.display = 'block';
+        return;
+      }
+      if (
+        preset.provider === 'gemini' &&
+        chosenModel &&
+        result.state.aiModel !== chosenModel
+      ) {
+        aiModelsOk.style.display = 'none';
+        aiModelsErr.textContent = 'Tên model Gemini không hợp lệ (chỉ chứa chữ, số, ".", "_" hoặc "-").';
+        aiModelsErr.style.display = 'block';
+        return;
+      }
+
       inpAiApiKey.value = '';
-      const hasSaved = Boolean(appState?.aiHasApiKey);
+      const hasSaved = Boolean(result.state.aiHasApiKey);
       aiKeyState.textContent = hasSaved ? 'Đã lưu key' : '';
       aiModelsErr.style.display = 'none';
       aiModelsOk.textContent =
@@ -1623,6 +1761,7 @@
     [chkAppExcludeCap, 'excludeFromCapture'],
     [chkAppLowRam, 'lowRamMode'],
     [chkAppAutostart, 'autostart'],
+    [chkAppAutoCheckUpdates, 'autoCheckUpdates'],
     [chkAutoSyncCc, 'autoSyncWithCc'],
     [chkAiAutoVerify, 'aiAutoVerify'],
     [chkAiSendImages, 'aiSendImages'],
@@ -1658,11 +1797,6 @@
   });
 
   btnInstallUpdate.addEventListener('click', () => {
-    const targetVer = appState?.updateStatus?.latestVersion || '';
-    if (targetVer && appState?.updateStatus?.canSelfUpdate !== false) {
-      pendingExtReloadTarget = targetVer;
-      chrome.storage.local.set({ [PENDING_EXT_RELOAD_KEY]: targetVer }).catch(() => {});
-    }
     btnInstallUpdate.disabled = true;
     btnInstallUpdateLabel.textContent = 'Đang tải...';
     void sendAppControl({ action: 'install_update' });
@@ -1863,11 +1997,17 @@
     btnPlayPause.disabled = false;
     if (r?.state) {
       renderTtsState(r.state);
-    } else if (r?.error) {
-      errorMsg.textContent = r.error;
-      errorMsg.style.display = 'block';
-      icReaderPlayUse.setAttribute('href', '#ic-play');
-      btnPlayPauseLabel.textContent = 'Đọc trang này';
+    } else {
+      if (r?.error) {
+        errorMsg.textContent = r.error;
+        errorMsg.style.display = 'block';
+      }
+      if (currentTtsState) {
+        renderTtsState(currentTtsState);
+      } else {
+        icReaderPlayUse.setAttribute('href', '#ic-play');
+        btnPlayPauseLabel.textContent = 'Đọc trang này';
+      }
     }
   });
 
@@ -1958,6 +2098,13 @@
   // ================================================================
 
   async function init() {
+    const savedReload = await chrome.storage.local
+      .get(PENDING_EXT_RELOAD_KEY)
+      .catch(() => ({}));
+    if (savedReload && typeof savedReload[PENDING_EXT_RELOAD_KEY] === 'string') {
+      pendingExtReloadTarget = savedReload[PENDING_EXT_RELOAD_KEY];
+    }
+
     const [tabs, ttsResp, connected, savedPref] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       sendMsg({ type: 'FL_TTS_GET_STATE' }),
@@ -2001,5 +2148,5 @@
   }
 
   window.addEventListener('unload', stopAppPolling);
-  void init();
+  void init().catch(() => {});
 })();

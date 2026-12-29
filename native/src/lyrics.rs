@@ -20,7 +20,7 @@ use crate::providers::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::task::JoinSet;
 
 pub use crate::providers::track_signature;
@@ -128,28 +128,28 @@ enum CacheLookup {
     Miss,
 }
 
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
+use crate::config::now_unix_secs;
 
 // ================================================================
 // Persistent Disk Cache (Duration + Provider-aware TTL) & Manual Overrides
 // ================================================================
 
-fn load_override_by_key(key: &str) -> Option<MatchedLyrics> {
-    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(key)));
+fn load_override_by_key_in(dir: &std::path::Path, key: &str, duration: f64) -> Option<MatchedLyrics> {
+    let path = dir.join(format!("{}.lrc", fnv1a_hex(key)));
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return None;
     }
     let fmt = detect_lyric_format(trimmed);
+    let safe_dur = if duration.is_finite() && duration > 5.0 {
+        duration.min(86_400.0)
+    } else {
+        180.0
+    };
     Some(MatchedLyrics {
         raw_lrc: trimmed.to_string(),
-        duration: 180.0,
+        duration: safe_dur,
         provider: "override".to_string(),
         is_plain: fmt == LyricFormat::Plain,
         format: fmt,
@@ -161,39 +161,111 @@ fn load_override_by_key(key: &str) -> Option<MatchedLyrics> {
     })
 }
 
-pub fn load_manual_override(sig: &str, duration: f64) -> Option<MatchedLyrics> {
+fn is_video_scoped_override_id(video_id: &str) -> bool {
+    let vid = video_id.trim();
+    !vid.is_empty() && !vid.starts_with("tts:")
+}
+
+fn load_manual_override_for_in(
+    dir: &std::path::Path,
+    video_id: &str,
+    sig: &str,
+    duration: f64,
+) -> Option<MatchedLyrics> {
+    if is_video_scoped_override_id(video_id) {
+        let vid_key = format!("vid:{}", video_id.trim());
+        // Strict video_id isolation: YouTube/YTM videos NEVER inherit another platform's (Spotify) override!
+        return load_override_by_key_in(dir, &vid_key, duration);
+    }
     let scoped = track_offset_key(sig, duration);
     if scoped != sig {
-        if let Some(ov) = load_override_by_key(&scoped) {
+        if let Some(ov) = load_override_by_key_in(dir, &scoped, duration) {
             return Some(ov);
         }
     }
-    load_override_by_key(sig)
+    load_override_by_key_in(dir, sig, duration)
 }
 
-pub fn has_manual_override(sig: &str, duration: f64) -> bool {
+fn has_manual_override_for_in(
+    dir: &std::path::Path,
+    video_id: &str,
+    sig: &str,
+    duration: f64,
+) -> bool {
+    if is_video_scoped_override_id(video_id) {
+        let vid_key = format!("vid:{}", video_id.trim());
+        return dir.join(format!("{}.lrc", fnv1a_hex(&vid_key))).is_file();
+    }
     if sig.is_empty() {
         return false;
     }
     let scoped = track_offset_key(sig, duration);
-    overrides_dir()
-        .join(format!("{}.lrc", fnv1a_hex(&scoped)))
-        .is_file()
-        || overrides_dir()
-            .join(format!("{}.lrc", fnv1a_hex(sig)))
-            .is_file()
+    dir.join(format!("{}.lrc", fnv1a_hex(&scoped))).is_file()
+        || dir.join(format!("{}.lrc", fnv1a_hex(sig))).is_file()
 }
 
-pub fn save_manual_override(sig: &str, duration: f64, raw_lrc: &str) {
-    let key = track_offset_key(sig, duration);
-    let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(&key)));
-    let _ = fs::write(path, raw_lrc.trim_start_matches('\u{feff}'));
+fn save_manual_override_for_in(
+    dir: &std::path::Path,
+    video_id: &str,
+    sig: &str,
+    duration: f64,
+    raw_lrc: &str,
+) -> Result<(), String> {
+    let key = if is_video_scoped_override_id(video_id) {
+        format!("vid:{}", video_id.trim())
+    } else {
+        track_offset_key(sig, duration)
+    };
+    let path = dir.join(format!("{}.lrc", fnv1a_hex(&key)));
+    let tmp = dir.join(format!("{}.lrc.tmp", fnv1a_hex(&key)));
+    let clean = raw_lrc.trim_start_matches('\u{feff}');
+    fs::write(&tmp, clean).map_err(|e| format!("write override tmp failed: {e}"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        let copy_res = fs::copy(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        copy_res.map_err(|e| format!("persist override failed: {e}"))?;
+    }
+    Ok(())
 }
 
-pub fn clear_manual_override(sig: &str, duration: f64) {
+fn clear_manual_override_for_in(
+    dir: &std::path::Path,
+    video_id: &str,
+    sig: &str,
+    duration: f64,
+) {
+    if is_video_scoped_override_id(video_id) {
+        // Only remove this specific video's override; NEVER wipe Spotify's `sig|dur` override!
+        let vid_key = format!("vid:{}", video_id.trim());
+        let _ = fs::remove_file(dir.join(format!("{}.lrc", fnv1a_hex(&vid_key))));
+        return;
+    }
     let scoped = track_offset_key(sig, duration);
-    let _ = fs::remove_file(overrides_dir().join(format!("{}.lrc", fnv1a_hex(&scoped))));
-    let _ = fs::remove_file(overrides_dir().join(format!("{}.lrc", fnv1a_hex(sig))));
+    let _ = fs::remove_file(dir.join(format!("{}.lrc", fnv1a_hex(&scoped))));
+    let _ = fs::remove_file(dir.join(format!("{}.lrc", fnv1a_hex(sig))));
+}
+
+pub fn load_manual_override_for(video_id: &str, sig: &str, duration: f64) -> Option<MatchedLyrics> {
+    load_manual_override_for_in(&overrides_dir(), video_id, sig, duration)
+}
+
+pub fn has_manual_override_for(video_id: &str, sig: &str, duration: f64) -> bool {
+    has_manual_override_for_in(&overrides_dir(), video_id, sig, duration)
+}
+
+pub fn has_manual_override(sig: &str, duration: f64) -> bool {
+    has_manual_override_for_in(&overrides_dir(), "", sig, duration)
+}
+
+pub fn save_manual_override_for(video_id: &str, sig: &str, duration: f64, raw_lrc: &str) {
+    if let Err(e) = save_manual_override_for_in(&overrides_dir(), video_id, sig, duration, raw_lrc)
+    {
+        crate::logger::log_warn(&format!("Failed to save manual override: {e}"));
+    }
+}
+
+pub fn clear_manual_override_for(video_id: &str, sig: &str, duration: f64) {
+    clear_manual_override_for_in(&overrides_dir(), video_id, sig, duration);
 }
 
 pub fn clear_cached_entry(sig: &str, duration: f64, pcfg: ProviderConfig) {
@@ -202,11 +274,43 @@ pub fn clear_cached_entry(sig: &str, duration: f64, pcfg: ProviderConfig) {
     let _ = fs::remove_file(cache_dir().join(format!("{}.json", fnv1a_hex(sig))));
 }
 
-/// Clears all disk cache variants for a track context: base signature, manual query override (`ov:`),
-/// and YouTube Content ID (`cid:`), so Refetch never falls back onto a stale variant key.
+/// Builds the scoped cache signature for a `TrackContext` (used identically by lookup & refetch clear).
+fn scoped_cache_sig_for_ctx(ctx: &TrackContext, base_sig: &str) -> String {
+    let mut cache_sig = if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
+        format!("{base_sig}|ov:{}", track_signature(ov_t, ov_a))
+    } else if let Some(ref ma) = ctx.music_attribution {
+        format!("{base_sig}|cid:{}", track_signature(&ma.track, &ma.artist))
+    } else {
+        base_sig.to_string()
+    };
+    // Scope long YouTube compilations & vague/artistless YouTube uploads by video_id
+    // with an aligned 2-minute (120s) bucket matching `ai_song` cache keys!
+    let clean_vid = ctx.video_id.trim();
+    if !clean_vid.is_empty()
+        && !clean_vid.starts_with("tts:")
+        && !clean_vid.starts_with("ytm:")
+        && (ctx.duration >= 600.0 || ctx.artist.trim().is_empty())
+    {
+        if ctx.duration >= 600.0 && !clean_vid.starts_with("yttrk:") {
+            let min_bucket = (ctx.current_position.max(0.0) / 120.0).floor() as u32;
+            cache_sig.push_str(&format!("|vid:{clean_vid}|b{min_bucket}"));
+        } else {
+            cache_sig.push_str(&format!("|vid:{clean_vid}"));
+        }
+    }
+    cache_sig
+}
+
+/// Clears all disk cache variants for a track context: active scoped signature (including `|vid:...`),
+/// base signature, manual query override (`ov:`), and YouTube Content ID (`cid:`), so Refetch never
+/// falls back onto a stale variant key.
 pub fn clear_cached_entry_for_ctx(ctx: &TrackContext, duration: f64, pcfg: ProviderConfig) {
     let base_sig = track_signature(&ctx.title, &ctx.artist);
-    if !base_sig.is_empty() {
+    let scoped = scoped_cache_sig_for_ctx(ctx, &base_sig);
+    if !scoped.is_empty() {
+        clear_cached_entry(&scoped, duration, pcfg);
+    }
+    if !base_sig.is_empty() && scoped != base_sig {
         clear_cached_entry(&base_sig, duration, pcfg);
     }
     if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
@@ -259,6 +363,10 @@ fn evaluate_cache_entry(entry: DiskCacheEntry, now_secs: i64, ai_ready: bool) ->
     CacheLookup::Hit(Box::new(item), cands)
 }
 
+fn write_cache_file_atomic(path: &std::path::Path, json: &str) {
+    crate::config::write_file_atomic(path, json.as_bytes());
+}
+
 fn load_cached(cache_key: &str, ai_ready: bool) -> CacheLookup {
     let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -285,7 +393,7 @@ fn save_cached(cache_key: &str, matched: &MatchedLyrics, candidates: &[MatchedLy
         candidates: candidates.iter().take(5).cloned().collect(),
     };
     if let Ok(json) = serde_json::to_string(&entry) {
-        let _ = fs::write(path, json);
+        write_cache_file_atomic(&path, &json);
     }
 }
 
@@ -299,13 +407,17 @@ fn save_negative_cache(cache_key: &str, ai_tried: bool) {
         candidates: Vec::new(),
     };
     if let Ok(json) = serde_json::to_string(&entry) {
-        let _ = fs::write(path, json);
+        write_cache_file_atomic(&path, &json);
     }
 }
 
+const PERIODIC_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
 pub struct LyricsFetcher {
     client: OnceLock<reqwest::Client>,
+    ai_client: OnceLock<reqwest::Client>,
     amll: AmllProvider,
+    last_prune: std::sync::Mutex<std::time::Instant>,
 }
 
 enum ProviderOutcome {
@@ -485,19 +597,6 @@ fn rank_and_pick_from_pool(pool: ProviderPool<'_>) -> Option<PoolSelection> {
         }
     }
 
-    let has_tight_duration_lrc = ex_res
-        .as_ref()
-        .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0))
-        || diverse_lrclib
-            .iter()
-            .any(|m| duration_within(m.matched_duration, target_dur, 6.0))
-        || qq_res
-            .as_ref()
-            .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0))
-        || ne_res
-            .as_ref()
-            .is_some_and(|m| eligible(m) && duration_within(m.matched_duration, target_dur, 6.0));
-
     let ne_ref = ne_res.clone();
     let qq_ref = qq_res.clone();
 
@@ -521,9 +620,34 @@ fn rank_and_pick_from_pool(pool: ProviderPool<'_>) -> Option<PoolSelection> {
         }
     }
 
+    pick_best_from_candidates(
+        candidates,
+        target_dur,
+        provider_priority,
+        ne_ref.as_ref(),
+        qq_ref.as_ref(),
+    )
+}
+
+/// Shared final pool ranker (used by BOTH single-wave `rank_and_pick_from_pool` AND multi-wave
+/// `run_planned_search` so Wave 1 + Wave 2 combined pools preserve consensus, provider routing,
+/// AMLL duration guard, bilingual translation attachment, and cross-provider timing calibration).
+fn pick_best_from_candidates(
+    mut candidates: Vec<MatchedLyrics>,
+    target_dur: Option<f64>,
+    provider_priority: &[ProviderId],
+    ne_ref: Option<&MatchedLyrics>,
+    qq_ref: Option<&MatchedLyrics>,
+) -> Option<PoolSelection> {
     if candidates.is_empty() {
         return None;
     }
+
+    let has_tight_duration_lrc = candidates.iter().any(|m| {
+        m.format != LyricFormat::Ttml
+            && !m.is_plain
+            && duration_within(m.matched_duration, target_dur, 6.0)
+    });
 
     // Compute Cross-Provider Content Consensus across all distinct providers in the pool
     let consensus = compute_cross_provider_consensus(&candidates);
@@ -538,6 +662,10 @@ fn rank_and_pick_from_pool(pool: ProviderPool<'_>) -> Option<PoolSelection> {
             + provider_routing_bonus(&m.provider, provider_priority)
             + line_bonus
             + cons_adj;
+        // Prefer synced over plain when both enter a combined Wave 1 + Wave 2 pool
+        if m.is_plain {
+            sc -= 500.0;
+        }
         // Guard AMLL against severe duration mismatch (>18s, e.g. 5:00 MV vs 3:25 album TTML)
         // when another provider has a tight duration match!
         if m.format == LyricFormat::Ttml
@@ -565,12 +693,25 @@ fn rank_and_pick_from_pool(pool: ProviderPool<'_>) -> Option<PoolSelection> {
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Attach duration-checked bilingual secondary track to LRCLIB winners when available
+    let ne_from_pool = ne_ref.cloned().or_else(|| {
+        ranked
+            .iter()
+            .find(|(m, _)| canonical_provider_family(&m.provider) == "netease")
+            .map(|(m, _)| m.clone())
+    });
+    let qq_from_pool = qq_ref.cloned().or_else(|| {
+        ranked
+            .iter()
+            .find(|(m, _)| canonical_provider_family(&m.provider) == "qqmusic")
+            .map(|(m, _)| m.clone())
+    });
     for (cand, _) in &mut ranked {
         if cand.secondary_lrc.is_none()
             && (cand.provider == "lrclib_exact" || cand.provider == "lrclib_cleaned")
         {
-            cand.secondary_lrc = compatible_secondary(ne_ref.as_ref(), cand.matched_duration)
-                .or_else(|| compatible_secondary(qq_ref.as_ref(), cand.matched_duration));
+            cand.secondary_lrc =
+                compatible_secondary(ne_from_pool.as_ref(), cand.matched_duration)
+                    .or_else(|| compatible_secondary(qq_from_pool.as_ref(), cand.matched_duration));
         }
     }
 
@@ -721,7 +862,30 @@ impl LyricsFetcher {
     pub fn new() -> Self {
         Self {
             client: OnceLock::new(),
+            ai_client: OnceLock::new(),
             amll: AmllProvider::new(),
+            last_prune: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    fn maybe_schedule_periodic_cache_prune(&self) {
+        let should_prune = self
+            .last_prune
+            .lock()
+            .map(|mut t| {
+                if t.elapsed() >= PERIODIC_PRUNE_INTERVAL {
+                    *t = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_prune {
+            tokio::task::spawn_blocking(|| {
+                crate::config::prune_disk_cache(90, 800);
+                crate::config::prune_resolve_cache(30, 600);
+            });
         }
     }
 
@@ -731,12 +895,54 @@ impl LyricsFetcher {
         self.client
             .get_or_init(|| {
                 reqwest::Client::builder()
-                    .user_agent("FloatLyric/0.4.0 (https://github.com/AcAndie/Float_Lyric)")
+                    .user_agent(concat!(
+                        "FloatLyric/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (https://github.com/AcAndie/Float_Lyric)"
+                    ))
                     .timeout(Duration::from_secs(7))
                     .pool_max_idle_per_host(1)
                     .pool_idle_timeout(Duration::from_secs(15))
                     .build()
-                    .expect("Failed to create HTTP client")
+                    .unwrap_or_else(|e| {
+                        crate::logger::log_warn(&format!(
+                            "Custom reqwest client build failed ({e}); building minimal timed client"
+                        ));
+                        reqwest::Client::builder()
+                            .timeout(Duration::from_secs(7))
+                            .build()
+                            .expect("fallback reqwest client with timeout")
+                    })
+            })
+            .clone()
+    }
+
+    /// Dedicated no-redirect HTTP client for AI endpoints & thumbnails so HTTP 3xx redirects
+    /// can never bypass `validate_ai_base_url` / `verify_ai_endpoint_dns` SSRF checks.
+    fn ai_http_client(&self) -> reqwest::Client {
+        self.ai_client
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .user_agent(concat!(
+                        "FloatLyric/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (https://github.com/AcAndie/Float_Lyric)"
+                    ))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(15))
+                    .pool_max_idle_per_host(1)
+                    .pool_idle_timeout(Duration::from_secs(15))
+                    .build()
+                    .unwrap_or_else(|e| {
+                        crate::logger::log_warn(&format!(
+                            "Custom AI reqwest client build failed ({e}); building minimal no-redirect client"
+                        ));
+                        reqwest::Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .timeout(Duration::from_secs(15))
+                            .build()
+                            .expect("fallback no-redirect AI client")
+                    })
             })
             .clone()
     }
@@ -753,12 +959,12 @@ impl LyricsFetcher {
         req: &AiTracklistRequest,
         ai_cfg: &AiConfig,
     ) -> AiTracklistResponse {
-        let client = self.http_client();
+        let client = self.ai_http_client();
         resolver::extract_tracklist_with_ai(&client, req, ai_cfg).await
     }
 
     pub async fn list_ai_models(&self, req: &AiModelsRequest) -> AiModelsResponse {
-        let client = self.http_client();
+        let client = self.ai_http_client();
         resolver::list_ai_models(&client, req).await
     }
 
@@ -799,53 +1005,26 @@ impl LyricsFetcher {
             .run_provider_race(client, resolved, duration, wave2_cfg)
             .await;
         let combined_net = r1.any_network_ok || r2.any_network_ok;
-        let mut combined_pool = merge_candidate_lists(r1.candidates, r2.candidates);
+        let combined_pool = merge_candidate_lists(r1.candidates, r2.candidates);
         let target_dur = resolve_target_duration(duration, resolved.canonical_duration);
 
-        let (winner, timing_hint) = match (r1.winner, r2.winner) {
-            (Some(mut a), Some(mut b)) => {
-                // Re-score combined pool with cross-provider consensus across Wave 1 + Wave 2!
-                let cons = compute_cross_provider_consensus(&combined_pool);
-                for (cand, c) in combined_pool.iter_mut().zip(cons.iter()) {
-                    cand.consensus_count = c.agreeing_providers;
-                }
-                if let Some(ca) = combined_pool.iter().find(|c| c.raw_lrc == a.raw_lrc) {
-                    a.consensus_count = ca.consensus_count;
-                }
-                if let Some(cb) = combined_pool.iter().find(|c| c.raw_lrc == b.raw_lrc) {
-                    b.consensus_count = cb.consensus_count;
-                }
-                let a_eff = a.match_score
-                    + format_quality_bonus(a.format)
-                    + (a.consensus_count.min(2) as f64) * 140.0;
-                let b_eff = b.match_score
-                    + format_quality_bonus(b.format)
-                    + (b.consensus_count.min(2) as f64) * 140.0;
-                let chosen = if (a.is_plain && !b.is_plain)
-                    || (a.is_plain == b.is_plain && b_eff > a_eff)
-                {
-                    b
-                } else {
-                    a
-                };
-                // Keep chosen winner at index 0
-                if let Some(pos) = combined_pool.iter().position(|c| c.raw_lrc == chosen.raw_lrc) {
-                    combined_pool.swap(0, pos);
-                }
-                let hint = calibrate_timing_across_providers(&chosen, &combined_pool, target_dur)
-                    .or(r1.timing_hint)
-                    .or(r2.timing_hint);
-                (Some(chosen), hint)
-            }
-            (Some(a), None) => (Some(a), r1.timing_hint),
-            (None, Some(b)) => (Some(b), r2.timing_hint),
-            (None, None) => (None, None),
-        };
+        // Re-rank the unified Wave 1 + Wave 2 pool through `pick_best_from_candidates` so consensus,
+        // provider routing bonus, AMLL duration guard, bilingual attachment, and timing calibration all apply!
+        if let Some(sel) =
+            pick_best_from_candidates(combined_pool, target_dur, &resolved.provider_priority, None, None)
+        {
+            return RaceResult {
+                any_network_ok: combined_net,
+                winner: Some(sel.winner),
+                candidates: sel.candidates,
+                timing_hint: sel.timing_hint.or(r1.timing_hint).or(r2.timing_hint),
+            };
+        }
         RaceResult {
             any_network_ok: combined_net,
-            winner,
-            candidates: combined_pool,
-            timing_hint,
+            winner: r1.winner.or(r2.winner),
+            candidates: Vec::new(),
+            timing_hint: r1.timing_hint.or(r2.timing_hint),
         }
     }
 
@@ -892,9 +1071,10 @@ impl LyricsFetcher {
             let h = all_hyps.clone();
             let tags = query_tags.clone();
             let iso = expected_iso_lang.clone();
+            let amll_dur = target_dur.unwrap_or(duration);
             set.spawn(async move {
                 let (ok, res) = amll
-                    .search(c, h, tags, duration, artist_trusted, expected_lang, iso)
+                    .search(c, h, tags, amll_dur, artist_trusted, expected_lang, iso)
                     .await;
                 ProviderOutcome::Amll(ok, res)
             });
@@ -1509,40 +1689,49 @@ impl LyricsFetcher {
         pcfg: ProviderConfig,
         ai_cfg: AiConfig,
     ) -> MatchOutcome {
+        self.maybe_schedule_periodic_cache_prune();
+
         let base_sig = track_signature(&ctx.title, &ctx.artist);
-        let cache_sig = if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
-            format!("{base_sig}|ov:{}", track_signature(ov_t, ov_a))
-        } else if let Some(ref ma) = ctx.music_attribution {
-            format!("{base_sig}|cid:{}", track_signature(&ma.track, &ma.artist))
-        } else {
-            base_sig.clone()
-        };
+        let cache_sig = scoped_cache_sig_for_ctx(&ctx, &base_sig);
         let cache_key = track_cache_key(&cache_sig, ctx.duration, pcfg);
 
-        // Tier 0: Permanent user manual .lrc/.ttml override
-        if let Some(ov) = load_manual_override(&base_sig, ctx.duration) {
-            return MatchOutcome {
-                resolved_title: ctx.title,
-                resolved_artist: ctx.artist,
-                resolved_source: "Tệp .lrc cục bộ".to_string(),
-                resolved_providers: Vec::new(),
-                resolved_keywords: Vec::new(),
-                resolved_iso_lang: String::new(),
-                ai_reason: String::new(),
-                ai_ocr_text: String::new(),
-                is_non_music: false,
-                candidates: vec![ov.clone()],
-                auto_sync_hint: None,
-                studio_duration_hint: None,
-                matched: Some(ov),
-            };
+        // Tier 0: Permanent user manual .lrc/.ttml override (loaded via spawn_blocking; bypassed on force_ai)
+        if !force_ai {
+            let ov_vid = ctx.video_id.clone();
+            let ov_sig = base_sig.clone();
+            let ov_dur = ctx.duration;
+            if let Ok(Some(ov)) = tokio::task::spawn_blocking(move || {
+                load_manual_override_for(&ov_vid, &ov_sig, ov_dur)
+            })
+            .await
+            {
+                return MatchOutcome {
+                    resolved_title: ctx.title,
+                    resolved_artist: ctx.artist,
+                    resolved_source: "Tệp .lrc cục bộ".to_string(),
+                    resolved_providers: Vec::new(),
+                    resolved_keywords: Vec::new(),
+                    resolved_iso_lang: String::new(),
+                    ai_reason: String::new(),
+                    ai_ocr_text: String::new(),
+                    is_non_music: false,
+                    candidates: vec![ov.clone()],
+                    auto_sync_hint: None,
+                    studio_duration_hint: None,
+                    matched: Some(ov),
+                };
+            }
         }
 
-        // Tier 1: Local disk cache (skip when bypass_cache or force_ai)
+        // Tier 1: Local disk cache via spawn_blocking (skip when bypass_cache or force_ai)
         let ai_ready = ai_cfg.is_ready();
         let proactive_ai = should_run_proactive_ai(&ctx, &ai_cfg);
         if !bypass_cache && !force_ai {
-            match load_cached(&cache_key, ai_ready) {
+            let ck = cache_key.clone();
+            let cached_res = tokio::task::spawn_blocking(move || load_cached(&ck, ai_ready))
+                .await
+                .unwrap_or(CacheLookup::Miss);
+            match cached_res {
                 CacheLookup::Hit(cached_box, cached_cands) => {
                     let cached = *cached_box;
                     // If user enabled AI auto-verify for YouTube/SoundCloud and the cached hit came
@@ -1615,11 +1804,12 @@ impl LyricsFetcher {
         }
 
         let client = self.http_client();
+        let ai_client = self.ai_http_client();
         let mut ai_ran = false;
         let mut resolved = if (force_ai || proactive_ai) && ai_ready {
             let local = resolver::resolve_local(&ctx);
             ai_ran = true;
-            match resolver::resolve_with_ai(&client, &ctx, &ai_cfg, &local, force_ai || bypass_cache)
+            match resolver::resolve_with_ai(&ai_client, &ctx, &ai_cfg, &local, force_ai || bypass_cache)
                 .await
             {
                 Some(ai_res) => {
@@ -1672,7 +1862,7 @@ impl LyricsFetcher {
         if needs_ai_rescue {
             ai_ran = true;
             if let Some(ai_resolved) =
-                resolver::resolve_with_ai(&client, &ctx, &ai_cfg, &resolved, bypass_cache).await
+                resolver::resolve_with_ai(&ai_client, &ctx, &ai_cfg, &resolved, bypass_cache).await
             {
                 if should_abort_online_search_for_youtube_cc(&ai_resolved) {
                     return MatchOutcome {
@@ -1740,7 +1930,13 @@ impl LyricsFetcher {
                 .into_iter()
                 .map(|c| annotate_resolved(c, &resolved))
                 .collect();
-            save_cached(&cache_key, &annotated, &annotated_cands);
+            let ck_save = cache_key.clone();
+            let ann_save = annotated.clone();
+            let cands_save = annotated_cands.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                save_cached(&ck_save, &ann_save, &cands_save);
+            })
+            .await;
             return MatchOutcome {
                 resolved_title: resolved.canonical_title,
                 resolved_artist: resolved.canonical_artist,
@@ -1759,7 +1955,11 @@ impl LyricsFetcher {
         }
 
         if any_network_ok {
-            save_negative_cache(&cache_key, ai_ran);
+            let ck_neg = cache_key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                save_negative_cache(&ck_neg, ai_ran);
+            })
+            .await;
         }
 
         MatchOutcome {
@@ -2313,6 +2513,32 @@ Cảm ơn mọi người đã xem!";
             version_tag_penalty("Cắt Đôi Nỗi Sầu (Vinahouse Remix)", &plan_vh.query_tags);
         let pen_orig_cand = version_tag_penalty("Cắt Đôi Nỗi Sầu", &plan_vh.query_tags);
         assert!(pen_remix_cand < pen_orig_cand);
+
+        // Real DJ artists MUST NOT be falsely penalized as StructuralRemix
+        assert!(detect_version_tags("Lean On DJ Snake").is_empty());
+        assert!(detect_version_tags("Wild Thoughts DJ Khaled").is_empty());
+        assert_eq!(
+            crate::providers::classify_version_kind(&detect_version_tags("Song (DJ Remix)")),
+            VersionKind::StructuralRemix
+        );
+
+        // "Speed Up Ver", "Sped Up Version", "Slowed + Reverb Edit" -> LinearTempoShift (auto rate!)
+        for title in [
+            "Cupid (Sped Up Version)",
+            "Nơi Này Có Anh (Speed Up Ver)",
+            "After Dark (Slowed + Reverb Edit)",
+        ] {
+            let tags = detect_version_tags(title);
+            assert_eq!(
+                crate::providers::classify_version_kind(&tags),
+                VersionKind::LinearTempoShift,
+                "Expected LinearTempoShift for '{title}', got tags={tags:?}"
+            );
+        }
+
+        // "Speed Up" and "Sped Up" unify to the same canonical tag (zero mismatch penalty!)
+        let su_tags = detect_version_tags("Cupid (Speed Up)");
+        assert_eq!(version_tag_penalty("Cupid (Sped Up)", &su_tags), 0.0);
     }
 
     #[test]
@@ -2854,5 +3080,59 @@ Cảm ơn mọi người đã xem!";
         assert_eq!(resolved.canonical_title, "海屿你");
         assert_eq!(resolved.canonical_artist, "马也_Crabbit");
         assert_eq!(resolved.expected_lang, ScriptLang::Chinese);
+    }
+
+    #[test]
+    fn test_vietnamese_lofi_collab_and_tilde_lyric_quote_cleaned() {
+        let hyps = generate_query_hypotheses(
+            "Về Quê Ngoại (Lofi Ver.) x Bolero Lofi | Đạt Long Vinh ~ Anh xin mời em đi về miền quê xa lắc lơ...",
+            "Bolero Lofi",
+        );
+        assert_eq!(hyps[0].0, "Về Quê Ngoại");
+        assert_eq!(hyps[0].1, "Đạt Long Vinh");
+    }
+
+    #[test]
+    fn test_override_video_id_isolation_and_txt_duration() {
+        let dir = std::env::temp_dir().join(format!("fl_p1_ov_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sig = "p1_unit_test_iso_artist|p1_unit_test_iso_song";
+        let vid = "p1YtIsoVid99";
+
+        // Save Spotify override (empty video_id)
+        save_manual_override_for_in(&dir, "", sig, 240.0, "[00:05.00] Spotify line").unwrap();
+        assert!(has_manual_override_for_in(&dir, "", sig, 240.0));
+        // YouTube video MUST NOT inherit Spotify's override!
+        assert!(
+            load_manual_override_for_in(&dir, vid, sig, 240.0).is_none(),
+            "YouTube video leaked Spotify override!"
+        );
+        assert!(
+            !has_manual_override_for_in(&dir, vid, sig, 240.0),
+            "has_manual_override_for leaked Spotify override onto YouTube!"
+        );
+
+        // Save YouTube Plain .txt override with 315s duration
+        save_manual_override_for_in(&dir, vid, sig, 315.0, "Plain line one\nPlain line two")
+            .unwrap();
+        let loaded =
+            load_manual_override_for_in(&dir, vid, sig, 315.0).expect("load YT plain override");
+        assert!(
+            (loaded.duration - 315.0).abs() < 0.1,
+            "Plain .txt override lost track duration (got {})",
+            loaded.duration
+        );
+
+        // Clearing YouTube override MUST NOT delete Spotify's override!
+        clear_manual_override_for_in(&dir, vid, sig, 240.0);
+        assert!(load_manual_override_for_in(&dir, vid, sig, 240.0).is_none());
+        assert!(
+            load_manual_override_for_in(&dir, "", sig, 240.0).is_some(),
+            "Clearing YouTube override deleted Spotify override!"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

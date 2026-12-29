@@ -73,7 +73,14 @@ pub const CMD_TOGGLE_AUTO_SYNC_CC: usize = 1091;
 pub const CMD_RESYNC_CC: usize = 1092;
 pub const CMD_CHECK_UPDATE: usize = 1093;
 pub const CMD_INSTALL_UPDATE: usize = 1094;
+pub const CMD_TOGGLE_AUTO_CHECK_UPDATES: usize = 1095;
 pub const CMD_QUIT: usize = 1099;
+
+/// Escapes `&` to `&&` so dynamic song titles or app names (`Simon & Garfunkel`, `R&B`)
+/// never render as Win32 menu underline mnemonics.
+fn escape_menu_ampersands(s: &str) -> String {
+    s.replace('&', "&&")
+}
 
 // Dynamic SMTC source filtering menu IDs
 pub const CMD_SMTC_AUTO: usize = 1100;
@@ -108,12 +115,12 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
     } else {
         format!(
             "{} [{}]",
-            snap.track_title.chars().take(30).collect::<String>(),
-            if snap.source_badge.is_empty() {
+            escape_menu_ampersands(&snap.track_title.chars().take(30).collect::<String>()),
+            escape_menu_ampersands(if snap.source_badge.is_empty() {
                 "SMTC"
             } else {
                 &snap.source_badge
-            }
+            })
         )
     };
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(status_line));
@@ -316,8 +323,8 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
     if let Ok(sub) = CreatePopupMenu() {
         let items = [
             (CMD_BG_0, 0.0f32, w!("Ẩn nền hoàn toàn (Chỉ hiện chữ)")),
-            (CMD_BG_20, 0.22, w!("Nền mờ nhẹ (20%)")),
-            (CMD_BG_40, 0.42, w!("Nền mờ vừa (40%)")),
+            (CMD_BG_20, 0.20, w!("Nền mờ nhẹ (20%)")),
+            (CMD_BG_40, 0.40, w!("Nền mờ vừa (40%)")),
         ];
         for (id, val, label) in items {
             let f = MF_STRING
@@ -443,10 +450,11 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
                     .smtc_blocked_apps
                     .iter()
                     .any(|b| b.eq_ignore_ascii_case(app_id));
+                let app_lbl = escape_menu_ampersands(&friendly_app_label(app_id));
                 let label = if is_blocked {
-                    format!("Ghim: {} (đang bỏ qua)", friendly_app_label(app_id))
+                    format!("Ghim: {app_lbl} (đang bỏ qua)")
                 } else {
-                    format!("Ghim: {}", friendly_app_label(app_id))
+                    format!("Ghim: {app_lbl}")
                 };
                 let f = MF_STRING | if is_pinned { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(sub, f, CMD_SMTC_PIN_BASE + i, &HSTRING::from(label));
@@ -456,7 +464,7 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
         if !snap.current_smtc_app_id.is_empty() {
             let blk_label = format!(
                 "Bỏ qua nguồn hiện tại ({})",
-                friendly_app_label(&snap.current_smtc_app_id)
+                escape_menu_ampersands(&friendly_app_label(&snap.current_smtc_app_id))
             );
             let _ = AppendMenuW(
                 sub,
@@ -558,6 +566,11 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
                 CMD_TOGGLE_AUTOSTART,
                 is_autostart_enabled(),
                 w!("Khởi động cùng Windows"),
+            ),
+            (
+                CMD_TOGGLE_AUTO_CHECK_UPDATES,
+                snap.cfg.auto_check_updates,
+                w!("Tự kiểm tra cập nhật khi mở app"),
             ),
         ];
         for (id, on, label) in items {

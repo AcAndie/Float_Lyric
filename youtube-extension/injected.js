@@ -5,8 +5,18 @@
 (function () {
   'use strict';
 
-  if (window.__flYtMainLoaded) return;
+  // Always tear down any prior MAIN-world instance so extension reloads & 1-click updates
+  // hot-upgrade injected.js seamlessly in already-open YouTube tabs without F5!
+  if (typeof window.__flYtMainCleanup === 'function') {
+    try {
+      window.__flYtMainCleanup();
+    } catch {
+      // Ignore cleanup error from older injected version
+    }
+  }
+  let instanceActive = true;
   window.__flYtMainLoaded = true;
+  window.__flYtMainVersion = 3;
 
   const POST_SOURCE = 'FLOAT_LYRIC_YT_MAIN';
   let resolvedVideoId = '';
@@ -144,19 +154,27 @@
   }
 
   function getCurrentVideoId() {
-    try {
-      const player = document.getElementById('movie_player');
-      if (player && typeof player.getVideoData === 'function') {
-        const vd = player.getVideoData();
-        if (vd && vd.video_id) return vd.video_id;
-      }
-    } catch {
-      // Ignore
-    }
+    // Prioritize URL (/shorts/<id> and ?v=<id>) BEFORE DOM player so Shorts opened
+    // after a regular watch page never read a stale #movie_player video_id!
+    const m = location.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
+    if (m) return m[1];
     const v = new URLSearchParams(location.search).get('v');
     if (v) return v;
-    const m = location.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
-    return m ? m[1] : '';
+    const playerIds = location.pathname.startsWith('/shorts/')
+      ? ['shorts-player', 'movie_player']
+      : ['movie_player', 'shorts-player'];
+    for (const pid of playerIds) {
+      try {
+        const player = document.getElementById(pid);
+        if (player && typeof player.getVideoData === 'function') {
+          const vd = player.getVideoData();
+          if (vd && vd.video_id) return vd.video_id;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return '';
   }
 
   function emitCaptions(videoId, lang, cues, userEnabled, isAsr) {
@@ -188,20 +206,27 @@
   // 1. Hook window.fetch to transparently clone YouTube's OWN authenticated timedtext json3 calls
   // (Fired whenever the user has CC active on the YouTube player!)
   const origFetch = window.fetch;
-  window.fetch = function (...args) {
-    const reqUrl = toUrlString(args[0]);
+  const wrappedFetch = function (...args) {
     const promise = origFetch.apply(this, args);
+    if (!instanceActive) return promise;
+    const reqUrl = toUrlString(args[0]);
     if (reqUrl.includes('/api/timedtext')) {
       promise
         .then((res) => {
-          if (!res || !res.ok) return;
+          if (!instanceActive || !res || !res.ok) return;
           const cloned = res.clone();
           cloned
             .text()
             .then((txt) => {
-              if (!txt || !txt.trim().startsWith('{')) return;
-              const json = JSON.parse(txt);
-              const cues = parseJson3ToCues(json);
+              if (!instanceActive) return;
+              const trimmed = (txt || '').trim();
+              if (!trimmed) return;
+              let cues = [];
+              if (trimmed.startsWith('{')) {
+                cues = parseJson3ToCues(JSON.parse(trimmed));
+              } else if (trimmed.startsWith('<')) {
+                cues = parseXmlTimedtextToCues(trimmed);
+              }
               if (cues.length > 0) {
                 emitCaptions(
                   extractVideoIdFromUrl(reqUrl),
@@ -218,24 +243,34 @@
     }
     return promise;
   };
+  window.fetch = wrappedFetch;
 
   // 2. Hook XMLHttpRequest for players still requesting timedtext via XHR
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this._flUrl = toUrlString(url);
+  const wrappedOpen = function (method, url, ...rest) {
+    if (instanceActive) {
+      this._flUrl = toUrlString(url);
+    }
     return origOpen.call(this, method, url, ...rest);
   };
-  XMLHttpRequest.prototype.send = function (...args) {
-    if (this._flUrl && this._flUrl.includes('/api/timedtext')) {
+  const wrappedSend = function (...args) {
+    if (instanceActive && this._flUrl && this._flUrl.includes('/api/timedtext')) {
       this.addEventListener('load', () => {
+        if (!instanceActive) return;
         try {
           if (
             this.status === 200 &&
-            typeof this.responseText === 'string' &&
-            this.responseText.trim().startsWith('{')
+            (this.responseType === '' || this.responseType === 'text') &&
+            typeof this.responseText === 'string'
           ) {
-            const cues = parseJson3ToCues(JSON.parse(this.responseText));
+            const trimmed = this.responseText.trim();
+            let cues = [];
+            if (trimmed.startsWith('{')) {
+              cues = parseJson3ToCues(JSON.parse(trimmed));
+            } else if (trimmed.startsWith('<')) {
+              cues = parseXmlTimedtextToCues(trimmed);
+            }
             if (cues.length > 0) {
               emitCaptions(
                 extractVideoIdFromUrl(this._flUrl),
@@ -253,6 +288,8 @@
     }
     return origSend.apply(this, args);
   };
+  XMLHttpRequest.prototype.open = wrappedOpen;
+  XMLHttpRequest.prototype.send = wrappedSend;
 
   // 3. Fresh SPA Data Tracking (`yt-page-data-updated`)
   function getVerifiedPageData(videoId) {
@@ -276,16 +313,21 @@
     if (latestSpaPlayerResp?.videoDetails?.videoId === videoId) {
       return latestSpaPlayerResp;
     }
-    try {
-      const player = document.getElementById('movie_player');
-      if (player && typeof player.getPlayerResponse === 'function') {
-        const resp = player.getPlayerResponse();
-        if (resp?.videoDetails?.videoId === videoId) {
-          return resp;
+    const playerIds = location.pathname.startsWith('/shorts/')
+      ? ['shorts-player', 'movie_player']
+      : ['movie_player', 'shorts-player'];
+    for (const pid of playerIds) {
+      try {
+        const player = document.getElementById(pid);
+        if (player && typeof player.getPlayerResponse === 'function') {
+          const resp = player.getPlayerResponse();
+          if (resp?.videoDetails?.videoId === videoId) {
+            return resp;
+          }
         }
+      } catch {
+        // Ignore
       }
-    } catch {
-      // Ignore
     }
     const initial = window.ytInitialPlayerResponse;
     if (initial?.videoDetails?.videoId === videoId) {
@@ -625,9 +667,10 @@
 
   function withTimedtextFmt(baseUrl, fmt) {
     if (!baseUrl) return '';
-    return baseUrl.includes('fmt=')
-      ? baseUrl.replace(/fmt=[^&]+/, `fmt=${fmt}`)
-      : `${baseUrl}&fmt=${fmt}`;
+    if (/([?&])fmt=[^&]*/.test(baseUrl)) {
+      return baseUrl.replace(/([?&])fmt=[^&]*/, `$1fmt=${fmt}`);
+    }
+    return `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}fmt=${fmt}`;
   }
 
   async function fetchSpecificCaptionTrack(videoId, chosen) {
@@ -727,7 +770,7 @@
   }
 
   // Listen for YouTube's native SPA data update event so `ytInitialData` is ALWAYS fresh!
-  document.addEventListener('yt-page-data-updated', (ev) => {
+  function onPageDataUpdated(ev) {
     try {
       const pd = ev?.detail?.pageData;
       if (pd?.response) latestSpaData = pd.response;
@@ -741,9 +784,10 @@
     } catch {
       // Ignore
     }
-  });
+  }
+  document.addEventListener('yt-page-data-updated', onPageDataUpdated);
 
-  window.addEventListener('message', (ev) => {
+  function onContentMessage(ev) {
     if (ev.source !== window || ev.origin !== location.origin) return;
     if (!ev.data || ev.data.source !== 'FLOAT_LYRIC_YT_CONTENT') return;
     if (ev.data.type === 'REQUEST_CAPTIONS') {
@@ -781,5 +825,19 @@
       }
       void tryFetchPlayerCaptionTrack(reqId, 0, lang);
     }
-  });
+  }
+  window.addEventListener('message', onContentMessage);
+
+  // Allow seamless MAIN-world hot-upgrade on extension reload/1-click update without F5!
+  // Only restore window.fetch/XHR when still pointing at our exact wrapper so third-party hooks are never clobbered.
+  window.__flYtMainCleanup = () => {
+    instanceActive = false;
+    clearTimeout(retryTimer);
+    document.removeEventListener('yt-page-data-updated', onPageDataUpdated);
+    window.removeEventListener('message', onContentMessage);
+    if (window.fetch === wrappedFetch) window.fetch = origFetch;
+    if (XMLHttpRequest.prototype.open === wrappedOpen) XMLHttpRequest.prototype.open = origOpen;
+    if (XMLHttpRequest.prototype.send === wrappedSend) XMLHttpRequest.prototype.send = origSend;
+    window.__flYtMainLoaded = false;
+  };
 })();

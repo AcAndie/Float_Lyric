@@ -23,7 +23,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const RESOLVE_CACHE_TTL_SECS: i64 = 30 * 24 * 3600; // 30 days
 const CATALOG_TIMEOUT_MS: u64 = 2200;
@@ -175,15 +175,21 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub fn sanitize_inline_jpeg_b64(raw: &str) -> Option<String> {
+/// Sanitizes an inline data-URI or raw base64 image frame and returns `(mime_type, clean_b64)`.
+pub fn sanitize_inline_image_b64(raw: &str) -> Option<(&'static str, String)> {
     let trimmed = raw.trim();
-    let payload = trimmed
+    let (prefix_mime, payload) = if let Some(p) = trimmed
         .strip_prefix("data:image/jpeg;base64,")
         .or_else(|| trimmed.strip_prefix("data:image/jpg;base64,"))
-        .or_else(|| trimmed.strip_prefix("data:image/webp;base64,"))
-        .or_else(|| trimmed.strip_prefix("data:image/png;base64,"))
-        .unwrap_or(trimmed)
-        .trim();
+    {
+        (Some("image/jpeg"), p.trim())
+    } else if let Some(p) = trimmed.strip_prefix("data:image/png;base64,") {
+        (Some("image/png"), p.trim())
+    } else if let Some(p) = trimmed.strip_prefix("data:image/webp;base64,") {
+        (Some("image/webp"), p.trim())
+    } else {
+        (None, trimmed)
+    };
     if payload.len() < 128 || payload.len() > MAX_INLINE_FRAME_B64_CHARS {
         return None;
     }
@@ -193,7 +199,17 @@ pub fn sanitize_inline_jpeg_b64(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(payload.to_string())
+    let detected_mime = base64::engine::general_purpose::STANDARD
+        .decode(&payload[..payload.len().min(32)])
+        .ok()
+        .and_then(|hdr| detect_image_mime(&hdr));
+    let mime = detected_mime.or(prefix_mime).unwrap_or("image/jpeg");
+    Some((mime, payload.to_string()))
+}
+
+#[cfg(test)]
+pub fn sanitize_inline_jpeg_b64(raw: &str) -> Option<String> {
+    sanitize_inline_image_b64(raw).map(|(_, b64)| b64)
 }
 
 async fn fetch_youtube_thumbnail_image(
@@ -230,16 +246,10 @@ async fn fetch_youtube_thumbnail_image(
         if !res.status().is_success() {
             continue;
         }
-        if res
-            .content_length()
-            .is_some_and(|len| len as usize > MAX_THUMBNAIL_BYTES)
-        {
-            continue;
-        }
-        let Ok(bytes) = res.bytes().await else {
+        let Ok(bytes) = read_response_bytes_bounded(res, MAX_THUMBNAIL_BYTES).await else {
             continue;
         };
-        if bytes.len() < 512 || bytes.len() > MAX_THUMBNAIL_BYTES {
+        if bytes.len() < 512 {
             continue;
         }
         let Some(mime_type) = detect_image_mime(&bytes) else {
@@ -255,12 +265,7 @@ async fn fetch_youtube_thumbnail_image(
     None
 }
 
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
+use crate::config::now_unix_secs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -318,17 +323,35 @@ struct CachedAiTracklistEntry {
     tracks: Vec<AiTracklistItem>,
 }
 
-fn load_json_cache<T: for<'de> Deserialize<'de>>(prefix: &str, key: &str) -> Option<T> {
-    let path = resolve_cache_dir().join(format!("{prefix}_{}.json", fnv1a_hex(key)));
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+fn write_json_atomic(path: &std::path::Path, json: &str) {
+    crate::config::write_file_atomic(path, json.as_bytes());
 }
 
-fn save_json_cache<T: Serialize>(prefix: &str, key: &str, value: &T) {
-    let path = resolve_cache_dir().join(format!("{prefix}_{}.json", fnv1a_hex(key)));
-    if let Ok(json) = serde_json::to_string(value) {
-        let _ = fs::write(path, json);
-    }
+async fn load_json_cache_async<T>(prefix: &'static str, key: String) -> Option<T>
+where
+    T: for<'de> Deserialize<'de> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let path = resolve_cache_dir().join(format!("{prefix}_{}.json", fnv1a_hex(&key)));
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn save_json_cache_async<T>(prefix: &'static str, key: String, value: T)
+where
+    T: Serialize + Send + 'static,
+{
+    let _ = tokio::task::spawn_blocking(move || {
+        let path = resolve_cache_dir().join(format!("{prefix}_{}.json", fnv1a_hex(&key)));
+        if let Ok(json) = serde_json::to_string(&value) {
+            write_json_atomic(&path, &json);
+        }
+    })
+    .await;
 }
 
 fn push_unique_hyp(list: &mut Vec<(String, String)>, t: String, a: String) {
@@ -355,23 +378,21 @@ fn push_unique_hyp(list: &mut Vec<(String, String)>, t: String, a: String) {
 
 fn build_remix_hyps(
     base_hyps: &[(String, String)],
-    raw_title: &str,
+    seeded_remix_hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
 ) -> Vec<(String, String)> {
     if query_tags.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let plan = generate_search_plan(raw_title, "");
-    for h in plan.remix_hyps {
-        push_unique_hyp(&mut out, h.0, h.1);
+    for h in seeded_remix_hyps {
+        push_unique_hyp(&mut out, h.0.clone(), h.1.clone());
     }
     if let Some((bt, ba)) = base_hyps.first() {
         for preferred in [
             "vinahouse",
             "remix",
             "speed up",
-            "sped up",
             "slowed",
             "nightcore",
             "lofi",
@@ -396,8 +417,6 @@ fn build_remix_hyps(
 /// YouTube Content ID (`music_attribution`), structured description credits, keywords,
 /// and the fixed smart title/artist parser.
 pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
-    let query_tags = detect_version_tags(&format!("{} {}", ctx.title, ctx.artist));
-    let version_kind = classify_version_kind(&query_tags);
     let mut base_hyps: Vec<(String, String)> = Vec::new();
 
     // 0. User Manual Query Override (highest priority, 100% trusted)
@@ -405,6 +424,8 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         let tt = ov_t.trim().to_string();
         let aa = ov_a.trim().to_string();
         if !tt.is_empty() {
+            let query_tags = detect_version_tags(&format!("{} {}", ctx.title, ctx.artist));
+            let version_kind = classify_version_kind(&query_tags);
             for v in split_bilingual_pair(&tt) {
                 push_unique_hyp(&mut base_hyps, v, aa.clone());
             }
@@ -427,7 +448,8 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
             } else {
                 default_provider_priority_for_lang(expected_lang, version_kind)
             };
-            let remix_hyps = build_remix_hyps(&base_hyps, &tt, &query_tags);
+            let ov_plan = generate_search_plan(&tt, "");
+            let remix_hyps = build_remix_hyps(&base_hyps, &ov_plan.remix_hyps, &query_tags);
             return ResolvedTrack {
                 canonical_title: tt,
                 canonical_artist: aa.clone(),
@@ -591,10 +613,10 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
     let provider_priority = if !ctx.preferred_providers.is_empty() {
         ctx.preferred_providers.clone()
     } else {
-        default_provider_priority_for_lang(expected_lang, version_kind)
+        default_provider_priority_for_lang(expected_lang, plan.version_kind)
     };
 
-    let remix_hyps = build_remix_hyps(&base_hyps, &ctx.title, &query_tags);
+    let remix_hyps = build_remix_hyps(&base_hyps, &plan.remix_hyps, &plan.query_tags);
     let ai_directed = !ctx.preferred_providers.is_empty() && !ctx.search_keywords.is_empty();
 
     ResolvedTrack {
@@ -605,8 +627,8 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         base_hyps,
         remix_hyps,
         search_keywords: ctx.search_keywords.clone(),
-        query_tags,
-        version_kind,
+        query_tags: plan.query_tags,
+        version_kind: plan.version_kind,
         expected_lang,
         expected_iso_lang,
         artist_trusted,
@@ -746,7 +768,7 @@ async fn fetch_itunes_search(
     client: reqwest::Client,
     term: String,
     country: Option<&'static str>,
-) -> Vec<CatalogCandidate> {
+) -> (bool, Vec<CatalogCandidate>) {
     let mut params = vec![
         ("term", term.as_str()),
         ("media", "music"),
@@ -763,27 +785,39 @@ async fn fetch_itunes_search(
         .send()
         .await
     else {
-        return Vec::new();
+        return (false, Vec::new());
     };
     if !res.status().is_success() {
-        return Vec::new();
+        return (false, Vec::new());
     }
-    let Ok(txt) = res.text().await else {
-        return Vec::new();
+    let Ok(txt) = read_response_text_bounded(res, MAX_CATALOG_BODY_BYTES).await else {
+        return (false, Vec::new());
     };
-    parse_itunes_candidates(&txt)
-        .into_iter()
-        .map(|(title, artist, album, duration)| CatalogCandidate {
-            title,
-            artist,
-            album,
-            duration,
-            source: "iTunes",
-        })
-        .collect()
+    (
+        true,
+        parse_itunes_candidates(&txt)
+            .into_iter()
+            .map(|(title, artist, album, duration)| CatalogCandidate {
+                title,
+                artist,
+                album,
+                duration,
+                source: "iTunes",
+            })
+            .collect(),
+    )
 }
 
-async fn fetch_deezer_search(client: reqwest::Client, query: String) -> Vec<CatalogCandidate> {
+pub(crate) fn deezer_json_has_error(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+}
+
+async fn fetch_deezer_search(
+    client: reqwest::Client,
+    query: String,
+) -> (bool, Vec<CatalogCandidate>) {
     let Ok(res) = client
         .get("https://api.deezer.com/search")
         .query(&[("q", query.as_str()), ("limit", "6")])
@@ -791,24 +825,32 @@ async fn fetch_deezer_search(client: reqwest::Client, query: String) -> Vec<Cata
         .send()
         .await
     else {
-        return Vec::new();
+        return (false, Vec::new());
     };
     if !res.status().is_success() {
-        return Vec::new();
+        return (false, Vec::new());
     }
-    let Ok(txt) = res.text().await else {
-        return Vec::new();
+    let Ok(txt) = read_response_text_bounded(res, MAX_CATALOG_BODY_BYTES).await else {
+        return (false, Vec::new());
     };
-    parse_deezer_candidates(&txt)
-        .into_iter()
-        .map(|(title, artist, album, duration)| CatalogCandidate {
-            title,
-            artist,
-            album,
-            duration,
-            source: "Deezer",
-        })
-        .collect()
+    // Deezer returns HTTP 200 with `{"error":{"type":"Exception","code":4,"message":"Quota limit exceeded"}}`
+    if deezer_json_has_error(&txt) {
+        logger::log_warn("Deezer catalog quota/API error (skipping negative-cache mark)");
+        return (false, Vec::new());
+    }
+    (
+        true,
+        parse_deezer_candidates(&txt)
+            .into_iter()
+            .map(|(title, artist, album, duration)| CatalogCandidate {
+                title,
+                artist,
+                album,
+                duration,
+                source: "Deezer",
+            })
+            .collect(),
+    )
 }
 
 fn score_catalog_candidate(
@@ -922,7 +964,9 @@ pub async fn resolve_local_and_catalog(
     );
 
     if !bypass_cache {
-        if let Some(entry) = load_json_cache::<CachedCatalogEntry>("cat", &cache_key) {
+        if let Some(entry) =
+            load_json_cache_async::<CachedCatalogEntry>("cat", cache_key.clone()).await
+        {
             if now_unix_secs() - entry.cached_at_unix < RESOLVE_CACHE_TTL_SECS {
                 if entry.found && !entry.title.is_empty() {
                     apply_catalog_match(
@@ -943,21 +987,30 @@ pub async fn resolve_local_and_catalog(
         || detect_script_lang(&ctx.title) == ScriptLang::Vietnamese;
     let itunes_country = if is_vn_context { Some("VN") } else { None };
 
-    let it_handle = tokio::spawn(fetch_itunes_search(
+    // Use JoinSet (instead of detached tokio::spawn) so aborting on song change cancels both catalog queries!
+    let mut cat_set: tokio::task::JoinSet<(bool, Vec<CatalogCandidate>)> =
+        tokio::task::JoinSet::new();
+    cat_set.spawn(fetch_itunes_search(
         client.clone(),
         term.clone(),
         itunes_country,
     ));
-    let dz_handle = tokio::spawn(fetch_deezer_search(client.clone(), term.clone()));
-    let it_res = it_handle.await.unwrap_or_default();
-    let dz_res = dz_handle.await.unwrap_or_default();
+    cat_set.spawn(fetch_deezer_search(client.clone(), term.clone()));
 
-    let mut all_cands = it_res;
-    all_cands.extend(dz_res);
+    let mut any_catalog_network_ok = false;
+    let mut all_cands: Vec<CatalogCandidate> = Vec::new();
+    while let Some(res) = cat_set.join_next().await {
+        if let Ok((ok, cands)) = res {
+            any_catalog_network_ok |= ok;
+            all_cands.extend(cands);
+        }
+    }
 
     // If VN storefront returned empty for an international track with Vietnamese surrounding text, try global iTunes
     if all_cands.is_empty() && itunes_country.is_some() {
-        all_cands = fetch_itunes_search(client.clone(), term.clone(), None).await;
+        let (gl_ok, gl_cands) = fetch_itunes_search(client.clone(), term.clone(), None).await;
+        any_catalog_network_ok |= gl_ok;
+        all_cands = gl_cands;
     }
 
     let combined_ctx = format!(
@@ -992,10 +1045,10 @@ pub async fn resolve_local_and_catalog(
         } else {
             clean_a
         };
-        save_json_cache(
+        save_json_cache_async(
             "cat",
-            &cache_key,
-            &CachedCatalogEntry {
+            cache_key,
+            CachedCatalogEntry {
                 cached_at_unix: now_unix_secs(),
                 found: true,
                 title: final_t.clone(),
@@ -1004,7 +1057,8 @@ pub async fn resolve_local_and_catalog(
                 duration: cand.duration,
                 source: cand.source.to_string(),
             },
-        );
+        )
+        .await;
         apply_catalog_match(
             &mut resolved,
             final_t,
@@ -1013,11 +1067,12 @@ pub async fn resolve_local_and_catalog(
             cand.duration,
             cand.source.to_string(),
         );
-    } else {
-        save_json_cache(
+    } else if any_catalog_network_ok {
+        // Only write negative 30-day catalog cache when at least one catalog API actually responded cleanly!
+        save_json_cache_async(
             "cat",
-            &cache_key,
-            &CachedCatalogEntry {
+            cache_key,
+            CachedCatalogEntry {
                 cached_at_unix: now_unix_secs(),
                 found: false,
                 title: String::new(),
@@ -1026,7 +1081,8 @@ pub async fn resolve_local_and_catalog(
                 duration: None,
                 source: String::new(),
             },
-        );
+        )
+        .await;
     }
 
     resolved
@@ -1063,13 +1119,12 @@ fn apply_catalog_match(
     let cat_lang = detect_script_lang(&title);
     if cat_lang != ScriptLang::MixedOrUnknown {
         resolved.expected_lang = cat_lang;
-        if resolved.expected_iso_lang.is_empty() {
-            resolved.expected_iso_lang = infer_local_iso_lang(&title, cat_lang);
+        let inferred_iso = infer_local_iso_lang(&title, cat_lang);
+        if !inferred_iso.is_empty() {
+            resolved.expected_iso_lang = inferred_iso;
         }
-        if resolved.provider_priority.is_empty() {
-            resolved.provider_priority =
-                default_provider_priority_for_lang(cat_lang, resolved.version_kind);
-        }
+        resolved.provider_priority =
+            default_provider_priority_for_lang(cat_lang, resolved.version_kind);
     }
 }
 
@@ -1144,6 +1199,241 @@ pub fn parse_openai_text_response(raw_json: &str) -> Option<String> {
         .content
 }
 
+/// Validates Gemini model slugs (`[a-zA-Z0-9._-]`, no path traversal or query/fragment injection).
+pub fn is_valid_gemini_model_slug(model: &str) -> bool {
+    let m = model.trim();
+    !m.is_empty()
+        && m.len() <= 128
+        && !m.contains("..")
+        && !m.starts_with('.')
+        && !m.starts_with('-')
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+const MAX_CATALOG_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) async fn read_response_bytes_bounded(
+    mut res: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = res.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("Phản hồi HTTP vượt quá giới hạn ({max_bytes} bytes)"));
+        }
+    }
+    let cap = res
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|e| format!("Lỗi đọc luồng HTTP: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Phản hồi HTTP vượt quá giới hạn ({max_bytes} bytes)"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn read_response_text_bounded(
+    res: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_bounded(res, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|_| "Phản hồi HTTP không phải UTF-8 hợp lệ".to_string())
+}
+
+pub(crate) fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0 // 0.0.0.0/8 ("this host on this network")
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+                || (a == 198 && (b == 18 || b == 19)) // RFC 2544 benchmarking
+                || a >= 240 // reserved future use
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                if !v6.is_loopback() && !v6.is_unspecified() {
+                    return is_forbidden_ip(std::net::IpAddr::V4(v4));
+                }
+            }
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let seg1 = segs[1];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (seg0 == 0x0064 && seg1 == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+                || (seg0 == 0x2001 && seg1 == 0x0db8) // documentation
+        }
+    }
+}
+
+/// Validates an OpenAI-compatible AI endpoint URL against SSRF & plaintext key leaks using WHATWG URL parsing:
+/// - Rejects whitespace, control chars, backslashes (`\`), embedded credentials (`user:pass@`), query/fragment
+/// - Allows `http://` ONLY for explicit local loopback hosts (`localhost`, `127.0.0.1`, `[::1]`)
+///   and never pointing at Float Lyric's own bridge port (`18973`)
+/// - For `https://`, normalizes IP literals (blocking decimal/hex/octal/shorthand IPv4, IPv4-mapped IPv6,
+///   NAT64, link-local, RFC1918, CGNAT, loopback) and blocks cloud metadata / `.internal` hostnames
+pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Thiếu Endpoint URL".to_string());
+    }
+    if trimmed.len() > 512
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'?' || b == b'#' || b == b'\\')
+    {
+        return Err("Endpoint URL chứa ký tự không hợp lệ".to_string());
+    }
+
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Endpoint URL không hợp lệ".to_string())?;
+    let is_https = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => {
+            return Err(
+                "Endpoint URL phải bắt đầu bằng https:// (hoặc http://localhost cho Ollama)"
+                    .to_string(),
+            );
+        }
+    };
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Endpoint URL không được chứa thông tin đăng nhập (user:pass@)".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Endpoint URL không được chứa query hoặc fragment".to_string());
+    }
+
+    let Some(host_raw) = url.host_str() else {
+        return Err("Tên miền trong Endpoint URL không hợp lệ".to_string());
+    };
+    let host_lower = host_raw.to_ascii_lowercase();
+    if host_lower.is_empty() || host_lower.contains("..") || host_lower.ends_with('.') {
+        return Err("Tên miền trong Endpoint URL không hợp lệ".to_string());
+    }
+
+    let port = url.port_or_known_default();
+    let bare = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_lower);
+    let parsed_ip = bare.parse::<std::net::IpAddr>().ok();
+
+    let is_explicit_loopback = matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    let is_any_loopback = is_explicit_loopback
+        || parsed_ip.is_some_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        });
+
+    if is_any_loopback && port == Some(crate::bridge_http::BRIDGE_PORT) {
+        return Err(
+            "Không thể trỏ AI Endpoint về chính cổng Bridge cục bộ của Float Lyric".to_string(),
+        );
+    }
+
+    if !is_https {
+        if !is_explicit_loopback {
+            return Err(
+                "Chỉ cho phép HTTPS cho máy chủ AI từ xa (HTTP chỉ dành cho localhost/Ollama)"
+                    .to_string(),
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    if matches!(
+        host_lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".localhost")
+    {
+        return Err("Không cho phép gọi địa chỉ nội bộ làm AI Endpoint".to_string());
+    }
+
+    if let Some(ip) = parsed_ip {
+        if !is_explicit_loopback && is_forbidden_ip(ip) {
+            return Err("Không cho phép gọi địa chỉ IP nội bộ/link-local làm AI Endpoint".to_string());
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Resolves DNS for remote custom AI endpoints before connecting and rejects domains
+/// that resolve to loopback, RFC1918 private, CGNAT, or link-local/metadata IP addresses.
+async fn verify_ai_endpoint_dns(base_url: &str) -> Result<(), String> {
+    if is_local_ai_url(base_url) {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(base_url)
+        .map_err(|_| "Endpoint URL không hợp lệ".to_string())?;
+    let Some(host_raw) = url.host_str() else {
+        return Err("Tên miền trong Endpoint URL không hợp lệ".to_string());
+    };
+    let host_bare = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    if let Ok(ip) = host_bare.parse::<std::net::IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err("Không cho phép gọi địa chỉ IP nội bộ/link-local làm AI Endpoint".to_string());
+        }
+        return Ok(());
+    }
+
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host_bare, port)),
+    )
+    .await
+    .map_err(|_| "Hết thời gian phân giải tên miền AI Endpoint".to_string())?
+    .map_err(|e| format!("Không phân giải được tên miền AI Endpoint: {e}"))?;
+
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_forbidden_ip(addr.ip()) {
+            return Err(
+                "Tên miền AI Endpoint phân giải về địa chỉ IP nội bộ/link-local không được phép"
+                    .to_string(),
+            );
+        }
+    }
+    if !resolved_any {
+        return Err("Không tìm thấy địa chỉ IP cho tên miền AI Endpoint".to_string());
+    }
+    Ok(())
+}
+
 async fn call_llm_json_multimodal(
     client: &reqwest::Client,
     ai_cfg: &AiConfig,
@@ -1159,6 +1449,9 @@ async fn call_llm_json_multimodal(
     match ai_cfg.provider {
         AiProvider::Disabled => Err("AI đang tắt".to_string()),
         AiProvider::Gemini => {
+            if !is_valid_gemini_model_slug(&model) {
+                return Err("Tên model Gemini không hợp lệ".to_string());
+            }
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             );
@@ -1188,8 +1481,7 @@ async fn call_llm_json_multimodal(
                 .await
                 .map_err(|e| format!("Lỗi gọi Gemini API: {e}"))?;
             let status = res.status();
-            let txt = res
-                .text()
+            let txt = read_response_text_bounded(res, MAX_AI_RESPONSE_BYTES)
                 .await
                 .map_err(|e| format!("Lỗi đọc phản hồi Gemini: {e}"))?;
             if !status.is_success() {
@@ -1212,9 +1504,10 @@ async fn call_llm_json_multimodal(
                 .ok_or_else(|| "Gemini không trả về nội dung văn bản".to_string())
         }
         AiProvider::OpenAiCompatible => {
-            let base = ai_cfg.base_url.trim().trim_end_matches('/');
+            let base = validate_ai_base_url(&ai_cfg.base_url)?;
+            verify_ai_endpoint_dns(&base).await?;
             let url = if base.ends_with("/chat/completions") {
-                base.to_string()
+                base.clone()
             } else {
                 format!("{base}/chat/completions")
             };
@@ -1244,7 +1537,7 @@ async fn call_llm_json_multimodal(
                     { "role": "user", "content": user_content }
                 ]
             });
-            if !is_local_ai_url(base) {
+            if !is_local_ai_url(&base) {
                 body["response_format"] = serde_json::json!({ "type": "json_object" });
             }
             let mut req = client
@@ -1259,8 +1552,7 @@ async fn call_llm_json_multimodal(
                 .await
                 .map_err(|e| format!("Lỗi gọi AI endpoint: {e}"))?;
             let status = res.status();
-            let txt = res
-                .text()
+            let txt = read_response_text_bounded(res, MAX_AI_RESPONSE_BYTES)
                 .await
                 .map_err(|e| format!("Lỗi đọc phản hồi AI: {e}"))?;
             if !status.is_success() {
@@ -1331,6 +1623,7 @@ pub fn build_smart_description_excerpt(desc: &str, max_chars: usize) -> String {
 /// includes YouTube video ID & URL, source site, current playback timestamp, Content ID credits,
 /// chapters, locally extracted tracklist, keywords, caption/Auto-ASR lyric excerpt, attached images,
 /// and smart description excerpt!
+#[cfg(test)]
 pub fn build_ai_song_user_prompt(ctx: &TrackContext) -> String {
     build_ai_song_user_prompt_with_images(ctx, &[])
 }
@@ -1454,28 +1747,40 @@ pub fn build_ai_song_user_prompt_with_images(ctx: &TrackContext, image_labels: &
     out
 }
 
-/// Builds the disk cache key for `ai_song`, adding a minute bucket on long compilation videos
-/// (`duration >= 600s` and not already sliced via `yttrk:`) so seeking to minute 25 doesn't reuse minute 3's song!
-pub fn build_ai_song_cache_key(ctx: &TrackContext) -> String {
+/// Builds the disk cache key for `ai_song`, scoping by AI provider, model, vision toggle, and an
+/// aligned 2-minute (120s) position bucket on long compilation videos (`duration >= 600s` and not `yttrk:`).
+pub fn build_ai_song_cache_key_for_cfg(ctx: &TrackContext, ai_cfg: &AiConfig) -> String {
+    let prov = match ai_cfg.provider {
+        AiProvider::Disabled => "off",
+        AiProvider::Gemini => "gem",
+        AiProvider::OpenAiCompatible => "oai",
+    };
+    let vis = if ai_cfg.send_images { "v1" } else { "v0" };
+    let model = ai_cfg.model.trim().to_ascii_lowercase();
     let base = if !ctx.video_id.is_empty() {
         format!(
-            "aisong_v3|vid:{}|t:{}",
+            "aisong_v4|{prov}|{model}|{vis}|vid:{}|t:{}",
             ctx.video_id,
             strip_vietnamese_diacritics(&ctx.title)
         )
     } else {
         format!(
-            "aisong_v3|{}|{}",
+            "aisong_v4|{prov}|{model}|{vis}|{}|{}",
             strip_vietnamese_diacritics(&ctx.title),
             strip_vietnamese_diacritics(&ctx.artist)
         )
     };
     if ctx.duration >= 600.0 && !ctx.video_id.starts_with("yttrk:") {
-        let pos_min = (ctx.current_position.max(0.0) / 60.0).floor() as u64;
-        format!("{base}|m:{pos_min}")
+        let pos_bucket = (ctx.current_position.max(0.0) / 120.0).floor() as u64;
+        format!("{base}|b:{pos_bucket}")
     } else {
         base
     }
+}
+
+#[cfg(test)]
+pub fn build_ai_song_cache_key(ctx: &TrackContext) -> String {
+    build_ai_song_cache_key_for_cfg(ctx, &AiConfig::default())
 }
 
 /// Stage C1: Calls configured AI (Gemini / OpenAI-compatible / Ollama) — optionally with BOTH
@@ -1492,10 +1797,11 @@ pub async fn resolve_with_ai(
     if !ai_cfg.is_ready() {
         return None;
     }
-    let cache_key = build_ai_song_cache_key(ctx);
+    let cache_key = build_ai_song_cache_key_for_cfg(ctx, ai_cfg);
 
     let identity = if !bypass_cache {
-        load_json_cache::<CachedAiSongEntry>("ai_song", &cache_key)
+        load_json_cache_async::<CachedAiSongEntry>("ai_song", cache_key.clone())
+            .await
             .filter(|e| now_unix_secs() - e.cached_at_unix < RESOLVE_CACHE_TTL_SECS)
             .map(|e| e.identity)
     } else {
@@ -1511,9 +1817,9 @@ pub async fn resolve_with_ai(
                     images.push(thumb);
                 }
                 if let Some(ref raw_frame) = ctx.video_frame_jpeg {
-                    if let Some(clean_b64) = sanitize_inline_jpeg_b64(raw_frame) {
+                    if let Some((mime, clean_b64)) = sanitize_inline_image_b64(raw_frame) {
                         images.push(AiImagePart {
-                            mime_type: "image/jpeg",
+                            mime_type: mime,
                             base64_data: clean_b64,
                             label: "Live Video Frame (on-screen capture)",
                         });
@@ -1544,14 +1850,18 @@ pub async fn resolve_with_ai(
             {
                 Ok(text) => match parse_ai_song_identity(&text) {
                     Some(parsed) => {
-                        save_json_cache(
-                            "ai_song",
-                            &cache_key,
-                            &CachedAiSongEntry {
-                                cached_at_unix: now_unix_secs(),
-                                identity: parsed.clone(),
-                            },
-                        );
+                        // Never poison the 30-day AI cache with an empty-title music response!
+                        if !parsed.is_music || !parsed.title.trim().is_empty() {
+                            save_json_cache_async(
+                                "ai_song",
+                                cache_key.clone(),
+                                CachedAiSongEntry {
+                                    cached_at_unix: now_unix_secs(),
+                                    identity: parsed.clone(),
+                                },
+                            )
+                            .await;
+                        }
                         parsed
                     }
                     None => {
@@ -1672,7 +1982,12 @@ pub async fn resolve_with_ai(
 
     out.canonical_title = identity.title.clone();
     out.canonical_artist = identity.artist.clone();
-    out.remix_hyps = build_remix_hyps(&new_hyps, &identity.title, &out.query_tags);
+    out.remix_hyps = if out.query_tags.is_empty() {
+        Vec::new()
+    } else {
+        let ai_plan = generate_search_plan(&identity.title, "");
+        build_remix_hyps(&new_hyps, &ai_plan.remix_hyps, &out.query_tags)
+    };
     out.base_hyps = new_hyps;
     out.search_keywords = keywords;
     out.expected_lang = lang;
@@ -1770,17 +2085,17 @@ pub async fn extract_tracklist_with_ai(
         format!("aitl_v2|{}", strip_vietnamese_diacritics(&req.title))
     };
 
-    if !req.bypass_cache {
-        if let Some(entry) = load_json_cache::<CachedAiTracklistEntry>("ai_tl", &cache_key) {
-            if now_unix_secs() - entry.cached_at_unix < RESOLVE_CACHE_TTL_SECS {
-                return AiTracklistResponse {
-                    ok: true,
-                    cached: true,
-                    is_compilation: entry.is_compilation,
-                    tracks: entry.tracks,
-                    error: None,
-                };
-            }
+    if let Some(entry) =
+        load_json_cache_async::<CachedAiTracklistEntry>("ai_tl", cache_key.clone()).await
+    {
+        if now_unix_secs() - entry.cached_at_unix < RESOLVE_CACHE_TTL_SECS {
+            return AiTracklistResponse {
+                ok: true,
+                cached: true,
+                is_compilation: entry.is_compilation,
+                tracks: entry.tracks,
+                error: None,
+            };
         }
     }
 
@@ -1853,15 +2168,19 @@ pub async fn extract_tracklist_with_ai(
     {
         Ok(raw_text) => match parse_ai_tracklist_json(&raw_text) {
             Some((is_compilation, tracks)) => {
-                save_json_cache(
-                    "ai_tl",
-                    &cache_key,
-                    &CachedAiTracklistEntry {
-                        cached_at_unix: now_unix_secs(),
-                        is_compilation,
-                        tracks: tracks.clone(),
-                    },
-                );
+                // Never poison the 30-day tracklist cache with an empty tracklist `[]`!
+                if !tracks.is_empty() {
+                    save_json_cache_async(
+                        "ai_tl",
+                        cache_key,
+                        CachedAiTracklistEntry {
+                            cached_at_unix: now_unix_secs(),
+                            is_compilation,
+                            tracks: tracks.clone(),
+                        },
+                    )
+                    .await;
+                }
                 AiTracklistResponse {
                     ok: true,
                     cached: false,
@@ -1974,7 +2293,14 @@ pub async fn list_ai_models(
                     )),
                 };
             }
-            let Ok(parsed) = res.json::<GeminiModelsResp>().await else {
+            let Ok(bytes) = read_response_bytes_bounded(res, MAX_AI_RESPONSE_BYTES).await else {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some("Không đọc được danh sách model từ Gemini".to_string()),
+                };
+            };
+            let Ok(parsed) = serde_json::from_slice::<GeminiModelsResp>(&bytes) else {
                 return AiModelsResponse {
                     ok: false,
                     models: Vec::new(),
@@ -2021,18 +2347,31 @@ pub async fn list_ai_models(
             }
         }
         AiProvider::OpenAiCompatible => {
-            let base = req.base_url.trim().trim_end_matches('/');
-            if base.is_empty() {
+            let base = match validate_ai_base_url(&req.base_url) {
+                Ok(b) => b,
+                Err(msg) => {
+                    return AiModelsResponse {
+                        ok: false,
+                        models: Vec::new(),
+                        error: Some(msg),
+                    };
+                }
+            };
+            if let Err(msg) = verify_ai_endpoint_dns(&base).await {
                 return AiModelsResponse {
                     ok: false,
                     models: Vec::new(),
-                    error: Some("Thiếu Endpoint URL".to_string()),
+                    error: Some(msg),
                 };
             }
 
-            // Try Ollama native `/api/tags` first when pointing at localhost:11434
-            if is_local_ai_url(base) && base.contains("11434") {
-                let origin = base.strip_suffix("/v1").unwrap_or(base);
+            // Try Ollama native `/api/tags` first when pointing at local port 11434
+            let is_ollama_port = reqwest::Url::parse(&base)
+                .ok()
+                .and_then(|u| u.port())
+                == Some(11434);
+            if is_local_ai_url(&base) && is_ollama_port {
+                let origin = base.strip_suffix("/v1").unwrap_or(&base);
                 let tags_url = format!("{origin}/api/tags");
                 if let Ok(res) = client
                     .get(&tags_url)
@@ -2041,18 +2380,22 @@ pub async fn list_ai_models(
                     .await
                 {
                     if res.status().is_success() {
-                        if let Ok(parsed) = res.json::<OllamaTagsResp>().await {
-                            let models: Vec<String> = parsed
-                                .models
-                                .into_iter()
-                                .map(|m| m.name.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            return AiModelsResponse {
-                                ok: true,
-                                models,
-                                error: None,
-                            };
+                        if let Ok(bytes) =
+                            read_response_bytes_bounded(res, MAX_AI_RESPONSE_BYTES).await
+                        {
+                            if let Ok(parsed) = serde_json::from_slice::<OllamaTagsResp>(&bytes) {
+                                let models: Vec<String> = parsed
+                                    .models
+                                    .into_iter()
+                                    .map(|m| m.name.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                return AiModelsResponse {
+                                    ok: true,
+                                    models,
+                                    error: None,
+                                };
+                            }
                         }
                     }
                 }
@@ -2083,7 +2426,14 @@ pub async fn list_ai_models(
                     )),
                 };
             }
-            let Ok(parsed) = res.json::<OpenAiModelsResp>().await else {
+            let Ok(bytes) = read_response_bytes_bounded(res, MAX_AI_RESPONSE_BYTES).await else {
+                return AiModelsResponse {
+                    ok: false,
+                    models: Vec::new(),
+                    error: Some("Không đọc được danh sách model từ endpoint".to_string()),
+                };
+            };
+            let Ok(parsed) = serde_json::from_slice::<OpenAiModelsResp>(&bytes) else {
                 return AiModelsResponse {
                     ok: false,
                     models: Vec::new(),
@@ -2112,5 +2462,102 @@ pub async fn list_ai_models(
                 error: None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ai_url_ssrf_and_gemini_model_validation() {
+        assert!(validate_ai_base_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_ai_base_url("https://api.groq.com/openai/v1/").is_ok());
+        assert!(validate_ai_base_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_ai_base_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_ai_base_url("http://[::1]:11434/v1").is_ok());
+
+        // Block remote plaintext HTTP, cloud metadata, RFC1918, self-bridge SSRF, credentials, queries
+        assert!(validate_ai_base_url("http://api.openai.com/v1").is_err());
+        assert!(validate_ai_base_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_ai_base_url("https://169.254.169.254/latest").is_err());
+        assert!(validate_ai_base_url("https://192.168.1.1/v1").is_err());
+        assert!(validate_ai_base_url("https://metadata.google.internal/v1").is_err());
+        assert!(validate_ai_base_url("http://127.0.0.1:18973").is_err());
+        assert!(validate_ai_base_url("http://localhost.evil.com:11434/v1").is_err());
+        assert!(validate_ai_base_url("https://user:pass@api.openai.com/v1").is_err());
+        assert!(validate_ai_base_url("https://api.openai.com/v1?foo=bar").is_err());
+
+        assert!(is_valid_gemini_model_slug("gemini-2.5-flash-lite"));
+        assert!(is_valid_gemini_model_slug("gemini-2.0-flash-exp"));
+        assert!(!is_valid_gemini_model_slug(""));
+        assert!(!is_valid_gemini_model_slug("../other-endpoint"));
+        assert!(!is_valid_gemini_model_slug("gemini-2.5/models"));
+        assert!(!is_valid_gemini_model_slug("gemini-2.5?key=leak"));
+    }
+
+    #[test]
+    fn test_ai_url_ssrf_blocks_ipv4_mapped_v6_hex_octal_backslash_trailing_dot() {
+        // IPv4-mapped IPv6 bypasses
+        assert!(validate_ai_base_url("https://[::ffff:169.254.169.254]/v1").is_err());
+        assert!(validate_ai_base_url("https://[::ffff:127.0.0.1]:18973/v1").is_err());
+        assert!(validate_ai_base_url("https://[::ffff:192.168.1.1]/v1").is_err());
+        assert!(validate_ai_base_url("https://[::ffff:10.0.0.1]/v1").is_err());
+        assert!(validate_ai_base_url("https://[::ffff:100.64.0.1]/v1").is_err());
+        assert!(validate_ai_base_url("https://[64:ff9b::169.254.169.254]/v1").is_err());
+
+        // Non-canonical IPv4 encodings (decimal, hex, octal, shorthand) & 0.0.0.0/8
+        assert!(validate_ai_base_url("https://2852039166/v1").is_err());
+        assert!(validate_ai_base_url("https://0xa9fea9fe/v1").is_err());
+        assert!(validate_ai_base_url("https://0251.0376.0251.0376/v1").is_err());
+        assert!(validate_ai_base_url("https://127.1:18973/v1").is_err());
+        assert!(validate_ai_base_url("https://0177.0.0.1:18973/v1").is_err());
+        assert!(validate_ai_base_url("https://10.1/v1").is_err());
+        assert!(validate_ai_base_url("https://0.1.2.3/v1").is_err());
+
+        // Backslash authority confusion & trailing-dot FQDN bypasses
+        assert!(validate_ai_base_url("https://169.254.169.254\\foo").is_err());
+        assert!(validate_ai_base_url("https://127.0.0.1\\foo").is_err());
+        assert!(validate_ai_base_url("https://metadata.google.internal./v1").is_err());
+        assert!(validate_ai_base_url("http://localhost.:18973/v1").is_err());
+        assert!(validate_ai_base_url("https://localhost.:18973/v1").is_err());
+
+        // Valid remote & local URLs remain accepted
+        assert!(validate_ai_base_url("https://localhost:11434/v1").is_ok());
+        assert!(validate_ai_base_url("https://openrouter.ai/api/v1").is_ok());
+    }
+
+    #[test]
+    fn test_deezer_error_json_detected_and_ai_cache_key_includes_cfg() {
+        assert!(deezer_json_has_error(
+            r#"{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}"#
+        ));
+        assert!(!deezer_json_has_error(r#"{"data":[]}"#));
+
+        let ctx = TrackContext {
+            video_id: "vid12345678".into(),
+            title: "Song A".into(),
+            duration: 180.0,
+            ..Default::default()
+        };
+        let cfg_text = AiConfig {
+            provider: AiProvider::Gemini,
+            model: "gemini-2.5-flash-lite".into(),
+            send_images: false,
+            ..Default::default()
+        };
+        let cfg_vision = AiConfig {
+            send_images: true,
+            ..cfg_text.clone()
+        };
+        let cfg_model2 = AiConfig {
+            model: "gemini-2.5-flash".into(),
+            ..cfg_text.clone()
+        };
+        let k_text = build_ai_song_cache_key_for_cfg(&ctx, &cfg_text);
+        let k_vis = build_ai_song_cache_key_for_cfg(&ctx, &cfg_vision);
+        let k_m2 = build_ai_song_cache_key_for_cfg(&ctx, &cfg_model2);
+        assert_ne!(k_text, k_vis);
+        assert_ne!(k_text, k_m2);
     }
 }

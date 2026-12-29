@@ -354,6 +354,16 @@ pub fn is_cjk_char(c: char) -> bool {
     )
 }
 
+/// Unspaced CJK scripts (Han ideographs, Hiragana, Katakana) that need 2-char kinetic chunking.
+/// Deliberately excludes Korean Hangul (`0xAC00..=0xD7AF`), which uses spaces between words!
+#[inline]
+fn is_unspaced_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
 /// Splits a lyric or subtitle line into kinetic words.
 /// Handles Latin/Vietnamese space-separated text cleanly and chunks CJK strings naturally.
 pub fn split_line_into_words(line: &str) -> Vec<String> {
@@ -390,8 +400,9 @@ pub fn split_line_into_words(line: &str) -> Vec<String> {
             continue;
         }
 
-        // Chunk long unbroken CJK sequences into crisp 2-char kinetic tokens
-        if piece.chars().filter(|&c| is_cjk_char(c)).count() >= 4 {
+        // Chunk long unbroken Chinese/Japanese sequences into crisp 2-char kinetic tokens
+        // (never chop space-delimited Korean Hangul words!)
+        if piece.chars().filter(|&c| is_unspaced_cjk_char(c)).count() >= 4 {
             let chars: Vec<char> = piece.chars().collect();
             let mut i = 0;
             while i < chars.len() {
@@ -469,17 +480,27 @@ pub fn parse_mmss(s: &str) -> Option<f64> {
 
     let mins: f64 = mins_s.parse().ok()?;
     let secs: f64 = secs_s.parse().ok()?;
+    if !mins.is_finite() || !secs.is_finite() || mins < 0.0 || secs < 0.0 {
+        return None;
+    }
     let frac: f64 = if frac_s.is_empty() {
         0.0
     } else {
-        let v: f64 = frac_s.parse().ok()?;
-        match frac_s.len() {
+        // Clamp fractional digits to 9 (nanosecond precision) to prevent 10^N overflow to Inf/NaN
+        let capped = &frac_s[..frac_s.len().min(9)];
+        let v: f64 = capped.parse().ok()?;
+        match capped.len() {
             1 => v / 10.0,
             2 => v / 100.0,
-            _ => v / 10f64.powi(frac_s.len() as i32),
+            n => v / 10f64.powi(n as i32),
         }
     };
-    Some(mins * 60.0 + secs + frac)
+    let total = mins * 60.0 + secs + frac;
+    if total.is_finite() && (0.0..=86_400.0).contains(&total) {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 pub fn extract_lrc_offset_ms(lrc_text: &str) -> f64 {
@@ -490,7 +511,9 @@ pub fn extract_lrc_offset_ms(lrc_text: &str) -> f64 {
             if let Some((k, v)) = inner.split_once(':') {
                 if k.eq_ignore_ascii_case("offset") {
                     if let Ok(ms) = v.trim().parse::<f64>() {
-                        return ms;
+                        if ms.is_finite() {
+                            return ms.clamp(-600_000.0, 600_000.0);
+                        }
                     }
                 }
             }
@@ -562,6 +585,23 @@ pub fn parse_lrc_lines(lrc_text: &str) -> Vec<ParsedLrcLine> {
     parsed
 }
 
+/// Scans forward from `from` to find the next valid Enhanced LRC `<mm:ss.xx>` tag,
+/// skipping any literal `<` characters inside lyric text (such as `<3`).
+fn find_next_enhanced_tag(raw: &str, from: usize) -> usize {
+    let mut pos = from;
+    while let Some(rel) = raw[pos..].find('<') {
+        let abs = pos + rel;
+        if let Some(rel_end) = raw[abs + 1..].find('>') {
+            let tag = &raw[abs + 1..abs + 1 + rel_end];
+            if parse_mmss(tag).is_some() {
+                return abs;
+            }
+        }
+        pos = abs + 1;
+    }
+    raw.len()
+}
+
 fn parse_enhanced_line_words(
     raw_text: &str,
     line_end_time: f64,
@@ -577,10 +617,7 @@ fn parse_enhanced_line_words(
                 let tag = &raw_text[i + 1..i + rel_end];
                 if let Some(ts) = parse_mmss(tag) {
                     let text_start = i + rel_end + 1;
-                    let text_end = raw_text[text_start..]
-                        .find('<')
-                        .map(|r| text_start + r)
-                        .unwrap_or(raw_text.len());
+                    let text_end = find_next_enhanced_tag(raw_text, text_start);
                     let seg_text = raw_text[text_start..text_end].trim();
                     if !seg_text.is_empty() {
                         segs.push(((ts - offset_sec).max(0.0), seg_text.to_string()));
@@ -659,6 +696,11 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
 
         let enhanced = parse_enhanced_line_words(text, line_end, offset_sec);
         if !enhanced.is_empty() {
+            let enhanced_end = enhanced
+                .last()
+                .map(|&(_, _, we)| we)
+                .unwrap_or(line_end)
+                .max(line_end);
             let line_idx = lines.len();
             push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, enhanced);
             let clean_primary = clean_display_line(text);
@@ -670,7 +712,7 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
             if !clean_primary.is_empty() {
                 lines.push(SyncedLine {
                     start_time: start,
-                    end_time: line_end,
+                    end_time: enhanced_end,
                     text: clean_primary,
                     secondary: clean_sec,
                     word_start_idx,
@@ -740,14 +782,14 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
 pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
     let mut sorted: Vec<YoutubeCaptionCue> = cues
         .iter()
-        .filter(|c| !c.text.trim().is_empty() && c.start_ms >= 0.0)
+        .filter(|c| {
+            !c.text.trim().is_empty()
+                && c.start_ms.is_finite()
+                && (0.0..=86_400_000.0).contains(&c.start_ms)
+        })
         .cloned()
         .collect();
-    sorted.sort_by(|a, b| {
-        a.start_ms
-            .partial_cmp(&b.start_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sorted.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
 
     let mut bubbles = Vec::new();
     let mut lines = Vec::new();
@@ -757,8 +799,8 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         let cue = &sorted[i];
         let cue_start = cue.start_ms / 1000.0;
         let next_start = sorted.get(i + 1).map(|n| n.start_ms / 1000.0);
-        let raw_dur = if cue.duration_ms > 100.0 {
-            cue.duration_ms / 1000.0
+        let raw_dur = if cue.duration_ms.is_finite() && cue.duration_ms > 100.0 {
+            (cue.duration_ms / 1000.0).min(86_400.0)
         } else if let Some(ns) = next_start {
             (ns - cue_start).clamp(0.6, 12.0)
         } else {
@@ -774,7 +816,11 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
         let word_start_idx = bubbles.len();
         let line_idx = lines.len();
 
-        let has_word_offsets = cue.segs.len() > 1 && cue.segs.iter().any(|s| s.offset_ms > 20.0);
+        let has_word_offsets = cue.segs.len() > 1
+            && cue
+                .segs
+                .iter()
+                .any(|s| s.offset_ms.is_finite() && s.offset_ms > 20.0);
         if has_word_offsets {
             let mut timed_words: Vec<(String, f64, f64)> = Vec::new();
             let hard_end = match next_start {
@@ -784,12 +830,24 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
             let mut seg_cursor = cue_start;
             for s_idx in 0..cue.segs.len() {
                 let seg = &cue.segs[s_idx];
-                let raw_seg_start = cue_start + (seg.offset_ms.max(0.0) / 1000.0);
+                let seg_off_ms = if seg.offset_ms.is_finite() {
+                    seg.offset_ms.clamp(0.0, 86_400_000.0)
+                } else {
+                    0.0
+                };
+                let raw_seg_start = cue_start + (seg_off_ms / 1000.0);
                 let seg_start = raw_seg_start.max(seg_cursor).min((hard_end - 0.04).max(cue_start));
                 let raw_seg_end = cue
                     .segs
                     .get(s_idx + 1)
-                    .map(|n| cue_start + n.offset_ms.max(0.0) / 1000.0)
+                    .map(|n| {
+                        let next_off = if n.offset_ms.is_finite() {
+                            n.offset_ms.clamp(0.0, 86_400_000.0)
+                        } else {
+                            0.0
+                        };
+                        cue_start + next_off / 1000.0
+                    })
                     .unwrap_or(hard_end);
                 let seg_end = raw_seg_end
                     .min(hard_end.max(seg_start + 0.08))
@@ -895,7 +953,11 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
         return SyncedLyrics::default();
     }
 
-    let safe_dur = if duration > 15.0 { duration } else { 180.0 };
+    let safe_dur = if duration.is_finite() && duration > 15.0 {
+        duration.min(86_400.0)
+    } else {
+        180.0
+    };
     let intro_pad = (safe_dur * 0.05).min(6.0);
     let outro_pad = (safe_dur * 0.05).min(6.0);
     let active_span = (safe_dur - intro_pad - outro_pad).max(15.0);
@@ -923,6 +985,7 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
         let line_start = cursor;
         let mut timed = Vec::with_capacity(words.len());
 
+        let max_end_bound = (intro_pad + active_span).max(intro_pad + 1.0);
         for word in words {
             let pause = if word.ends_with([',', ';', '.', '!', '?']) {
                 2.0
@@ -930,9 +993,10 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
                 0.0
             };
             let weight = (word.chars().count() as f64 + 1.5 + pause).max(2.5);
-            let seg_dur = ((weight / total_w) * active_span).max(0.20);
-            timed.push((word, cursor, cursor + seg_dur));
-            cursor += seg_dur;
+            let seg_dur = ((weight / total_w) * active_span).max(0.08);
+            let next_cursor = (cursor + seg_dur).min(max_end_bound);
+            timed.push((word, cursor, next_cursor.max(cursor + 0.05)));
+            cursor = next_cursor;
         }
         push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed);
 
@@ -984,6 +1048,13 @@ fn parse_ms_bracket_pair(line: &str) -> Option<(f64, f64, &str)> {
     let (a, b) = inner.split_once(',')?;
     let start_ms: f64 = a.trim().parse().ok()?;
     let dur_ms: f64 = b.trim().parse().ok()?;
+    if !start_ms.is_finite()
+        || !dur_ms.is_finite()
+        || !(0.0..=86_400_000.0).contains(&start_ms)
+        || !(0.0..=86_400_000.0).contains(&dur_ms)
+    {
+        return None;
+    }
     Some((start_ms / 1000.0, dur_ms / 1000.0, &rest[end + 1..]))
 }
 
@@ -1007,7 +1078,7 @@ fn group_timed_syllables(raw_tokens: Vec<(String, f64, f64)>) -> Vec<(String, f6
         if tok.is_empty() {
             continue;
         }
-        if tok.chars().any(is_cjk_char) {
+        if tok.chars().any(is_unspaced_cjk_char) {
             flush(&mut out, &mut cur_word, cur_start, cur_end);
             let clean = tok.trim();
             if !clean.is_empty() {
@@ -1037,13 +1108,73 @@ fn group_timed_syllables(raw_tokens: Vec<(String, f64, f64)>) -> Vec<(String, f6
     out
 }
 
+/// Checks if `body[pos..]` starts a real YRC `(startMs,durMs,...)` timing tag.
+fn parse_yrc_tag_at(body: &str, pos: usize) -> Option<(f64, f64, usize)> {
+    if body.as_bytes().get(pos).copied() != Some(b'(') {
+        return None;
+    }
+    let rel_close = body[pos + 1..].find(')')?;
+    let meta = &body[pos + 1..pos + 1 + rel_close];
+    let mut parts = meta.split(',');
+    let w_start_ms = parts.next()?.trim().parse::<f64>().ok()?;
+    let w_dur_ms = parts.next()?.trim().parse::<f64>().ok()?;
+    if !w_start_ms.is_finite()
+        || !w_dur_ms.is_finite()
+        || !(0.0..=86_400_000.0).contains(&w_start_ms)
+        || !(0.0..=86_400_000.0).contains(&w_dur_ms)
+    {
+        return None;
+    }
+    Some((w_start_ms, w_dur_ms, pos + 2 + rel_close))
+}
+
+fn find_next_yrc_tag(body: &str, from: usize) -> usize {
+    let mut pos = from;
+    while let Some(rel) = body[pos..].find('(') {
+        let abs = pos + rel;
+        if parse_yrc_tag_at(body, abs).is_some() {
+            return abs;
+        }
+        pos = abs + 1;
+    }
+    body.len()
+}
+
+/// Checks if `body[pos..]` starts a real KRC `<offsetMs,durMs,...>` timing tag.
+fn parse_krc_tag_at(body: &str, pos: usize) -> Option<(f64, f64, usize)> {
+    if body.as_bytes().get(pos).copied() != Some(b'<') {
+        return None;
+    }
+    let rel_close = body[pos + 1..].find('>')?;
+    let meta = &body[pos + 1..pos + 1 + rel_close];
+    let mut parts = meta.split(',');
+    let off_ms = parts.next()?.trim().parse::<f64>().ok()?;
+    let dur_ms = parts.next()?.trim().parse::<f64>().ok()?;
+    if !off_ms.is_finite()
+        || !dur_ms.is_finite()
+        || !(0.0..=86_400_000.0).contains(&off_ms)
+        || !(0.0..=86_400_000.0).contains(&dur_ms)
+    {
+        return None;
+    }
+    Some((off_ms, dur_ms, pos + 2 + rel_close))
+}
+
+fn find_next_krc_tag(body: &str, from: usize) -> usize {
+    let mut pos = from;
+    while let Some(rel) = body[pos..].find('<') {
+        let abs = pos + rel;
+        if parse_krc_tag_at(body, abs).is_some() {
+            return abs;
+        }
+        pos = abs + 1;
+    }
+    body.len()
+}
+
 /// Parses NetEase Cloud Music **YRC** word-level karaoke lyrics:
 /// `[lineStartMs,lineDurMs](wordStartMs,wordDurMs,0)word...`
-pub fn parse_yrc_full(
-    yrc_text: &str,
-    tlyric: Option<&str>,
-    romalrc: Option<&str>,
-) -> SyncedLyrics {
+pub fn parse_yrc_full(yrc_text: &str, tlyric: Option<&str>) -> SyncedLyrics {
     let mut bubbles = Vec::new();
     let mut lines = Vec::new();
     let mut global_idx: usize = 0;
@@ -1063,31 +1194,17 @@ pub fn parse_yrc_full(
         let mut i = 0usize;
         let bytes = body.as_bytes();
         while i < bytes.len() {
-            if bytes[i] == b'(' {
-                if let Some(rel_close) = body[i + 1..].find(')') {
-                    let meta = &body[i + 1..i + 1 + rel_close];
-                    let mut parts = meta.split(',');
-                    if let (Some(s_str), Some(d_str)) = (parts.next(), parts.next()) {
-                        if let (Ok(w_start_ms), Ok(w_dur_ms)) =
-                            (s_str.trim().parse::<f64>(), d_str.trim().parse::<f64>())
-                        {
-                            let txt_start = i + 2 + rel_close;
-                            let txt_end = body[txt_start..]
-                                .find('(')
-                                .map(|r| txt_start + r)
-                                .unwrap_or(body.len());
-                            let seg = &body[txt_start..txt_end];
-                            if !seg.is_empty() {
-                                full_text.push_str(seg);
-                                let ws = w_start_ms / 1000.0;
-                                let we = (w_start_ms + w_dur_ms.max(80.0)) / 1000.0;
-                                raw_tokens.push((seg.to_string(), ws, we));
-                            }
-                            i = txt_end;
-                            continue;
-                        }
-                    }
+            if let Some((w_start_ms, w_dur_ms, txt_start)) = parse_yrc_tag_at(body, i) {
+                let txt_end = find_next_yrc_tag(body, txt_start);
+                let seg = &body[txt_start..txt_end];
+                if !seg.is_empty() {
+                    full_text.push_str(seg);
+                    let ws = w_start_ms / 1000.0;
+                    let we = (w_start_ms + w_dur_ms.max(80.0)) / 1000.0;
+                    raw_tokens.push((seg.to_string(), ws, we));
                 }
+                i = txt_end;
+                continue;
             }
             let ch = body[i..].chars().next().unwrap();
             i += ch.len_utf8();
@@ -1118,14 +1235,12 @@ pub fn parse_yrc_full(
     if let Some(tl) = tlyric.filter(|s| !s.trim().is_empty()) {
         attach_secondary_lrc(&mut synced, tl);
     }
-    if let Some(rm) = romalrc.filter(|s| !s.trim().is_empty()) {
-        attach_secondary_lrc(&mut synced, rm);
-    }
     finalize_synced_lyrics(&mut synced);
     synced
 }
 
-fn extract_krc_language_lines(krc_text: &str) -> Vec<String> {
+/// Extracts `(translation_type1, romanization_type0)` line tables from KRC `[language:<base64>]`.
+fn extract_krc_language_tracks(krc_text: &str) -> (Vec<String>, Vec<String>) {
     #[derive(Deserialize)]
     struct KrcLangRoot {
         #[serde(default)]
@@ -1139,6 +1254,17 @@ fn extract_krc_language_lines(krc_text: &str) -> Vec<String> {
         lyric_content: Vec<Vec<String>>,
     }
 
+    let format_block = |block: &KrcLangBlock| -> Vec<String> {
+        block
+            .lyric_content
+            .iter()
+            .map(|tokens| {
+                let sep = if block.kind == 0 { " " } else { "" };
+                tokens.join(sep).trim().to_string()
+            })
+            .collect()
+    };
+
     for line in krc_text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed
@@ -1151,34 +1277,39 @@ fn extract_krc_language_lines(krc_text: &str) -> Vec<String> {
             let Ok(root) = serde_json::from_slice::<KrcLangRoot>(&bytes) else {
                 continue;
             };
-            let chosen = root
+            let trans = root
                 .content
                 .iter()
                 .find(|b| b.kind == 1 && !b.lyric_content.is_empty())
-                .or_else(|| root.content.iter().find(|b| !b.lyric_content.is_empty()));
-            if let Some(block) = chosen {
-                return block
-                    .lyric_content
-                    .iter()
-                    .map(|tokens| {
-                        let sep = if block.kind == 0 { " " } else { "" };
-                        tokens.join(sep).trim().to_string()
-                    })
-                    .collect();
+                .map(format_block)
+                .unwrap_or_default();
+            let roma = root
+                .content
+                .iter()
+                .find(|b| b.kind == 0 && !b.lyric_content.is_empty())
+                .map(format_block)
+                .unwrap_or_default();
+            if !trans.is_empty() || !roma.is_empty() {
+                return (trans, roma);
+            }
+            if let Some(any) = root.content.iter().find(|b| !b.lyric_content.is_empty()) {
+                return (format_block(any), Vec::new());
             }
         }
     }
-    Vec::new()
+    (Vec::new(), Vec::new())
 }
 
 /// Parses Kugou Music **KRC** word-level karaoke lyrics (decrypted UTF-8 text):
 /// `[lineStartMs,lineDurMs]<wordOffsetMs,wordDurMs,0>word...` plus optional `[language:<base64>]`.
 pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
     let offset_sec = extract_lrc_offset_ms(krc_text) / 1000.0;
-    let lang_lines = extract_krc_language_lines(krc_text);
+    let (trans_lines, roma_lines) = extract_krc_language_tracks(krc_text);
 
     let mut bubbles = Vec::new();
     let mut lines = Vec::new();
+    let mut kept_raw_indices: Vec<usize> = Vec::new();
+    let mut raw_timed_line_idx: usize = 0;
     let mut global_idx: usize = 0;
 
     for raw_line in krc_text.lines() {
@@ -1189,6 +1320,9 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
         let Some((raw_start, line_dur, body)) = parse_ms_bracket_pair(trimmed) else {
             continue;
         };
+        let this_raw_idx = raw_timed_line_idx;
+        raw_timed_line_idx += 1;
+
         let line_start = (raw_start - offset_sec).max(0.0);
         let line_end = line_start + line_dur.max(0.35);
 
@@ -1197,31 +1331,17 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
         let mut i = 0usize;
         let bytes = body.as_bytes();
         while i < bytes.len() {
-            if bytes[i] == b'<' {
-                if let Some(rel_close) = body[i + 1..].find('>') {
-                    let meta = &body[i + 1..i + 1 + rel_close];
-                    let mut parts = meta.split(',');
-                    if let (Some(off_str), Some(dur_str)) = (parts.next(), parts.next()) {
-                        if let (Ok(off_ms), Ok(dur_ms)) =
-                            (off_str.trim().parse::<f64>(), dur_str.trim().parse::<f64>())
-                        {
-                            let txt_start = i + 2 + rel_close;
-                            let txt_end = body[txt_start..]
-                                .find('<')
-                                .map(|r| txt_start + r)
-                                .unwrap_or(body.len());
-                            let seg = &body[txt_start..txt_end];
-                            if !seg.is_empty() {
-                                full_text.push_str(seg);
-                                let ws = line_start + (off_ms / 1000.0).max(0.0);
-                                let we = ws + (dur_ms.max(80.0) / 1000.0);
-                                raw_tokens.push((seg.to_string(), ws, we));
-                            }
-                            i = txt_end;
-                            continue;
-                        }
-                    }
+            if let Some((off_ms, dur_ms, txt_start)) = parse_krc_tag_at(body, i) {
+                let txt_end = find_next_krc_tag(body, txt_start);
+                let seg = &body[txt_start..txt_end];
+                if !seg.is_empty() {
+                    full_text.push_str(seg);
+                    let ws = line_start + (off_ms / 1000.0).max(0.0);
+                    let we = ws + (dur_ms.max(80.0) / 1000.0);
+                    raw_tokens.push((seg.to_string(), ws, we));
                 }
+                i = txt_end;
+                continue;
             }
             let ch = body[i..].chars().next().unwrap();
             i += ch.len_utf8();
@@ -1237,42 +1357,72 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
         push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
         let display = clean_display_line(&full_text);
-        let secondary = lang_lines
-            .get(line_idx)
-            .map(|s| clean_display_line(s))
-            .filter(|s| !s.is_empty() && *s != display);
         if !display.is_empty() {
+            kept_raw_indices.push(this_raw_idx);
             lines.push(SyncedLine {
                 start_time: line_start,
                 end_time: line_end,
                 text: display,
-                secondary,
+                secondary: None,
                 word_start_idx,
                 word_end_idx: bubbles.len(),
             });
         }
     }
 
-    // Filter unsolicited Chinese `[language:]` translations on Latin/Vietnamese tracks
+    // Align Kugou KRC secondary-track selection with NetEase `choose_secondary_lrc`:
+    // - On CJK/Japanese/Korean tracks: prefer `type == 0` Romanization/Romaji when available & non-CJK,
+    //   falling back to `type == 1` translation.
+    // - On Latin/Vietnamese tracks: keep non-CJK `type == 1` translation (e.g. Vietnamese),
+    //   skip unsolicited Chinese-only translation, and fall back to non-CJK `type == 0` if present.
     let primary_sample: String = lines
         .iter()
         .take(24)
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let sec_sample: String = lines
+    let primary_cjk =
+        !primary_sample.is_empty() && crate::providers::is_predominantly_cjk(&primary_sample);
+    let trans_sample: String = trans_lines
         .iter()
-        .filter_map(|l| l.secondary.as_deref())
         .take(24)
+        .cloned()
         .collect::<Vec<_>>()
         .join(" ");
-    if !primary_sample.is_empty()
-        && !sec_sample.is_empty()
-        && !crate::providers::is_predominantly_cjk(&primary_sample)
-        && crate::providers::is_predominantly_cjk(&sec_sample)
-    {
-        for line in &mut lines {
-            line.secondary = None;
+    let roma_sample: String = roma_lines
+        .iter()
+        .take(24)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trans_usable = !trans_lines.is_empty() && !trans_sample.trim().is_empty();
+    let trans_is_cjk = trans_usable && crate::providers::is_predominantly_cjk(&trans_sample);
+    let roma_usable = !roma_lines.is_empty()
+        && !roma_sample.trim().is_empty()
+        && !crate::providers::is_predominantly_cjk(&roma_sample);
+
+    let chosen_sec_src: Option<&Vec<String>> = if primary_cjk {
+        if roma_usable {
+            Some(&roma_lines)
+        } else if trans_usable {
+            Some(&trans_lines)
+        } else {
+            None
+        }
+    } else if trans_usable && !trans_is_cjk {
+        Some(&trans_lines)
+    } else if roma_usable {
+        Some(&roma_lines)
+    } else {
+        None
+    };
+
+    if let Some(sec_src) = chosen_sec_src {
+        for (line, &raw_i) in lines.iter_mut().zip(kept_raw_indices.iter()) {
+            line.secondary = sec_src
+                .get(raw_i)
+                .map(|s| clean_display_line(s))
+                .filter(|s| !s.is_empty() && *s != line.text);
         }
     }
 
@@ -1283,27 +1433,32 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
 
 pub(crate) fn parse_ttml_time(s: &str) -> Option<f64> {
     let t = s.trim();
-    if let Some(ms) = t.strip_suffix("ms") {
-        return ms.trim().parse::<f64>().ok().map(|v| v / 1000.0);
-    }
-    if let Some(sec) = t.strip_suffix('s') {
-        return sec.trim().parse::<f64>().ok();
-    }
-    let parts: Vec<&str> = t.split(':').collect();
-    match parts.len() {
-        1 => parts[0].parse::<f64>().ok(),
-        2 => {
-            let m: f64 = parts[0].parse().ok()?;
-            let s: f64 = parts[1].parse().ok()?;
-            Some(m * 60.0 + s)
+    let val = if let Some(ms) = t.strip_suffix("ms") {
+        ms.trim().parse::<f64>().ok().map(|v| v / 1000.0)?
+    } else if let Some(sec) = t.strip_suffix('s') {
+        sec.trim().parse::<f64>().ok()?
+    } else {
+        let parts: Vec<&str> = t.split(':').collect();
+        match parts.len() {
+            1 => parts[0].parse::<f64>().ok()?,
+            2 => {
+                let m: f64 = parts[0].parse().ok()?;
+                let s: f64 = parts[1].parse().ok()?;
+                m * 60.0 + s
+            }
+            3 => {
+                let h: f64 = parts[0].parse().ok()?;
+                let m: f64 = parts[1].parse().ok()?;
+                let s: f64 = parts[2].parse().ok()?;
+                h * 3600.0 + m * 60.0 + s
+            }
+            _ => return None,
         }
-        3 => {
-            let h: f64 = parts[0].parse().ok()?;
-            let m: f64 = parts[1].parse().ok()?;
-            let s: f64 = parts[2].parse().ok()?;
-            Some(h * 3600.0 + m * 60.0 + s)
-        }
-        _ => None,
+    };
+    if val.is_finite() && (0.0..=86_400.0).contains(&val) {
+        Some(val)
+    } else {
+        None
     }
 }
 
@@ -1558,8 +1713,15 @@ pub fn export_warped_lrc(
     time_map: &crate::clock::LyricTimeMap,
 ) -> String {
     let mut out = String::with_capacity(lines.len() * 48);
+    let mut prev_line_media = -1.0f64;
     for line in lines {
-        let line_media = time_map.lyric_to_media(line.start_time);
+        let mut line_media = time_map.lyric_to_media(line.start_time);
+        // Prevent consecutive clamped lines (e.g. multiple lines hitting 00:00.00 on negative offset)
+        // from falling inside `parse_lrc_lines`'s 0.05s bilingual merge window and getting merged/dropped!
+        if line_media <= prev_line_media + 0.055 {
+            line_media = prev_line_media + 0.06;
+        }
+        prev_line_media = line_media;
         let ts = format_lrc_ts(line_media);
         let words = bubbles
             .get(line.word_start_idx..line.word_end_idx)
@@ -1569,11 +1731,17 @@ pub fn export_warped_lrc(
             out.push('[');
             out.push_str(&ts);
             out.push_str("] ");
+            let mut prev_word_t = line_media;
             for (i, w) in words.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                let wt = format_lrc_ts(time_map.lyric_to_media(w.start_time));
+                let mut wt_sec = time_map.lyric_to_media(w.start_time).max(prev_word_t);
+                if i > 0 && wt_sec <= prev_word_t + 0.005 {
+                    wt_sec = prev_word_t + 0.01;
+                }
+                prev_word_t = wt_sec;
+                let wt = format_lrc_ts(wt_sec);
                 out.push('<');
                 out.push_str(&wt);
                 out.push_str("> ");
@@ -1607,7 +1775,7 @@ pub fn detect_lyric_format(raw: &str) -> LyricFormat {
     if trimmed.contains("<tt") && trimmed.contains("<p") {
         return LyricFormat::Ttml;
     }
-    for line in trimmed.lines().take(25) {
+    for line in trimmed.lines().take(120) {
         let t = line.trim();
         if let Some((_, _, body)) = parse_ms_bracket_pair(t) {
             if body.contains('<') && body.contains('>') {
@@ -1633,7 +1801,7 @@ pub fn parse_any_lyrics(
     duration: f64,
 ) -> SyncedLyrics {
     match format {
-        LyricFormat::Yrc => parse_yrc_full(raw, secondary_lrc, None),
+        LyricFormat::Yrc => parse_yrc_full(raw, secondary_lrc),
         LyricFormat::Krc => {
             let mut s = parse_krc_full(raw);
             if let Some(sec) = secondary_lrc {
@@ -1756,7 +1924,7 @@ mod tests {
 [14000,2500](14000,500,0)夜(14500,500,0)に(15000,800,0)駆ける"#;
         let tlyric = "[00:10.05] Xin chào thế giới\n[00:14.00] Chạy vào màn đêm";
         assert_eq!(detect_lyric_format(yrc), LyricFormat::Yrc);
-        let synced = parse_yrc_full(yrc, Some(tlyric), None);
+        let synced = parse_yrc_full(yrc, Some(tlyric));
         assert_eq!(synced.lines.len(), 2);
         assert_eq!(synced.lines[0].text, "Hello world");
         assert_eq!(
@@ -1985,6 +2153,167 @@ mod tests {
         assert!(
             span <= 2.6,
             "2-word line before 25s break must stay snappy (<=2.6s), got {span:.2}s"
+        );
+    }
+
+    #[test]
+    fn test_yrc_parens_krc_spacer_translation_and_clamped_export() {
+        // 1. YRC parser MUST preserve parenthesized ad-libs like `(Yeah)` and `(Ooh)`!
+        let yrc = "[1000,3000](1000,500,0)Hello (1500,700,0)(Yeah) (2200,800,0)world (Ooh)";
+        let parsed_yrc = parse_yrc_full(yrc, None);
+        assert_eq!(parsed_yrc.lines.len(), 1);
+        assert!(
+            parsed_yrc.lines[0].text.contains("(Yeah)")
+                && parsed_yrc.lines[0].text.contains("(Ooh)"),
+            "YRC lost parenthesized lyrics: {}",
+            parsed_yrc.lines[0].text
+        );
+
+        // 2. KRC `[language:]` MUST stay aligned after an empty/spacer `[ms,dur]` line!
+        let lang_json = r#"{"version":1,"content":[{"language":0,"type":1,"lyricContent":[["Line one"],["Spacer"],["Line two"]]}]}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(lang_json);
+        let krc = format!(
+            "[language:{b64}]\n[1000,2000]<0,500,0>第一句\n[3500,1000]\n[5000,2000]<0,500,0>第二句"
+        );
+        let parsed_krc = parse_krc_full(&krc);
+        assert_eq!(parsed_krc.lines.len(), 2);
+        assert_eq!(parsed_krc.lines[0].secondary.as_deref(), Some("Line one"));
+        assert_eq!(parsed_krc.lines[1].secondary.as_deref(), Some("Line two"));
+
+        // 3. `detect_lyric_format` detects YRC even after 40 leading JSON credit lines
+        let mut long_yrc = String::new();
+        for i in 0..40 {
+            long_yrc.push_str(&format!("{{\"t\":{i},\"c\":[{{\"tx\":\"credit\"}}]}}\n"));
+        }
+        long_yrc.push_str("[5000,2000](5000,500,0)Hello (5500,500,0)world\n");
+        assert_eq!(detect_lyric_format(&long_yrc), LyricFormat::Yrc);
+
+        // 4. Exporting multiple lines clamped to 00:00.00 keeps monotonic timestamps so none are dropped!
+        let clamped_orig = "[00:02.00] Line A\n[00:05.00] Line B\n[00:08.00] Line C";
+        let s_orig = parse_lrc_full(clamped_orig, 20.0);
+        let mut tm = crate::clock::LyricTimeMap::default();
+        tm.set_offset_ms(12_000); // Shifts all 3 lines <= 0.0s
+        let exported = export_warped_lrc(&s_orig.lines, &s_orig.bubbles, &tm);
+        let reparsed = parse_lrc_full(&exported, 20.0);
+        assert_eq!(reparsed.lines.len(), 3);
+    }
+
+    #[test]
+    fn test_krc_romanization_type0_fallback_and_elrc_special_chars() {
+        // 1. KRC with only type=0 romanization block falls back cleanly to secondary subtitle
+        let lang_json = r#"{"version":1,"content":[{"language":0,"type":0,"lyricContent":[["sa","ra","ng"],["ha","e"]]}]}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(lang_json);
+        let krc = format!(
+            "[language:{b64}]\n[1000,2000]<0,600,0>사<600,700,0>랑<1300,700,0>해\n[4000,2000]<0,800,0>해"
+        );
+        let parsed_krc = parse_krc_full(&krc);
+        assert_eq!(parsed_krc.lines.len(), 2);
+        assert_eq!(parsed_krc.lines[0].secondary.as_deref(), Some("sa ra ng"));
+        assert_eq!(parsed_krc.lines[1].secondary.as_deref(), Some("ha e"));
+
+        // 2. Enhanced LRC preserves literal `<3` text and long slow lines (> 5.6s) without clipping
+        let elrc = "[00:10.00] <00:10.00>Love <00:13.50><3 <00:17.50>forever\n[00:25.00] <00:25.00>Next";
+        let parsed_elrc = parse_lrc_full(elrc, 40.0);
+        assert_eq!(parsed_elrc.lines.len(), 2);
+        assert!(
+            parsed_elrc.lines[0].text.contains("<3"),
+            "Enhanced LRC dropped '<3': {}",
+            parsed_elrc.lines[0].text
+        );
+        let last_word_first_line = parsed_elrc
+            .bubbles
+            .iter()
+            .filter(|b| b.line_index == 0)
+            .max_by(|a, b| a.start_time.total_cmp(&b.start_time))
+            .expect("words for line 0");
+        assert!(
+            last_word_first_line.start_time >= 17.4 && parsed_elrc.lines[0].end_time > 17.5,
+            "Enhanced LRC truncated long line > 5.6s: end={:.2}",
+            parsed_elrc.lines[0].end_time
+        );
+    }
+
+    #[test]
+    fn test_parsers_reject_nan_inf_and_long_fraction() {
+        // 1. Long fractional LRC timestamp (>= 310 digits) must NOT produce NaN
+        let long_frac = format!("[00:01.{}] Hello world\n[00:05.00] Second line", "9".repeat(320));
+        let lrc = parse_lrc_full(&long_frac, 30.0);
+        assert!(lrc.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+        assert!(lrc.bubbles.iter().all(|b| b.start_time.is_finite() && b.end_time.is_finite()));
+
+        // 2. [offset:NaN] / [offset:-inf] must NOT poison timestamps
+        let bad_off = "[offset:-inf]\n[00:02.00] Hello\n[00:05.00] World";
+        let lrc_off = parse_lrc_full(bad_off, 30.0);
+        assert_eq!(lrc_off.lines.len(), 2);
+        assert!(lrc_off.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+
+        // 3. YRC & KRC with NaN / inf must be rejected cleanly
+        let bad_yrc = "[NaN,1000](NaN,500,0)Hi\n[inf,1000](inf,500,0)There\n[1000,2000](1000,500,0)Good";
+        let yrc = parse_yrc_full(bad_yrc, None);
+        assert_eq!(yrc.lines.len(), 1);
+        assert!(yrc.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+
+        let bad_krc = "[inf,1000]<NaN,500,0>Hi\n[1000,2000]<0,500,0>Good";
+        let krc = parse_krc_full(bad_krc);
+        assert_eq!(krc.lines.len(), 1);
+        assert!(krc.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+
+        // 4. TTML with NaN / inf must be rejected cleanly
+        let bad_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="NaN" end="inf">Bad</p><p begin="00:01.000" end="00:03.000">Good</p></div></body></tt>"#;
+        let ttml = parse_ttml_full(bad_ttml);
+        assert_eq!(ttml.lines.len(), 1);
+        assert!(ttml.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+
+        // 5. YouTube CC with NaN / Infinity cues must be filtered out
+        let bad_cc = vec![
+            YoutubeCaptionCue {
+                start_ms: f64::INFINITY,
+                duration_ms: f64::NAN,
+                text: "Bad cue".to_string(),
+                segs: Vec::new(),
+            },
+            YoutubeCaptionCue {
+                start_ms: 1000.0,
+                duration_ms: f64::INFINITY,
+                text: "Good cue".to_string(),
+                segs: vec![YoutubeCaptionSeg {
+                    offset_ms: f64::NAN,
+                    text: "Good".to_string(),
+                }],
+            },
+        ];
+        let yt = parse_youtube_captions_full(&bad_cc);
+        assert_eq!(yt.lines.len(), 1);
+        assert!(yt.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+        assert!(yt.bubbles.iter().all(|b| b.start_time.is_finite() && b.end_time.is_finite()));
+
+        // 6. Plain lyrics with NaN / Infinity duration must not produce NaN/Inf timestamps
+        let plain = parse_plain_lyrics_full("Hello world\nSecond line", f64::INFINITY);
+        assert!(plain.lines.iter().all(|l| l.start_time.is_finite() && l.end_time.is_finite()));
+    }
+
+    #[test]
+    fn test_hangul_space_words_not_split_and_krc_jkpop_prefers_romaji() {
+        // Space-delimited Korean words must NOT be chopped into 2-char kinetic fragments!
+        let ko_words = split_line_into_words("사랑해요 영원히 함께해요");
+        assert_eq!(ko_words, vec!["사랑해요", "영원히", "함께해요"]);
+        // Unspaced Chinese/Japanese still chunks cleanly into 2-char kinetic tokens
+        let zh_words = split_line_into_words("夜空中最亮的星");
+        assert!(zh_words.len() >= 3);
+
+        // KRC with Japanese primary + Chinese translation (type=1) + Romaji (type=0)
+        // must align with NetEase `choose_secondary_lrc` and prefer Romaji for J/K-Pop!
+        let lang_json = r#"{"content":[{"type":1,"lyricContent":[["在星光下起舞"]]},{"type":0,"lyricContent":[["Hoshi","no","shita","de"]]}]}"#;
+        let lang_b64 = base64::engine::general_purpose::STANDARD.encode(lang_json);
+        let krc = format!(
+            "[language:{lang_b64}]\n[1000,3000]<0,500,0>星<500,500,0>の<1000,500,0>下<1500,500,0>で"
+        );
+        let parsed = parse_krc_full(&krc);
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(
+            parsed.lines[0].secondary.as_deref(),
+            Some("Hoshi no shita de"),
+            "KRC on J/K-Pop should prefer Romaji (type=0) over Chinese translation (type=1)"
         );
     }
 }

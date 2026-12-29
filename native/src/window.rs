@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
-use windows::core::{s, w, PCWSTR};
+use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -18,21 +20,23 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
 use windows::Win32::UI::Shell::{
-    DragFinish, DragQueryFileW, SHQueryUserNotificationState, Shell_NotifyIconW, HDROP, NIF_ICON,
-    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY,
+    DragFinish, DragQueryFileW, SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW,
+    HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, MINMAXINFO,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_LBUTTONUP, WM_MOVING, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, IsZoomed, KillTimer,
+    LoadIconW, PostMessageW, PostQuitMessage, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, MINMAXINFO,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_LBUTTONUP,
+    WM_MOVING, WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 pub const MIN_WIN_W: i32 = 240;
@@ -45,6 +49,21 @@ pub const EDGE_SNAP_MARGIN: i32 = 10;
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
 pub const WM_WAKE_EVENT: u32 = WM_APP + 2;
 pub const WM_SHOW_EXISTING: u32 = WM_APP + 3;
+
+pub const TIMER_PAUSE_FADE: usize = 1;
+pub const TIMER_FS_POLL: usize = 2;
+pub const TIMER_IDLE_POLL: usize = 3;
+pub const TIMER_CONFIG_SAVE: usize = 4;
+
+fn dpi_scaled_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
+    let scale = unsafe { (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0) };
+    (
+        (MIN_WIN_W as f32 * scale).round() as i32,
+        (MAX_WIN_W as f32 * scale).round() as i32,
+        (MIN_WIN_H as f32 * scale).round() as i32,
+        (MAX_WIN_H as f32 * scale).round() as i32,
+    )
+}
 
 /// Cloneable channel sender that immediately wakes the Win32 UI message loop via `WM_WAKE_EVENT`,
 /// eliminating intermediate Tokio relay channels and forwarder tasks.
@@ -107,6 +126,11 @@ pub enum WindowAction {
     SetVisible(bool),
     SetDisplayAffinity(bool),
     MoveWindow { x: i32, y: i32, width: i32, height: i32 },
+    SetPauseFadeTimer(bool),
+    SetFsPollTimer(bool),
+    SetIdlePollTimer(bool),
+    ScheduleConfigSave,
+    OpenShell(String),
     DestroyWindow,
 }
 
@@ -169,6 +193,41 @@ pub unsafe fn execute_window_actions(hwnd: HWND, actions: Vec<WindowAction>) {
                     width,
                     height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            WindowAction::SetPauseFadeTimer(enable) => {
+                if enable {
+                    let _ = SetTimer(hwnd, TIMER_PAUSE_FADE, 1850, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_PAUSE_FADE);
+                }
+            }
+            WindowAction::SetFsPollTimer(enable) => {
+                if enable {
+                    let _ = SetTimer(hwnd, TIMER_FS_POLL, 1500, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_FS_POLL);
+                }
+            }
+            WindowAction::SetIdlePollTimer(enable) => {
+                if enable {
+                    let _ = SetTimer(hwnd, TIMER_IDLE_POLL, 250, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_IDLE_POLL);
+                }
+            }
+            WindowAction::ScheduleConfigSave => {
+                let _ = SetTimer(hwnd, TIMER_CONFIG_SAVE, 300, None);
+            }
+            WindowAction::OpenShell(target) => {
+                let target_w = HSTRING::from(target.as_str());
+                let _ = ShellExecuteW(
+                    hwnd,
+                    w!("open"),
+                    &target_w,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
                 );
             }
             WindowAction::DestroyWindow => {
@@ -237,7 +296,8 @@ impl VsyncPacer {
                 } else {
                     logger::log_info("VSync Pacer using DwmFlush fallback");
                 }
-                let mut last_post = Instant::now() - Duration::from_millis(32);
+                let mut next_warp_post = Instant::now();
+                let mut consecutive_instant_waits: u32 = 0;
 
                 loop {
                     {
@@ -245,28 +305,50 @@ impl VsyncPacer {
                             Ok(g) => g,
                             Err(_) => break,
                         };
+                        let mut slept = false;
                         while !*active && !bg.shutdown.load(Ordering::Relaxed) {
+                            slept = true;
                             active = match bg.condvar.wait(active) {
                                 Ok(g) => g,
                                 Err(_) => return,
                             };
+                        }
+                        if slept {
+                            next_warp_post = Instant::now();
+                            consecutive_instant_waits = 0;
                         }
                     }
                     if bg.shutdown.load(Ordering::Relaxed) {
                         break;
                     }
 
-                    // Wait for next hardware DWM compositor tick (60/120/144/165Hz)
+                    // Wait for next hardware DWM compositor tick (60/120/144/165Hz).
+                    // `DCompositionWaitForCompositorClock` returns `0` (`WAIT_OBJECT_0` / `STATUS_SUCCESS`)
+                    // on a real compositor tick, and non-zero (`STATUS_GRAPHICS_PRESENT_OCCLUDED`,
+                    // `WAIT_TIMEOUT`, `WAIT_FAILED`) when the monitor is off or workstation is locked.
+                    let wait_start = Instant::now();
                     let synced = unsafe {
                         if let Some(wait_fn) = wait_clock_fn {
-                            // WAIT_OBJECT_0 (0) or WAIT_TIMEOUT (258) — 100ms safety cap
-                            wait_fn(0, std::ptr::null(), 100) != 0xFFFF_FFFF
+                            wait_fn(0, std::ptr::null(), 100) == 0
                         } else {
                             DwmFlush().is_ok()
                         }
                     };
+                    if wait_start.elapsed() < Duration::from_millis(1) {
+                        consecutive_instant_waits = consecutive_instant_waits.saturating_add(1);
+                    } else {
+                        consecutive_instant_waits = 0;
+                    }
                     if !synced {
+                        // Display is off, occluded, or workstation locked: back off without
+                        // painting Direct2D frames into an invisible compositor surface.
+                        std::thread::sleep(Duration::from_millis(100));
+                        consecutive_instant_waits = 0;
+                        continue;
+                    }
+                    if consecutive_instant_waits >= 3 {
                         std::thread::sleep(Duration::from_millis(16));
+                        consecutive_instant_waits = 0;
                     }
 
                     if bg.shutdown.load(Ordering::Relaxed) {
@@ -274,11 +356,16 @@ impl VsyncPacer {
                     }
 
                     // In CPU/WARP low-RAM mode on high-refresh displays (120/144/165Hz),
-                    // pace smoothly to ~60Hz aligned to DWM ticks so CPU stays minimal.
-                    if bg.cap_60fps.load(Ordering::Relaxed)
-                        && last_post.elapsed() < Duration::from_millis(14)
-                    {
-                        continue;
+                    // pace smoothly to ~60.0 FPS aligned to DWM ticks using a phase accumulator
+                    // (avoids dropping to 48 FPS on 144Hz or 30 FPS on 60Hz jitter).
+                    let now = Instant::now();
+                    if bg.cap_60fps.load(Ordering::Relaxed) {
+                        if now > next_warp_post + Duration::from_millis(50) {
+                            next_warp_post = now;
+                        }
+                        if now + Duration::from_millis(2) < next_warp_post {
+                            continue;
+                        }
                     }
 
                     // Coalesce: never pile up WM_WAKE_EVENT messages if UI thread is still painting
@@ -287,14 +374,22 @@ impl VsyncPacer {
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        last_post = Instant::now();
-                        unsafe {
-                            let _ = PostMessageW(
+                        if bg.cap_60fps.load(Ordering::Relaxed) {
+                            next_warp_post =
+                                (next_warp_post + Duration::from_micros(16_667)).max(now);
+                        }
+                        let posted = unsafe {
+                            PostMessageW(
                                 HWND(hwnd_raw as *mut _),
                                 WM_WAKE_EVENT,
                                 WPARAM(0),
                                 LPARAM(0),
-                            );
+                            )
+                            .is_ok()
+                        };
+                        if !posted {
+                            bg.frame_queued.store(false, Ordering::Release);
+                            std::thread::sleep(Duration::from_millis(16));
                         }
                     }
                 }
@@ -333,14 +428,10 @@ impl VsyncPacer {
 
 /// Detects BOTH Exclusive D3D Fullscreen (`SHQueryUserNotificationState`) AND modern
 /// Borderless Fullscreen games / fullscreen browser videos on the same monitor as `our_hwnd`!
+/// Uses `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` so invisible DWM shadow borders
+/// on normal maximized windows do NOT false-trigger when Windows Auto-Hide Taskbar is enabled.
 pub fn is_fullscreen_app_active(our_hwnd: HWND) -> bool {
     unsafe {
-        if SHQueryUserNotificationState()
-            .is_ok_and(|st| st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_BUSY)
-        {
-            return true;
-        }
-
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == our_hwnd || !IsWindowVisible(fg).as_bool() {
             return false;
@@ -365,24 +456,53 @@ pub fn is_fullscreen_app_active(our_hwnd: HWND) -> bool {
 
         let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let our_mon = MonitorFromWindow(our_hwnd, MONITOR_DEFAULTTONEAREST);
-        // On multi-monitor setups, only hide if the fullscreen app covers the monitor Float Lyric sits on
+        // Check monitor match BEFORE QUNS_* so a fullscreen game on Monitor 1 never hides lyrics on Monitor 2!
         if fg_mon != our_mon {
             return false;
         }
 
+        let quns = SHQueryUserNotificationState().ok();
+        if matches!(quns, Some(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY)) {
+            return true;
+        }
+
         let mut fg_rc = RECT::default();
+        let got_rect = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut fg_rc as *mut RECT as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            || GetWindowRect(fg, &mut fg_rc).is_ok();
+
         let mut mon_info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetWindowRect(fg, &mut fg_rc).is_ok()
-            && GetMonitorInfoW(fg_mon, &mut mon_info).as_bool()
-        {
+        if got_rect && GetMonitorInfoW(fg_mon, &mut mon_info).as_bool() {
             let m = mon_info.rcMonitor;
-            return fg_rc.left <= m.left
+            let w = mon_info.rcWork;
+            // Covers full monitor bounds AND exceeds taskbar work area (or has zero border inset)
+            let covers_monitor = fg_rc.left <= m.left
                 && fg_rc.top <= m.top
                 && fg_rc.right >= m.right
                 && fg_rc.bottom >= m.bottom;
+            if !covers_monitor {
+                return false;
+            }
+            // If taskbar is auto-hidden (`rcWork == rcMonitor`), exclude normal maximized/resizable desktop windows
+            // (`WS_CAPTION`, `WS_THICKFRAME`, or `IsZoomed`) so maximized browsers/editors never hide lyrics!
+            if w.left == m.left && w.top == m.top && w.right == m.right && w.bottom == m.bottom {
+                let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+                if (style & WS_CAPTION.0) == WS_CAPTION.0
+                    || (style & WS_THICKFRAME.0) == WS_THICKFRAME.0
+                    || IsZoomed(fg).as_bool()
+                {
+                    return false;
+                }
+            }
+            return true;
         }
         false
     }
@@ -453,20 +573,35 @@ pub fn clamp_moving_rect(rc: &mut RECT, work: RECT) {
     rc.bottom = y + h;
 }
 
-/// Clamps a resized window rectangle strictly inside `work` while keeping width/height within limits.
-pub fn clamp_sizing_rect(rc: &mut RECT, work: RECT) {
+/// Clamps a resized window rectangle strictly inside `work` while keeping DPI-scaled width/height within limits.
+pub fn clamp_sizing_rect_scaled(rc: &mut RECT, work: RECT, min_w: i32, min_h: i32) {
     rc.left = rc.left.max(work.left);
     rc.top = rc.top.max(work.top);
     rc.right = rc.right.min(work.right);
     rc.bottom = rc.bottom.min(work.bottom);
 
-    if rc.right - rc.left < MIN_WIN_W {
-        rc.right = (rc.left + MIN_WIN_W).min(work.right);
-        rc.left = (rc.right - MIN_WIN_W).max(work.left);
+    if rc.right - rc.left < min_w {
+        rc.right = (rc.left + min_w).min(work.right);
+        rc.left = (rc.right - min_w).max(work.left);
     }
-    if rc.bottom - rc.top < MIN_WIN_H {
-        rc.bottom = (rc.top + MIN_WIN_H).min(work.bottom);
-        rc.top = (rc.bottom - MIN_WIN_H).max(work.top);
+    if rc.bottom - rc.top < min_h {
+        rc.bottom = (rc.top + min_h).min(work.bottom);
+        rc.top = (rc.bottom - min_h).max(work.top);
+    }
+}
+
+fn monitor_work_area_for_hwnd(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            Some(info.rcWork)
+        } else {
+            None
+        }
     }
 }
 
@@ -592,7 +727,21 @@ pub unsafe extern "system" fn wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
-                let border = 10;
+                // Check the top-right [Khóa & Ẩn] pill button BEFORE the 10px resize border
+                // so the top 6px of the button is never hijacked by HTTOP/HTTOPRIGHT!
+                let scale_dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
+                let local_x = (x - rc.left) as f32 / scale_dpi;
+                let local_y = (y - rc.top) as f32 / scale_dpi;
+                let dip_w = (rc.right - rc.left) as f32 / scale_dpi;
+                let lock_btn_x = (dip_w - 94.0).max(80.0);
+                if (2.0..=26.0).contains(&local_y)
+                    && local_x >= lock_btn_x
+                    && local_x <= dip_w - 4.0
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+
+                let border = (10.0 * scale_dpi).round() as i32;
                 let left = x < rc.left + border;
                 let right = x >= rc.right - border;
                 let top = y < rc.top + border;
@@ -620,19 +769,6 @@ pub unsafe extern "system" fn wnd_proc(
                 }
                 if bottom {
                     return LRESULT(HTBOTTOM as isize);
-                }
-
-                // Make the top-right [Khóa & Ẩn] pill button directly clickable!
-                let scale_dpi = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
-                let local_x = (x - rc.left) as f32 / scale_dpi;
-                let local_y = (y - rc.top) as f32 / scale_dpi;
-                let dip_w = (rc.right - rc.left) as f32 / scale_dpi;
-                let lock_btn_x = (dip_w - 94.0).max(80.0);
-                if (2.0..=26.0).contains(&local_y)
-                    && local_x >= lock_btn_x
-                    && local_x <= dip_w - 4.0
-                {
-                    return LRESULT(HTCLIENT as isize);
                 }
             }
             LRESULT(HTCAPTION as isize)
@@ -690,9 +826,13 @@ pub unsafe extern "system" fn wnd_proc(
                             let mut acts = Vec::new();
                             if !app.visible {
                                 app.visible = true;
-                                acts.push(WindowAction::SetVisible(true));
+                                if !app.fullscreen_hidden {
+                                    acts.push(WindowAction::SetVisible(true));
+                                }
                             }
-                            app.show_toast("Float Lyric đang chạy ở khay hệ thống!");
+                            if !app.fullscreen_hidden {
+                                app.show_toast("Float Lyric đang chạy ở khay hệ thống!");
+                            }
                             acts
                         })
                     })
@@ -758,22 +898,77 @@ pub unsafe extern "system" fn wnd_proc(
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 64 && h > 64 {
                 let dpi = GetDpiForWindow(hwnd) as f32;
+                let actions = APP_STATE.with(|s| {
+                    s.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.as_mut().map(|app| {
+                                app.renderer.resize(w, h, dpi);
+                                app.ensure_pacer();
+                                // Repaint 1 frame immediately after ResizeBuffers to prevent a 1-frame blank flash
+                                app.tick_and_render()
+                            })
+                        })
+                        .unwrap_or_default()
+                });
+                if !actions.is_empty() {
+                    execute_window_actions(hwnd, actions);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let tid = wparam.0;
+            if tid == TIMER_PAUSE_FADE || tid == TIMER_CONFIG_SAVE {
+                let _ = KillTimer(hwnd, tid);
+            }
+            if tid == TIMER_CONFIG_SAVE {
                 APP_STATE.with(|s| {
                     if let Ok(mut g) = s.try_borrow_mut() {
                         if let Some(app) = g.as_mut() {
-                            app.renderer.resize(w, h, dpi);
-                            app.ensure_pacer();
+                            app.flush_pending_config_save();
                         }
                     }
                 });
+                return LRESULT(0);
+            }
+            let actions = APP_STATE.with(|s| {
+                s.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        g.as_mut().map(|app| {
+                            if tid == TIMER_IDLE_POLL {
+                                return app.poll_idle_state();
+                            }
+                            if tid == TIMER_PAUSE_FADE {
+                                app.pause_fade_timer_armed = false;
+                                app.ensure_pacer();
+                            } else if tid == TIMER_FS_POLL {
+                                app.last_fs_check = Instant::now() - Duration::from_secs(5);
+                            }
+                            app.tick_and_render()
+                        })
+                    })
+                    .unwrap_or_default()
+            });
+            if !actions.is_empty() {
+                execute_window_actions(hwnd, actions);
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let dpi = (wparam.0 & 0xFFFF) as f32;
+            let scale = (dpi / 96.0).max(1.0);
+            let min_w = (MIN_WIN_W as f32 * scale).round() as i32;
+            let max_w = (MAX_WIN_W as f32 * scale).round() as i32;
+            let min_h = (MIN_WIN_H as f32 * scale).round() as i32;
+            let max_h = (MAX_WIN_H as f32 * scale).round() as i32;
             let suggested = *(lparam.0 as *const RECT);
-            let w = (suggested.right - suggested.left).max(200);
-            let h = (suggested.bottom - suggested.top).max(120);
+            let w = (suggested.right - suggested.left).clamp(min_w, max_w);
+            let h = (suggested.bottom - suggested.top).clamp(min_h, max_h);
             let _ = SetWindowPos(
                 hwnd,
                 HWND(std::ptr::null_mut()),
@@ -783,27 +978,40 @@ pub unsafe extern "system" fn wnd_proc(
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            APP_STATE.with(|s| {
-                if let Ok(mut g) = s.try_borrow_mut() {
-                    if let Some(app) = g.as_mut() {
-                        app.renderer.resize(w as u32, h as u32, dpi);
-                        app.ensure_pacer();
-                    }
-                }
+            let mut crc = RECT::default();
+            let (actual_w, actual_h) = if GetClientRect(hwnd, &mut crc).is_ok() {
+                (
+                    (crc.right - crc.left).max(64),
+                    (crc.bottom - crc.top).max(64),
+                )
+            } else {
+                (w, h)
+            };
+            let actions = APP_STATE.with(|s| {
+                s.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        g.as_mut().map(|app| {
+                            app.cfg.width = actual_w.clamp(min_w, max_w);
+                            app.cfg.height = actual_h.clamp(min_h, max_h);
+                            app.renderer.resize(actual_w as u32, actual_h as u32, dpi);
+                            app.ensure_pacer();
+                            app.tick_and_render()
+                        })
+                    })
+                    .unwrap_or_default()
             });
+            if !actions.is_empty() {
+                execute_window_actions(hwnd, actions);
+            }
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
             let mmi = lparam.0 as *mut MINMAXINFO;
             if !mmi.is_null() {
-                (*mmi).ptMinTrackSize = POINT {
-                    x: MIN_WIN_W,
-                    y: MIN_WIN_H,
-                };
-                (*mmi).ptMaxTrackSize = POINT {
-                    x: MAX_WIN_W,
-                    y: MAX_WIN_H,
-                };
+                let (min_w, max_w, min_h, max_h) = dpi_scaled_bounds(hwnd);
+                (*mmi).ptMinTrackSize = POINT { x: min_w, y: min_h };
+                (*mmi).ptMaxTrackSize = POINT { x: max_w, y: max_h };
             }
             LRESULT(0)
         }
@@ -816,11 +1024,24 @@ pub unsafe extern "system" fn wnd_proc(
             }
             LRESULT(1)
         }
+        WM_ENTERSIZEMOVE => {
+            APP_STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        app.in_size_move = true;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_SIZING => {
             let rc_ptr = lparam.0 as *mut RECT;
             if !rc_ptr.is_null() {
-                if let Some(work) = monitor_work_area_for_cursor_or_hwnd(hwnd) {
-                    clamp_sizing_rect(&mut *rc_ptr, work);
+                // Anchor resize clamping to the window's own monitor (never cursor monitor)
+                // so dragging a border 1px across a multi-monitor seam never teleports the window!
+                if let Some(work) = monitor_work_area_for_hwnd(hwnd) {
+                    let (min_w, _, min_h, _) = dpi_scaled_bounds(hwnd);
+                    clamp_sizing_rect_scaled(&mut *rc_ptr, work, min_w, min_h);
                 }
             }
             LRESULT(1)
@@ -828,13 +1049,15 @@ pub unsafe extern "system" fn wnd_proc(
         WM_EXITSIZEMOVE => {
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let (min_w, max_w, min_h, max_h) = dpi_scaled_bounds(hwnd);
                 APP_STATE.with(|s| {
                     if let Ok(mut g) = s.try_borrow_mut() {
                         if let Some(app) = g.as_mut() {
+                            app.in_size_move = false;
                             app.cfg.x = rc.left;
                             app.cfg.y = rc.top;
-                            app.cfg.width = (rc.right - rc.left).clamp(MIN_WIN_W, MAX_WIN_W);
-                            app.cfg.height = (rc.bottom - rc.top).clamp(MIN_WIN_H, MAX_WIN_H);
+                            app.cfg.width = (rc.right - rc.left).clamp(min_w, max_w);
+                            app.cfg.height = (rc.bottom - rc.top).clamp(min_h, max_h);
                             app.cfg.has_saved_pos = true;
                             // Clear corner checkmark when dragged to custom position
                             app.cfg.corner.clear();
@@ -847,11 +1070,17 @@ pub unsafe extern "system" fn wnd_proc(
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut _);
-            let mut buf = [0u16; 1024];
-            let len = DragQueryFileW(hdrop, 0, Some(&mut buf)) as usize;
+            // Query exact path length first so long paths (>1024 UTF-16 chars) are never silently truncated
+            let needed = DragQueryFileW(hdrop, 0, None) as usize;
+            let path_opt = if needed > 0 && needed <= 32_768 {
+                let mut buf = vec![0u16; needed + 1];
+                let got = DragQueryFileW(hdrop, 0, Some(&mut buf)) as usize;
+                (got > 0).then(|| String::from_utf16_lossy(&buf[..got]))
+            } else {
+                None
+            };
             DragFinish(hdrop);
-            if len > 0 {
-                let path_str = String::from_utf16_lossy(&buf[..len]);
+            if let Some(path_str) = path_opt {
                 APP_STATE.with(|s| {
                     if let Ok(mut g) = s.try_borrow_mut() {
                         if let Some(app) = g.as_mut() {
@@ -862,10 +1091,77 @@ pub unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                APP_STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(app) = g.as_mut() {
+                            app.renderer.recover_after_resume();
+                            app.smtc_ctrl.notify_resume();
+                            app.last_frame_instant = Instant::now();
+                            app.ensure_pacer();
+                        }
+                    }
+                });
+            }
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let dpi = GetDpiForWindow(hwnd) as f32;
+                let (min_w, max_w, min_h, max_h) = dpi_scaled_bounds(hwnd);
+                let w = (rc.right - rc.left).clamp(min_w, max_w);
+                let h = (rc.bottom - rc.top).clamp(min_h, max_h);
+                let pinned_corner = APP_STATE.with(|s| {
+                    s.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|a| a.cfg.corner.clone()))
+                        .unwrap_or_default()
+                });
+                let (cx, cy) = if !pinned_corner.is_empty() {
+                    compute_corner_pos(Some(hwnd), &pinned_corner, w, h)
+                } else {
+                    clamp_to_visible_monitor(rc.left, rc.top, w, h)
+                };
+                if cx != rc.left || cy != rc.top || w != (rc.right - rc.left) || h != (rc.bottom - rc.top) {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND(std::ptr::null_mut()),
+                        cx,
+                        cy,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                APP_STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(app) = g.as_mut() {
+                            if cx != app.cfg.x || cy != app.cfg.y {
+                                app.cfg.x = cx;
+                                app.cfg.y = cy;
+                                save_config(&app.cfg);
+                            }
+                            app.renderer.recover_after_resume();
+                            app.renderer.resize(w as u32, h as u32, dpi);
+                            app.ensure_pacer();
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_PAUSE_FADE);
+            let _ = KillTimer(hwnd, TIMER_FS_POLL);
+            let _ = KillTimer(hwnd, TIMER_IDLE_POLL);
+            let _ = KillTimer(hwnd, TIMER_CONFIG_SAVE);
             APP_STATE.with(|s| {
-                if let Ok(g) = s.try_borrow() {
-                    if let Some(app) = g.as_ref() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        app.flush_pending_config_save();
                         app.pacer.stop();
                         app.smtc_ctrl.stop();
                     }

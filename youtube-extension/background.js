@@ -8,12 +8,16 @@ const BRIDGE_ENDPOINT = `${BRIDGE_BASE}/update`;
 const BACKOFF_MS = 4000;
 const ACTIVE_TAB_HOLD_MS = 3000;
 const SESSION_KEY = 'floatLyricActiveTab';
+const TTS_SESSION_KEY = 'floatLyricTtsSession';
 const SETTINGS_KEY = 'floatLyricTtsSettings';
 
 let backoffUntil = 0;
 let activePlayingTabId = null;
 let activePlayingAt = 0;
 let lastBridgeVideoId = '';
+let ttsSettingsPromise = null;
+let ttsSessionPromise = null;
+let bootReattachStarted = false;
 
 // ---- TTS Reader State ----
 let chapterSeq = 0;
@@ -46,27 +50,31 @@ const tts = {
   lastError: '',
 };
 
-async function loadTtsSettings() {
-  try {
-    const data = await chrome.storage.local.get(SETTINGS_KEY);
-    const saved = data?.[SETTINGS_KEY];
-    if (saved && typeof saved === 'object') {
-      if (typeof saved.voiceName === 'string') tts.voiceName = saved.voiceName;
-      if (typeof saved.rate === 'number' && Number.isFinite(saved.rate)) {
-        tts.rate = Math.max(0.6, Math.min(2.5, saved.rate));
+function loadTtsSettings() {
+  if (ttsSettingsPromise) return ttsSettingsPromise;
+  ttsSettingsPromise = (async () => {
+    try {
+      const data = await chrome.storage.local.get(SETTINGS_KEY);
+      const saved = data?.[SETTINGS_KEY];
+      if (saved && typeof saved === 'object') {
+        if (typeof saved.voiceName === 'string') tts.voiceName = saved.voiceName;
+        if (typeof saved.rate === 'number' && Number.isFinite(saved.rate)) {
+          tts.rate = Math.max(0.6, Math.min(2.5, saved.rate));
+        }
+        if (typeof saved.readMode === 'boolean') tts.readMode = saved.readMode;
+        if (typeof saved.highlightPage === 'boolean') tts.highlightPage = saved.highlightPage;
+        if (typeof saved.autoNext === 'boolean') tts.autoNext = saved.autoNext;
       }
-      if (typeof saved.readMode === 'boolean') tts.readMode = saved.readMode;
-      if (typeof saved.highlightPage === 'boolean') tts.highlightPage = saved.highlightPage;
-      if (typeof saved.autoNext === 'boolean') tts.autoNext = saved.autoNext;
+    } catch {
+      // Ignore storage read errors
     }
-  } catch {
-    // Ignore storage read errors
-  }
+  })();
+  return ttsSettingsPromise;
 }
 
 function saveTtsSettings() {
-  try {
-    chrome.storage.local.set({
+  chrome.storage.local
+    .set({
       [SETTINGS_KEY]: {
         voiceName: tts.voiceName,
         rate: tts.rate,
@@ -74,26 +82,105 @@ function saveTtsSettings() {
         highlightPage: tts.highlightPage,
         autoNext: tts.autoNext,
       },
-    });
-  } catch {
-    // Ignore
-  }
+    })
+    .catch(() => {});
 }
 
-void loadTtsSettings();
+function capSessionSentences(sentences) {
+  const MAX_SENTENCES = 5000;
+  const MAX_CHARS = 1_500_000;
+  const out = [];
+  let chars = 0;
+  for (let i = 0; i < sentences.length && out.length < MAX_SENTENCES; i += 1) {
+    const s = sentences[i];
+    if (typeof s !== 'string') continue;
+    if (chars + s.length > MAX_CHARS && out.length > 0) break;
+    out.push(s);
+    chars += s.length;
+  }
+  return out;
+}
+
+function persistTtsSession() {
+  if (!chrome.storage?.session) return;
+  if (tts.status === 'idle' && !pendingAutoRead) {
+    chrome.storage.session.remove(TTS_SESSION_KEY).catch(() => {});
+    return;
+  }
+  // Persist session snapshot in MV3 `chrome.storage.session` so pausing >30s
+  // or SW termination during chapter navigation NEVER wipes the active reading session!
+  chrome.storage.session
+    .set({
+      [TTS_SESSION_KEY]: {
+        status: tts.status === 'playing' ? 'paused' : tts.status,
+        tabId: tts.tabId,
+        videoId: tts.videoId,
+        title: tts.title,
+        hostname: tts.hostname,
+        lang: tts.lang,
+        sentences: capSessionSentences(tts.sentences),
+        currentIdx: tts.currentIdx,
+        nextUrl: tts.nextUrl,
+        calibration: tts.calibration,
+        chapterSeq,
+        pendingAutoRead,
+      },
+    })
+    .catch(() => {});
+}
+
+function restoreTtsSession() {
+  if (ttsSessionPromise) return ttsSessionPromise;
+  ttsSessionPromise = (async () => {
+    if (tts.status !== 'idle' || tts.sentences.length > 0 || pendingAutoRead) return;
+    try {
+      const data = await chrome.storage?.session?.get(TTS_SESSION_KEY);
+      const saved = data?.[TTS_SESSION_KEY];
+      if (!saved || typeof saved !== 'object') return;
+      if (saved.pendingAutoRead && saved.pendingAutoRead.expiresAt > Date.now()) {
+        pendingAutoRead = saved.pendingAutoRead;
+      }
+      if (Array.isArray(saved.sentences) && saved.sentences.length > 0 && saved.status !== 'idle') {
+        const { cues, totalDurationSec } = buildChapterCues(saved.sentences, saved.lang || 'vi');
+        tts.status = saved.status === 'playing' ? 'paused' : saved.status;
+        tts.tabId = typeof saved.tabId === 'number' ? saved.tabId : null;
+        tts.videoId = saved.videoId || '';
+        tts.title = saved.title || '';
+        tts.hostname = saved.hostname || '';
+        tts.lang = saved.lang || 'vi';
+        tts.sentences = saved.sentences;
+        tts.cues = cues;
+        tts.totalDurationSec = totalDurationSec;
+        tts.currentIdx = Math.max(0, Math.min(saved.sentences.length - 1, saved.currentIdx || 0));
+        tts.nextUrl = saved.nextUrl || '';
+        tts.calibration = typeof saved.calibration === 'number' ? saved.calibration : 1.0;
+        if (typeof saved.chapterSeq === 'number') {
+          chapterSeq = Math.max(chapterSeq, saved.chapterSeq);
+        }
+      }
+    } catch {
+      // Ignore session hydration errors
+    }
+  })();
+  return ttsSessionPromise;
+}
+
+function ensureTtsHydrated() {
+  return Promise.all([loadTtsSettings(), restoreTtsSession()]);
+}
+
+void ensureTtsHydrated();
 
 // ---- Active Tab Persistence for YouTube CC ----
 
 function persistActiveTab(tabId, playingAt) {
   activePlayingTabId = tabId;
   activePlayingAt = playingAt;
-  try {
-    chrome.storage?.session?.set({
+  chrome.storage?.session
+    ?.set({
       [SESSION_KEY]: { tabId, playingAt },
-    });
-  } catch {
-    // Ignore storage unavailable
-  }
+    })
+    .catch(() => {});
 }
 
 async function loadActiveTabState() {
@@ -172,6 +259,9 @@ function getEffectiveRate() {
 
 function sendTtsBridgeSync(positionSec, isPlaying, attachCaptions = false, forceSnap = false) {
   if (!tts.videoId) return Promise.resolve();
+  if (!attachCaptions && !forceSnap && Date.now() < backoffUntil) {
+    return Promise.resolve();
+  }
   lastBridgeVideoId = tts.videoId;
   const payload = {
     videoId: tts.videoId,
@@ -189,7 +279,17 @@ function sendTtsBridgeSync(positionSec, isPlaying, attachCaptions = false, force
     captionsLang: attachCaptions ? 'tts' : undefined,
     tabId: tts.tabId ?? undefined,
   };
-  return postBridge(payload).catch(() => {});
+  return postBridge(payload)
+    .then((res) => {
+      if (res && res.ok) {
+        backoffUntil = 0;
+      } else {
+        backoffUntil = Date.now() + BACKOFF_MS;
+      }
+    })
+    .catch(() => {
+      backoffUntil = Date.now() + BACKOFF_MS;
+    });
 }
 
 function startTtsHeartbeat() {
@@ -198,6 +298,14 @@ function startTtsHeartbeat() {
     if (tts.status !== 'playing') {
       stopTtsHeartbeat();
       return;
+    }
+    // Keep MV3 Service Worker alive across long SAPI utterances that omit `word` events
+    try {
+      chrome.tts.isSpeaking(() => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // Ignore
     }
     // Skip sending heartbeat during the brief SAPI startup gap before the sentence actually starts
     if (!tts.sentenceStarted) return;
@@ -226,6 +334,24 @@ function notifyTabHighlight(index) {
       index,
       readMode: tts.readMode,
       highlightPage: tts.highlightPage,
+    })
+    .catch(() => {});
+}
+
+function clearPageHighlightsOnly(tabId) {
+  if (tabId === null || tabId === undefined) return;
+  chrome.tabs
+    .sendMessage(tabId, { type: 'FL_READER_CLEAR', closeOverlay: false })
+    .catch(() => {});
+  // Clear orphaned `.fl-tts-active-para` classes WITHOUT touching an active Read Mode overlay!
+  chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () => {
+        document.querySelectorAll('.fl-tts-active-para').forEach((el) => {
+          el.classList.remove('fl-tts-active-para');
+        });
+      },
     })
     .catch(() => {});
 }
@@ -323,7 +449,16 @@ async function speakCurrentSentence(forceSnapOnStart = false) {
   if (tts.status !== 'playing') return;
   if (tts.currentIdx < 0 || tts.currentIdx >= tts.sentences.length) {
     if (tts.autoNext && tts.nextUrl && tts.tabId !== null) {
-      await navigateToNextChapterAndRead();
+      const navRes = await navigateToNextChapterAndRead();
+      if (!navRes?.ok && !navRes?.cancelled && tts.status === 'playing') {
+        // Clamp index & exit 'playing' cleanly so TTS never sticks at N+1/N blocking YouTube
+        if (tts.sentences.length > 0) {
+          tts.currentIdx = tts.sentences.length - 1;
+          pauseTts(true);
+        } else {
+          stopTts(false);
+        }
+      }
     } else {
       stopTts(true);
     }
@@ -401,6 +536,7 @@ async function speakCurrentSentence(forceSnapOnStart = false) {
 
   // Highlight page immediately, but wait for `onEvent('start')` before syncing Float Lyric clock
   // (with a 380ms safety fallback for voices that omit the `start` event).
+  persistTtsSession();
   notifyTabHighlight(idx);
   broadcastStateToPopup();
   setTimeout(() => {
@@ -450,7 +586,7 @@ async function startReadingTab(tabId, fromSelection = false) {
       if (mySession !== readSessionToken) return { ok: false, cancelled: true };
       if (tabInfo?.url && /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(tabInfo.url)) {
         tts.lastError =
-          'Trang YouTube tự đồng bộ phụ đề CC — hãy chuyển sang tab "Chỉnh App" (hoặc bôi đen chữ rồi chuột phải để đọc).';
+          'Trang YouTube tự đồng bộ phụ đề CC — hãy chuyển sang tab "Nhạc" (hoặc bôi đen chữ rồi chuột phải để đọc).';
         broadcastStateToPopup();
         return { ok: false, error: tts.lastError };
       }
@@ -502,6 +638,7 @@ async function startReadingTab(tabId, fromSelection = false) {
   tts.calibration = 1.0;
 
   persistActiveTab(tabId, Date.now());
+  persistTtsSession();
   // Preload full chapter cues paused at 0s; clock starts cleanly on `onEvent('start')` of sentence 0
   await sendTtsBridgeSync(0, false, true, true);
   if (mySession !== readSessionToken || tts.status !== 'playing') {
@@ -532,12 +669,14 @@ function pauseTts(notifyBridge = true) {
     const cue = tts.cues[tts.currentIdx];
     sendTtsBridgeSync(cue ? cue.startMs / 1000 : 0, false, false);
   }
+  persistTtsSession();
   broadcastStateToPopup();
 }
 
 function resumeTts() {
   if (tts.status !== 'paused' || tts.sentences.length === 0) return;
   tts.status = 'playing';
+  persistTtsSession();
   if (tts.tabId !== null) {
     persistActiveTab(tts.tabId, Date.now());
   }
@@ -579,6 +718,7 @@ function stopTts(closeOverlay = true, fallbackTabId = null) {
   tts.currentIdx = 0;
   tts.nextUrl = '';
   tts.tabId = null;
+  persistTtsSession();
   broadcastStateToPopup();
 }
 
@@ -586,6 +726,7 @@ function jumpSentence(targetIdx) {
   if (tts.sentences.length === 0) return;
   const clamped = Math.max(0, Math.min(tts.sentences.length - 1, targetIdx));
   tts.currentIdx = clamped;
+  persistTtsSession();
   if (tts.status === 'playing') {
     void speakCurrentSentence(true);
   } else if (tts.status === 'paused') {
@@ -597,16 +738,37 @@ function jumpSentence(targetIdx) {
 }
 
 async function navigateToNextChapterAndRead(explicitTabId = null) {
+  await ensureTtsHydrated();
   const tabId = explicitTabId ?? tts.tabId;
   if (tabId === null) return { ok: false, error: 'Không xác định được tab đang đọc.' };
   const mySession = ++readSessionToken;
 
+  let currentOrigin = '';
+  let currentUrl = '';
+  try {
+    const tabInfo = await chrome.tabs.get(tabId);
+    if (tabInfo?.url) {
+      currentUrl = tabInfo.url;
+      currentOrigin = new URL(tabInfo.url).origin;
+    }
+  } catch {
+    // Ignore
+  }
+
   let nextUrl = tts.nextUrl;
   if (!nextUrl) {
+    // Probe next-chapter link WITHOUT destroying active Read Mode overlay!
     try {
-      const probe = await injectReaderAndExtract(tabId, false);
-      if (mySession !== readSessionToken) return { ok: false, cancelled: true };
-      nextUrl = probe?.nextUrl || '';
+      const probed = await chrome.tabs
+        .sendMessage(tabId, { type: 'FL_READER_PROBE_NEXT' })
+        .catch(() => null);
+      if (probed && probed.ok) {
+        nextUrl = probed.nextUrl || '';
+      } else {
+        const probe = await injectReaderAndExtract(tabId, false);
+        if (mySession !== readSessionToken) return { ok: false, cancelled: true };
+        nextUrl = probe?.nextUrl || '';
+      }
     } catch {
       nextUrl = '';
     }
@@ -614,6 +776,29 @@ async function navigateToNextChapterAndRead(explicitTabId = null) {
   if (mySession !== readSessionToken) return { ok: false, cancelled: true };
   if (!nextUrl) {
     tts.lastError = 'Không tìm thấy nút "Chương sau" trên trang này.';
+    broadcastStateToPopup();
+    return { ok: false, error: tts.lastError };
+  }
+
+  // Enforce same-origin navigation & verify optional host permission for seamless auto-read
+  try {
+    const nextParsed = new URL(nextUrl);
+    if (currentOrigin && nextParsed.origin !== currentOrigin) {
+      tts.lastError = 'Đã chặn liên kết "Chương sau" trỏ sang tên miền khác.';
+      broadcastStateToPopup();
+      return { ok: false, error: tts.lastError };
+    }
+    const hasOriginPerm = await chrome.permissions
+      .contains({ origins: [`${nextParsed.origin}/*`] })
+      .catch(() => false);
+    if (!hasOriginPerm) {
+      tts.lastError =
+        'Hãy bật lại nút "Tự động đọc chương sau" trên Popup để cấp quyền đọc tự động cho trang web này.';
+      broadcastStateToPopup();
+      return { ok: false, error: tts.lastError };
+    }
+  } catch {
+    tts.lastError = 'Liên kết chương sau không hợp lệ.';
     broadcastStateToPopup();
     return { ok: false, error: tts.lastError };
   }
@@ -628,15 +813,18 @@ async function navigateToNextChapterAndRead(explicitTabId = null) {
 
   pendingAutoRead = {
     tabId,
+    fromUrl: currentUrl,
     targetUrl: nextUrl,
     expiresAt: Date.now() + 25000,
   };
+  persistTtsSession();
   tts.lastError = '';
   try {
     await chrome.tabs.update(tabId, { url: nextUrl });
     return { ok: true };
   } catch (err) {
     pendingAutoRead = null;
+    persistTtsSession();
     tts.lastError = String(err?.message || err);
     broadcastStateToPopup();
     return { ok: false, error: tts.lastError };
@@ -648,16 +836,27 @@ async function navigateToNextChapterAndRead(explicitTabId = null) {
 function registerContextMenus() {
   try {
     chrome.contextMenus.removeAll(() => {
-      chrome.contextMenus.create({
-        id: 'fl-read-selection',
-        title: 'Đọc đoạn đang chọn với Float Lyric',
-        contexts: ['selection'],
-      });
-      chrome.contextMenus.create({
-        id: 'fl-read-page',
-        title: 'Đọc trang này với Float Lyric',
-        contexts: ['page'],
-      });
+      void chrome.runtime.lastError;
+      chrome.contextMenus.create(
+        {
+          id: 'fl-read-selection',
+          title: 'Đọc đoạn đang chọn với Float Lyric',
+          contexts: ['selection'],
+        },
+        () => {
+          void chrome.runtime.lastError;
+        },
+      );
+      chrome.contextMenus.create(
+        {
+          id: 'fl-read-page',
+          title: 'Đọc trang này với Float Lyric',
+          contexts: ['page'],
+        },
+        () => {
+          void chrome.runtime.lastError;
+        },
+      );
     });
   } catch {
     // Ignore if unavailable
@@ -696,14 +895,14 @@ async function reattachYouTubeTab(tabId, forceReconnect = false) {
   }
 }
 
-async function reattachOpenYouTubeTabs() {
+async function reattachOpenYouTubeTabs(forceReconnect = false) {
   try {
     const tabs = await chrome.tabs.query({
       url: ['https://www.youtube.com/*', 'https://music.youtube.com/*'],
     });
     for (const tab of tabs) {
       if (tab?.id) {
-        void reattachYouTubeTab(tab.id);
+        void reattachYouTubeTab(tab.id, forceReconnect);
       }
     }
   } catch {
@@ -715,33 +914,36 @@ const BOOT_REATTACH_KEY = 'floatLyricBootReattached';
 
 // Handles the Toggle OFF -> ON case in chrome://extensions where `onInstalled` does NOT fire
 // (Chrome clears chrome.storage.session on disable/enable and browser restart!).
-async function ensureBootReattachOnce() {
+async function ensureBootReattachOnce(forceReconnect = false) {
+  if (bootReattachStarted && !forceReconnect) return;
+  bootReattachStarted = true;
   try {
+    if (forceReconnect) {
+      await chrome.storage?.session?.set({ [BOOT_REATTACH_KEY]: true });
+      await reattachOpenYouTubeTabs(true);
+      return;
+    }
     const data = await chrome.storage?.session?.get(BOOT_REATTACH_KEY);
     if (!data?.[BOOT_REATTACH_KEY]) {
       await chrome.storage?.session?.set({ [BOOT_REATTACH_KEY]: true });
-      await reattachOpenYouTubeTabs();
+      await reattachOpenYouTubeTabs(false);
     }
   } catch {
-    void reattachOpenYouTubeTabs();
+    void reattachOpenYouTubeTabs(forceReconnect);
   }
 }
 
-void ensureBootReattachOnce();
+void ensureBootReattachOnce(false);
 
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenus();
-  try {
-    chrome.storage?.session?.set({ [BOOT_REATTACH_KEY]: true });
-  } catch {
-    // Ignore
-  }
-  void reattachOpenYouTubeTabs();
+  // Always force hot-upgrade of injected.js/content.js in already-open YouTube tabs on install/update/reload!
+  void ensureBootReattachOnce(true);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
-  void reattachOpenYouTubeTabs();
+  void ensureBootReattachOnce(false);
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -755,6 +957,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
 chrome.commands.onCommand.addListener(async (command) => {
   if (command !== 'toggle-read-page') return;
+  await ensureTtsHydrated();
   if (tts.status === 'playing') {
     pauseTts();
     return;
@@ -769,26 +972,36 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (!pendingAutoRead || tabId !== pendingAutoRead.tabId) return;
-  if (Date.now() > pendingAutoRead.expiresAt) {
-    pendingAutoRead = null;
-    return;
-  }
-  if (changeInfo.status === 'complete') {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete') return;
+  void ensureTtsHydrated().then(() => {
+    if (!pendingAutoRead || tabId !== pendingAutoRead.tabId) return;
+    if (Date.now() > pendingAutoRead.expiresAt) {
+      pendingAutoRead = null;
+      persistTtsSession();
+      return;
+    }
+    // Wait until the tab has actually navigated away from `fromUrl` before consuming pendingAutoRead
+    const curTabUrl = tab?.url || changeInfo.url || '';
+    if (pendingAutoRead.fromUrl && curTabUrl && curTabUrl === pendingAutoRead.fromUrl) {
+      return;
+    }
     const targetTab = pendingAutoRead.tabId;
     pendingAutoRead = null;
+    persistTtsSession();
     // Wait briefly for JS-rendered story chapters to mount before extracting
     setTimeout(() => {
       void startReadingTab(targetTab, false);
     }, 700);
-  }
+  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === tts.tabId) {
-    stopTts(false);
-  }
+  void ensureTtsHydrated().then(() => {
+    if (tabId === tts.tabId) {
+      stopTts(false);
+    }
+  });
   void loadActiveTabState().then((state) => {
     if (tabId === state.tabId) {
       persistActiveTab(null, 0);
@@ -801,112 +1014,185 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return;
+  if (sender?.id !== chrome.runtime.id) return;
+  const isFromExtensionUi = !sender.tab;
+  const senderTabId = sender?.tab?.id ?? null;
 
   // 1. TTS Reader & Popup Control Messages
   switch (message.type) {
     case 'FL_TTS_GET_STATE':
-      void loadTtsSettings().then(() => {
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated().then(() => {
         sendResponse({ ok: true, state: getPublicTtsState() });
       });
       return true;
 
     case 'FL_TTS_START_TAB':
-      void startReadingTab(message.tabId, Boolean(message.fromSelection)).then(sendResponse);
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated()
+        .then(() => startReadingTab(message.tabId, Boolean(message.fromSelection)))
+        .then(sendResponse);
       return true;
 
     case 'FL_TTS_PAUSE':
-      pauseTts();
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated().then(() => {
+        pauseTts();
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
 
     case 'FL_TTS_RESUME':
-      resumeTts();
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated().then(() => {
+        resumeTts();
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
 
     case 'FL_TTS_STOP':
-      stopTts(true, message.tabId ?? null);
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated().then(() => {
+        stopTts(true, message.tabId ?? null);
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
 
     case 'FL_TTS_PREV':
-      jumpSentence(tts.currentIdx - 1);
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated().then(() => {
+        jumpSentence(tts.currentIdx - 1);
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
 
     case 'FL_TTS_NEXT':
-      jumpSentence(tts.currentIdx + 1);
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
+      void ensureTtsHydrated().then(() => {
+        jumpSentence(tts.currentIdx + 1);
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
 
     case 'FL_TTS_JUMP':
-      if (typeof message.index === 'number') {
-        jumpSentence(message.index);
-      }
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+      void ensureTtsHydrated().then(() => {
+        if (!isFromExtensionUi && senderTabId !== tts.tabId) {
+          sendResponse({ ok: false, error: 'forbidden' });
+          return;
+        }
+        if (typeof message.index === 'number') {
+          jumpSentence(message.index);
+        }
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
 
     case 'FL_TTS_NEXT_CHAPTER':
-      void navigateToNextChapterAndRead(message.tabId ?? null).then(sendResponse);
+      void ensureTtsHydrated().then(async () => {
+        if (!isFromExtensionUi && senderTabId !== tts.tabId) {
+          sendResponse({ ok: false, error: 'forbidden' });
+          return;
+        }
+        const targetTab = isFromExtensionUi ? (message.tabId ?? null) : tts.tabId;
+        const res = await navigateToNextChapterAndRead(targetTab);
+        sendResponse(res);
+      });
       return true;
 
     case 'FL_TTS_UPDATE_SETTINGS': {
-      let needRespeak = false;
-      if (typeof message.voiceName === 'string' && message.voiceName !== tts.voiceName) {
-        tts.voiceName = message.voiceName;
-        tts.calibration = 1.0;
-        needRespeak = true;
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
       }
-      if (typeof message.rate === 'number' && Number.isFinite(message.rate)) {
-        const clamped = Math.max(0.6, Math.min(2.5, message.rate));
-        if (Math.abs(clamped - tts.rate) > 0.01) {
-          tts.rate = clamped;
+      void ensureTtsHydrated().then(() => {
+        let needRespeak = false;
+        if (typeof message.voiceName === 'string' && message.voiceName !== tts.voiceName) {
+          tts.voiceName = message.voiceName;
+          tts.calibration = 1.0;
           needRespeak = true;
         }
-      }
-      if (typeof message.readMode === 'boolean' && message.readMode !== tts.readMode) {
-        tts.readMode = message.readMode;
-        if (tts.tabId !== null) {
-          chrome.tabs
-            .sendMessage(tts.tabId, {
-              type: 'FL_READER_SET_MODE',
-              readMode: tts.readMode,
-              highlightPage: tts.highlightPage,
-              index: tts.currentIdx,
-            })
-            .catch(() => {});
-        }
-      }
-      if (typeof message.highlightPage === 'boolean' && message.highlightPage !== tts.highlightPage) {
-        tts.highlightPage = message.highlightPage;
-        const targetTab = tts.tabId ?? message.tabId ?? null;
-        if (targetTab !== null) {
-          if (!tts.highlightPage) {
-            forceWipeTabHighlights(targetTab);
-          } else if (tts.status !== 'idle') {
-            notifyTabHighlight(tts.currentIdx);
+        if (typeof message.rate === 'number' && Number.isFinite(message.rate)) {
+          const clamped = Math.max(0.6, Math.min(2.5, message.rate));
+          if (Math.abs(clamped - tts.rate) > 0.01) {
+            tts.rate = clamped;
+            needRespeak = true;
           }
         }
-      }
-      if (typeof message.autoNext === 'boolean') {
-        tts.autoNext = message.autoNext;
-      }
-      saveTtsSettings();
-      if (needRespeak && tts.status === 'playing') {
-        void speakCurrentSentence(true);
-      }
-      sendResponse({ ok: true, state: getPublicTtsState() });
-      return false;
+        if (typeof message.readMode === 'boolean' && message.readMode !== tts.readMode) {
+          tts.readMode = message.readMode;
+          if (tts.tabId !== null) {
+            chrome.tabs
+              .sendMessage(tts.tabId, {
+                type: 'FL_READER_SET_MODE',
+                readMode: tts.readMode,
+                highlightPage: tts.highlightPage,
+                index: tts.currentIdx,
+              })
+              .catch(() => {});
+          }
+        }
+        if (typeof message.highlightPage === 'boolean' && message.highlightPage !== tts.highlightPage) {
+          tts.highlightPage = message.highlightPage;
+          const targetTab = tts.tabId ?? message.tabId ?? null;
+          if (targetTab !== null) {
+            if (!tts.highlightPage) {
+              clearPageHighlightsOnly(targetTab);
+            } else if (tts.status !== 'idle') {
+              notifyTabHighlight(tts.currentIdx);
+            }
+          }
+        }
+        if (typeof message.autoNext === 'boolean') {
+          tts.autoNext = message.autoNext;
+        }
+        saveTtsSettings();
+        if (needRespeak && tts.status === 'playing') {
+          void speakCurrentSentence(true);
+        }
+        sendResponse({ ok: true, state: getPublicTtsState() });
+      });
+      return true;
     }
 
     case 'FL_TTS_READ_MODE_CLOSED':
-      tts.readMode = false;
-      saveTtsSettings();
-      broadcastStateToPopup();
-      sendResponse({ ok: true });
-      return false;
+      void ensureTtsHydrated().then(() => {
+        if (!isFromExtensionUi && senderTabId !== tts.tabId) {
+          sendResponse({ ok: false, error: 'forbidden' });
+          return;
+        }
+        tts.readMode = false;
+        saveTtsSettings();
+        broadcastStateToPopup();
+        sendResponse({ ok: true });
+      });
+      return true;
 
     case 'FL_ENSURE_YT_ATTACH':
+      if (!isFromExtensionUi) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
       if (typeof message.tabId === 'number') {
         void reattachYouTubeTab(message.tabId).then((ok) => sendResponse({ ok }));
         return true;
@@ -950,73 +1236,80 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  // Multi-tab arbitration: actively playing tab takes ownership over paused background tabs
-  if (payload.isPlaying && !payload.isAd) {
-    persistActiveTab(tabId, now);
-  } else if (
-    activePlayingTabId !== null &&
-    tabId !== null &&
-    tabId !== activePlayingTabId &&
-    now - activePlayingAt < ACTIVE_TAB_HOLD_MS
-  ) {
-    sendResponse({ ok: true, ignored: true });
-    return false;
-  } else if (tabId === activePlayingTabId && !payload.isPlaying) {
-    persistActiveTab(tabId, 0);
-  }
+  // Multi-tab arbitration: hydrate active tab from session storage before deciding ownership
+  void loadActiveTabState().then((tabState) => {
+    const curActiveId = tabState.tabId;
+    const curActiveAt = tabState.playingAt || 0;
+    if (payload.isPlaying && !payload.isAd) {
+      persistActiveTab(tabId, now);
+    } else if (
+      curActiveId !== null &&
+      tabId !== null &&
+      tabId !== curActiveId &&
+      now - curActiveAt < ACTIVE_TAB_HOLD_MS
+    ) {
+      sendResponse({ ok: true, ignored: true });
+      return;
+    } else if (tabId === curActiveId && !payload.isPlaying) {
+      persistActiveTab(tabId, 0);
+    }
 
-  // Back off when desktop app isn't running (always allow immediate retry when full captions arrive)
-  const hasCaptions = Array.isArray(payload.captions) && payload.captions.length > 0;
-  if (now < backoffUntil && !hasCaptions) {
-    sendResponse({ ok: false, backoff: true });
-    return false;
-  }
+    // Back off when desktop app isn't running (always allow immediate retry when full captions arrive)
+    const hasCaptions = Array.isArray(payload.captions) && payload.captions.length > 0;
+    if (now < backoffUntil && !hasCaptions) {
+      sendResponse({ ok: false, backoff: true });
+      return;
+    }
 
-  // If the desktop app previously switched away (e.g. TTS story, another tab, or app restart),
-  // ask content.js to re-attach its cached captions for this video!
-  const needCaptions = Boolean(
-    payload.videoId &&
-      !payload.isAd &&
-      !hasCaptions &&
-      lastBridgeVideoId !== payload.videoId,
-  );
+    // If the desktop app previously switched away (e.g. TTS story, another tab, or app restart),
+    // ask content.js to re-attach its cached captions for this video!
+    const needCaptions = Boolean(
+      payload.videoId &&
+        !payload.isAd &&
+        !hasCaptions &&
+        lastBridgeVideoId !== payload.videoId,
+    );
 
-  const enriched = tabId !== null ? { ...payload, tabId } : payload;
+    const enriched = tabId !== null ? { ...payload, tabId } : payload;
 
-  postBridge(enriched)
-    .then(async (res) => {
-      if (res.ok) {
-        backoffUntil = 0;
-        let bridgeNeedCaptions = false;
-        let preferredCcLang = '';
-        try {
-          const data = await res.json();
-          bridgeNeedCaptions = Boolean(data && data.needCaptions);
-          if (data && typeof data.preferredCcLang === 'string') {
-            preferredCcLang = data.preferredCcLang;
+    postBridge(enriched)
+      .then(async (res) => {
+        if (res.ok) {
+          backoffUntil = 0;
+          let bridgeNeedCaptions = false;
+          let allowVideoFrame = false;
+          let preferredCcLang = '';
+          try {
+            const data = await res.json();
+            bridgeNeedCaptions = Boolean(data && data.needCaptions);
+            allowVideoFrame = Boolean(data && data.allowVideoFrame);
+            if (data && typeof data.preferredCcLang === 'string') {
+              preferredCcLang = data.preferredCcLang;
+            }
+          } catch {
+            // Ignore non-JSON or older bridge builds
           }
-        } catch {
-          // Ignore non-JSON or older bridge builds
+          if (payload.videoId && !payload.isAd) {
+            lastBridgeVideoId = payload.videoId;
+          }
+          sendResponse({
+            ok: true,
+            needCaptions: needCaptions || bridgeNeedCaptions,
+            allowVideoFrame,
+            preferredCcLang: preferredCcLang || undefined,
+          });
+        } else {
+          lastBridgeVideoId = '';
+          backoffUntil = Date.now() + BACKOFF_MS;
+          sendResponse({ ok: false, status: res.status });
         }
-        if (payload.videoId && !payload.isAd) {
-          lastBridgeVideoId = payload.videoId;
-        }
-        sendResponse({
-          ok: true,
-          needCaptions: needCaptions || bridgeNeedCaptions,
-          preferredCcLang: preferredCcLang || undefined,
-        });
-      } else {
+      })
+      .catch(() => {
         lastBridgeVideoId = '';
         backoffUntil = Date.now() + BACKOFF_MS;
-        sendResponse({ ok: false, status: res.status });
-      }
-    })
-    .catch(() => {
-      lastBridgeVideoId = '';
-      backoffUntil = Date.now() + BACKOFF_MS;
-      sendResponse({ ok: false });
-    });
+        sendResponse({ ok: false });
+      });
+  });
 
   return true;
 });

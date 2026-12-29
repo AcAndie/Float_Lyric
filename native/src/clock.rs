@@ -81,13 +81,13 @@ impl LyricTimeMap {
 
     /// Estimates `lyric_rate` for Speed Up / Slowed / Nightcore uploads when the original
     /// track duration is known. Returns `None` if durations are too close (<4.5% difference)
-    /// or outside plausible linear tempo shift bounds (`0.70x..1.45x`).
+    /// or outside plausible linear tempo shift bounds (`0.55x..1.85x`).
     pub fn estimate_linear_tempo_rate(orig_dur: f64, media_dur: f64) -> Option<f64> {
         if !orig_dur.is_finite() || !media_dur.is_finite() || orig_dur < 30.0 || media_dur < 30.0 {
             return None;
         }
         let ratio = orig_dur / media_dur;
-        if (0.70..=1.45).contains(&ratio) && (ratio - 1.0).abs() >= 0.045 {
+        if (MIN_LYRIC_RATE..=MAX_LYRIC_RATE).contains(&ratio) && (ratio - 1.0).abs() >= 0.045 {
             Some((ratio * 100.0).round() / 100.0)
         } else {
             None
@@ -95,20 +95,41 @@ impl LyricTimeMap {
     }
 
     /// Adds or updates a Tap-to-Sync anchor `(media_sec, lyric_sec)`.
-    /// If this anchor forms a clean tempo pair (`>= 6s` apart with slope in `0.65..=1.55`)
+    /// If this anchor forms a clean tempo pair (`>= 6s` apart with slope in `0.55..=1.85`)
     /// with its neighbor, automatically solves and updates `lyric_rate`, returning `Some(new_rate)`.
     pub fn add_or_update_anchor(&mut self, media_sec: f64, lyric_sec: f64) -> Option<f64> {
         if !media_sec.is_finite() || !lyric_sec.is_finite() || media_sec < 0.0 || lyric_sec < 0.0 {
             return None;
         }
-        // Replace an existing anchor within 1.5s of the same media timestamp (user re-tapped)
-        if let Some(existing) = self
-            .anchors
-            .iter_mut()
-            .find(|a| (a.media_sec - media_sec).abs() < 1.5)
-        {
-            existing.media_sec = media_sec;
-            existing.lyric_sec = lyric_sec;
+        // Fold any existing raw offset into previously placed anchors before zeroing `offset_ms`
+        // so earlier anchored segments stay locked at their exact visual timestamps!
+        if self.offset_ms != 0 && !self.anchors.is_empty() {
+            let old_off = (self.offset_ms as f64) / 1000.0;
+            for a in &mut self.anchors {
+                a.lyric_sec = (a.lyric_sec + old_off).max(0.0);
+            }
+        }
+        // Replace an existing anchor if user re-tapped near the same media timestamp (<1.5s),
+        // OR corrected an intro/same-occurrence tap (<30s away with no intervening anchor).
+        // Never overwrite an earlier anchor when anchoring a repeated chorus later in the song!
+        let existing_idx = self.anchors.iter().position(|a| {
+            if (a.media_sec - media_sec).abs() < 1.5 {
+                return true;
+            }
+            if (a.lyric_sec - lyric_sec).abs() < 0.35 && (a.media_sec - media_sec).abs() < 30.0 {
+                let lo = a.media_sec.min(media_sec);
+                let hi = a.media_sec.max(media_sec);
+                let has_intervening = self
+                    .anchors
+                    .iter()
+                    .any(|other| other.media_sec > lo + 0.5 && other.media_sec < hi - 0.5);
+                return !has_intervening;
+            }
+            false
+        });
+        if let Some(i) = existing_idx {
+            self.anchors[i].media_sec = media_sec;
+            self.anchors[i].lyric_sec = lyric_sec;
         } else {
             self.anchors.push(TimeAnchor {
                 media_sec,
@@ -118,27 +139,22 @@ impl LyricTimeMap {
                 self.anchors.remove(0);
             }
         }
-        self.anchors.sort_by(|a, b| {
-            a.media_sec
-                .partial_cmp(&b.media_sec)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        self.anchors.sort_by(|a, b| a.media_sec.total_cmp(&b.media_sec));
 
         // Reset raw offset when user explicitly anchors so the tapped line lands dead-on immediately
         self.offset_ms = 0;
         self.auto_synced = false;
 
-        // Auto-calibrate `lyric_rate` from the closest neighbor >= 6s away if it reflects a steady tempo shift
+        // Auto-calibrate `lyric_rate` from the closest neighbor >= 6s away (check left then right!)
         let idx = self
             .anchors
             .iter()
             .position(|a| (a.media_sec - media_sec).abs() < 0.001)?;
-        let neighbor = if idx > 0 {
-            Some(self.anchors[idx - 1])
-        } else {
-            self.anchors.get(idx + 1).copied()
-        };
-        if let Some(nb) = neighbor {
+        let candidates = [
+            idx.checked_sub(1).and_then(|i| self.anchors.get(i).copied()),
+            self.anchors.get(idx + 1).copied(),
+        ];
+        for nb in candidates.into_iter().flatten() {
             let dm = (media_sec - nb.media_sec).abs();
             let dl = if media_sec >= nb.media_sec {
                 lyric_sec - nb.lyric_sec
@@ -147,7 +163,7 @@ impl LyricTimeMap {
             };
             if dm >= 6.0 && dl > 2.0 {
                 let slope = dl / dm;
-                if (0.65..=1.55).contains(&slope) {
+                if (MIN_LYRIC_RATE..=MAX_LYRIC_RATE).contains(&slope) {
                     let rounded = (slope * 100.0).round() / 100.0;
                     self.lyric_rate = Self::sanitize_lyric_rate(rounded);
                     return Some(self.lyric_rate);
@@ -221,18 +237,23 @@ impl LyricTimeMap {
             let a0 = self.anchors[0];
             a0.media_sec + (shifted - a0.lyric_sec) / rate
         } else {
-            // Monotonic forward lookup across anchor segments
+            // Monotonic half-open segment lookup `[a0, a1)` so an exact anchor `a1`
+            // (after a DJ drop or cut verse) lands cleanly on `a1.media_sec` rather than being
+            // pulled back into the previous segment!
             let mut mapped: Option<f64> = None;
             for pair in self.anchors.windows(2) {
                 let (a0, a1) = (pair[0], pair[1]);
-                if a1.lyric_sec > a0.lyric_sec && shifted >= a0.lyric_sec && shifted <= a1.lyric_sec
+                if a1.lyric_sec > a0.lyric_sec && shifted >= a0.lyric_sec && shifted < a1.lyric_sec
                 {
                     let seg_slope =
                         (a1.lyric_sec - a0.lyric_sec) / (a1.media_sec - a0.media_sec).max(0.05);
                     if (0.62..=1.65).contains(&seg_slope) {
                         mapped = Some(a0.media_sec + (shifted - a0.lyric_sec) / seg_slope);
                     } else {
-                        mapped = Some(a0.media_sec + (shifted - a0.lyric_sec) / rate);
+                        // DJ drop (`< 0.62`) or cut verse (`> 1.65`): sing naturally from `a0`
+                        // without ever crossing past `a1.media_sec`!
+                        let natural = a0.media_sec + (shifted - a0.lyric_sec) / rate;
+                        mapped = Some(natural.min((a1.media_sec - 0.06).max(a0.media_sec)));
                     }
                     break;
                 }
@@ -244,8 +265,20 @@ impl LyricTimeMap {
                 let slope = Self::segment_rate(a0, self.anchors[1], rate);
                 a0.media_sec + (shifted - a0.lyric_sec) / slope
             } else {
-                let last = self.anchors[self.anchors.len() - 1];
-                last.media_sec + (shifted - last.lyric_sec) / rate
+                // Use the anchor with the highest lyric_sec (ties broken by latest media_sec)
+                // so a repeated-chorus anchor jumping backward never stretches lyric export!
+                let anchor = self
+                    .anchors
+                    .iter()
+                    .copied()
+                    .fold(self.anchors[0], |best, cand| {
+                        if cand.lyric_sec >= best.lyric_sec {
+                            cand
+                        } else {
+                            best
+                        }
+                    });
+                anchor.media_sec + (shifted - anchor.lyric_sec) / rate
             }
         };
 
@@ -528,5 +561,88 @@ mod tests {
         // Right after drop ends (media 75s -> lyric 44s, media 80s -> lyric 49s)
         assert!((drop_map.media_to_lyric(75.0) - 44.0).abs() < 0.05);
         assert!((drop_map.media_to_lyric(80.0) - 49.0).abs() < 0.05);
+
+        // 4. Reverse `lyric_to_media` for `.lrc` export: anchored line `44.0` right after DJ drop
+        //    MUST map to `75.0` (NOT 44.0!), with no 31-second chasm before word 2 (`44.5 -> 75.5`)!
+        assert!((drop_map.lyric_to_media(44.0) - 75.0).abs() < 0.05);
+        assert!((drop_map.lyric_to_media(44.5) - 75.5).abs() < 0.05);
+        assert!(drop_map.lyric_to_media(42.0) < 75.0);
+
+        // 5. Cut verse: lyric 40..80 cut down to media 40..50 -> anchored line 80.0 lands at 50.0,
+        //    and skipped interior lines stay clamped strictly BEFORE 50.0 (never interleaving after!)
+        let mut cut_map = LyricTimeMap::default();
+        cut_map.add_or_update_anchor(40.0, 40.0);
+        cut_map.add_or_update_anchor(50.0, 80.0);
+        assert!((cut_map.lyric_to_media(80.0) - 50.0).abs() < 0.05);
+        assert!(cut_map.lyric_to_media(60.0) < 50.0);
+
+        // 6. Re-tapping the same lyric line replaces the earlier anchor instead of duplicating
+        let mut dup_map = LyricTimeMap::default();
+        dup_map.add_or_update_anchor(10.0, 10.0);
+        dup_map.add_or_update_anchor(25.0, 10.0);
+        assert_eq!(dup_map.anchors.len(), 1);
+        assert!((dup_map.anchors[0].media_sec - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_repeated_chorus_media_and_export_map() {
+        // Song plays 10..50 normally, then at media 90s jumps back to repeat chorus at lyric 20s
+        let mut tm = LyricTimeMap::default();
+        tm.add_or_update_anchor(10.0, 10.0);
+        tm.add_or_update_anchor(50.0, 50.0);
+        tm.add_or_update_anchor(90.0, 20.0);
+
+        // Forward playback continues naturally past 50s until 90s, then repeats chorus from 20s
+        assert!((tm.media_to_lyric(45.0) - 45.0).abs() < 0.05);
+        assert!((tm.media_to_lyric(60.0) - 60.0).abs() < 0.05);
+        assert!((tm.media_to_lyric(90.0) - 20.0).abs() < 0.05);
+        assert!((tm.media_to_lyric(100.0) - 30.0).abs() < 0.05);
+
+        // Reverse LRC export MUST map lyric >= 50s from the highest-lyric anchor (50 -> 50),
+        // NEVER extrapolating backward from the repeated-chorus anchor (90 -> 20 => 120s jump!).
+        assert!((tm.lyric_to_media(25.0) - 25.0).abs() < 0.05);
+        assert!(
+            (tm.lyric_to_media(50.0) - 50.0).abs() < 0.05,
+            "lyric 50.0 must map to ~50.0, got {}",
+            tm.lyric_to_media(50.0)
+        );
+        assert!(
+            (tm.lyric_to_media(55.0) - 55.0).abs() < 0.05,
+            "lyric 55.0 must map to ~55.0, got {}",
+            tm.lyric_to_media(55.0)
+        );
+    }
+
+    #[test]
+    fn test_add_anchor_folds_existing_offset_ms() {
+        let mut tm = LyricTimeMap::default();
+        tm.add_or_update_anchor(10.0, 10.0);
+        tm.set_offset_ms(2_000); // Shifts effective lyric timeline +2s
+        assert!((tm.media_to_lyric(10.0) - 12.0).abs() < 0.05);
+
+        // Adding a second anchor folds +2s into existing anchor(s) and zeroes offset_ms
+        tm.add_or_update_anchor(50.0, 52.0);
+        assert_eq!(tm.offset_ms, 0);
+        assert!((tm.media_to_lyric(10.0) - 12.0).abs() < 0.05);
+        assert!((tm.media_to_lyric(50.0) - 52.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_repeated_chorus_same_lyric_sec_adds_second_anchor_and_extended_tempo_bounds() {
+        let mut map = LyricTimeMap::default();
+        map.add_or_update_anchor(10.0, 10.0);
+        // Same chorus lyric_sec = 10.0 repeats 80 seconds later in a remix/DJ loop!
+        map.add_or_update_anchor(90.0, 10.0);
+        assert_eq!(
+            map.anchors.len(),
+            2,
+            "Repeated chorus anchor at same lyric_sec must NOT overwrite earlier anchor!"
+        );
+        assert!((map.media_to_lyric(10.0) - 10.0).abs() < 0.01);
+        assert!((map.media_to_lyric(90.0) - 10.0).abs() < 0.01);
+
+        // Advertised 0.55..1.85x auto tempo estimation bounds
+        assert_eq!(LyricTimeMap::estimate_linear_tempo_rate(200.0, 125.0), Some(1.60));
+        assert_eq!(LyricTimeMap::estimate_linear_tempo_rate(200.0, 310.0), Some(0.65));
     }
 }
