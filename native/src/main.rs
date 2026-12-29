@@ -263,6 +263,7 @@ fn main() -> windows::core::Result<()> {
         let (lyrics_raw_tx, lyrics_rx) = unbounded_channel::<LyricsReadyMsg>();
         let (notice_raw_tx, notice_rx) = unbounded_channel::<String>();
         let (update_raw_tx, update_rx) = unbounded_channel::<UpdateEvent>();
+        let (dsp_raw_tx, dsp_rx) = unbounded_channel::<audio_capture::DspSyncEvent>();
 
         let smtc_tx = WakeSender::new(smtc_raw_tx, hwnd);
         let ext_tx = WakeSender::new(ext_raw_tx, hwnd);
@@ -271,6 +272,10 @@ fn main() -> windows::core::Result<()> {
         let lyrics_tx = WakeSender::new(lyrics_raw_tx, hwnd);
         let notice_tx = WakeSender::new(notice_raw_tx, hwnd);
         let update_tx = WakeSender::new(update_raw_tx, hwnd);
+        let dsp_tx = WakeSender::new(dsp_raw_tx, hwnd);
+
+        let (audio_ctrl, shared_vocal_energy) =
+            audio_capture::AudioCaptureController::spawn(dsp_tx);
 
         let active_caption_video = Arc::new(Mutex::new(String::new()));
         let preferred_cc_lang = Arc::new(Mutex::new((String::new(), String::new())));
@@ -402,6 +407,20 @@ fn main() -> windows::core::Result<()> {
             shared_ai_config,
             smtc_ctrl,
             smtc_rx,
+            audio_ctrl,
+            dsp_rx,
+            shared_vocal_energy,
+            dsp_capture_state: audio_capture::AudioCaptureState::Idle,
+            dsp_track_gen: 0,
+            dsp_active_session_key: String::new(),
+            dsp_cc_grace_started_at: None,
+            dsp_grace_timer_armed: false,
+            dsp_session_time_map: None,
+            dsp_pause_hold_sec: None,
+            dsp_plain_pos: None,
+            dsp_visual_offset_bias_sec: 0.0,
+            dsp_last_lock_kind: None,
+            dsp_last_clock_sync: now,
             ext_rx,
             control_rx,
             diag_rx,

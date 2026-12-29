@@ -9,6 +9,81 @@ impl AppState {
             self.show_toast(notice);
         }
 
+        // 0.1. Drain Audio DSP events from `fl-audio` (strictly guard by `track_gen`, never wake pacer while hidden/paused)
+        while let Ok(ev) = self.dsp_rx.try_recv() {
+            match ev {
+                DspSyncEvent::StateChanged(next_st) => {
+                    self.dsp_capture_state = next_st;
+                    self.update_dsp_status_badge();
+                }
+                DspSyncEvent::LockUpdated { track_gen, update } => {
+                    if track_gen != self.dsp_track_gen
+                        || self.has_manual_override
+                        || self.current_time_map.is_user_customized()
+                        || self.current_time_map.effective_auto_sync_source()
+                            == AutoSyncSource::YoutubeCc
+                    {
+                        continue;
+                    }
+                    let old_off_sec = self.current_time_map.offset_ms as f64 / 1000.0;
+                    let new_off_ms = (update.offset_sec * 1000.0)
+                        .round()
+                        .clamp(MIN_OFFSET_MS as f64, MAX_OFFSET_MS as f64)
+                        as i32;
+                    let new_off_sec = new_off_ms as f64 / 1000.0;
+                    let delta_sec = new_off_sec - old_off_sec;
+
+                    if delta_sec.abs() <= 1.2 && delta_sec.abs() > 0.01 {
+                        self.dsp_visual_offset_bias_sec = -delta_sec;
+                    } else {
+                        self.dsp_visual_offset_bias_sec = 0.0;
+                    }
+                    self.current_time_map.offset_ms = new_off_ms;
+                    self.current_time_map
+                        .set_auto_synced(AutoSyncSource::AudioDsp);
+                    self.current_offset_ms = new_off_ms;
+                    self.dsp_session_time_map = None;
+                    self.dsp_pause_hold_sec = None;
+                    self.dsp_last_lock_kind = Some(update.kind);
+                    self.persist_current_time_map();
+                    self.update_dsp_status_badge();
+                    logger::log_info(&format!(
+                        "Audio DSP {:?}: offset={:+.2}s (conf={:.2})",
+                        update.kind, new_off_sec, update.confidence
+                    ));
+                }
+                DspSyncEvent::PauseGate { track_gen, event } => {
+                    if track_gen != self.dsp_track_gen || self.active_candidate_is_plain() {
+                        continue;
+                    }
+                    match event {
+                        PauseGateEvent::HoldAt { lyric_sec } => {
+                            self.dsp_pause_hold_sec = Some(lyric_sec);
+                        }
+                        PauseGateEvent::Release { drop_anchor } => {
+                            self.dsp_pause_hold_sec = None;
+                            if let Some((drop_start, drop_end, hold_lyric)) = drop_anchor {
+                                let sess_map = self
+                                    .dsp_session_time_map
+                                    .get_or_insert_with(|| self.current_time_map.clone());
+                                sess_map.add_session_drop_anchor_pair(
+                                    drop_start, drop_end, hold_lyric,
+                                );
+                            }
+                        }
+                    }
+                }
+                DspSyncEvent::PlainPos {
+                    track_gen,
+                    lyric_sec,
+                } => {
+                    if track_gen == self.dsp_track_gen && self.active_candidate_is_plain() {
+                        self.dsp_plain_pos = Some(lyric_sec);
+                    }
+                }
+            }
+        }
+
         // 0.25. Drain background self-updater check / install completions
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
@@ -460,11 +535,23 @@ impl AppState {
                 }
                 self.clock.set_playback_rate(pkt.playback_rate);
                 self.clock.set_playing(pkt.is_playing);
+                let prev_clock_t = self.clock.current_time();
                 self.clock.sync_position(
                     pkt.position,
                     sanitize_client_timestamp_ms(pkt.captured_at_ms),
                     exited_ad || pkt.force_snap,
                 );
+                if (exited_ad || pkt.force_snap || (self.clock.current_time() - prev_clock_t).abs() > 1.0)
+                    && !self.dsp_active_session_key.is_empty()
+                {
+                    self.dsp_pause_hold_sec = None;
+                    self.audio_ctrl.sync_clock(
+                        self.dsp_track_gen,
+                        self.clock.current_time(),
+                        self.clock.playback_rate(),
+                        true,
+                    );
+                }
 
                 // Merge delayed rich metadata (SPA title refresh / Content ID / description / keywords)
                 if !pkt.title.trim().is_empty() && pkt.title != self.track_title {

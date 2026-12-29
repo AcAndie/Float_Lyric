@@ -85,7 +85,6 @@ impl LyricTimeMap {
 
     /// Returns the effective automatic-alignment source, migrating legacy persisted entries
     /// (`auto_synced == true` with missing `auto_sync_source`) as `AutoSyncSource::YoutubeCc`.
-    #[allow(dead_code)]
     pub fn effective_auto_sync_source(&self) -> AutoSyncSource {
         if !self.auto_synced {
             AutoSyncSource::None
@@ -115,7 +114,6 @@ impl LyricTimeMap {
 
     /// Inserts a session-only paired pre-drop and post-drop anchor so an audible instrumental / DJ drop
     /// holds cleanly without shifting earlier lines or clearing existing offset/auto-sync provenance.
-    #[allow(dead_code)]
     pub fn add_session_drop_anchor_pair(
         &mut self,
         drop_start_media: f64,
@@ -494,6 +492,10 @@ impl MediaClock {
         self.drift_rate_mult = 1.0;
         self.drift_until = None;
         self.is_playing = playing;
+    }
+
+    pub fn playback_rate(&self) -> f64 {
+        self.playback_rate
     }
 
     pub fn set_playback_rate(&mut self, rate: f64) {

@@ -6,11 +6,15 @@ use crate::align::{
     align_plain_to_cc_prepared, align_synced_to_cc_prepared, score_candidate_against_cc_prepared,
     AlignmentResult, PreparedCcIndex,
 };
+use crate::audio_capture::{
+    load_vocal_energy, AudioCaptureController, AudioCaptureState, DspSyncEvent, DspTrackSession,
+};
 use crate::bridge_http::{
     AppRemoteState, BridgeControlRequest, CandidateChoiceInfo, DiagnosticsResponse,
     ExtensionMediaPacket, RemoteControlPatch, SyncPreviewLine,
 };
-use crate::clock::{LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
+use crate::clock::{AutoSyncSource, LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
+use crate::dsp_sync::{DspLockKind, PauseGateEvent};
 use crate::config::{
     app_data_dir, cache_dir, is_autostart_enabled, normalize_hex_color, resolve_cache_dir,
     save_config, set_autostart_enabled, AiConfig, AiProvider, AppConfig, DisplayMode, ThemeId,
@@ -58,6 +62,7 @@ use crate::window::{
     compute_corner_pos, is_fullscreen_app_active, VsyncPacer, WakeSender, WindowAction,
 };
 use std::fs;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -708,6 +713,20 @@ pub struct AppState {
     pub shared_ai_config: Arc<RwLock<AiConfig>>,
     pub smtc_ctrl: SmtcController,
     pub smtc_rx: UnboundedReceiver<SmtcSnapshot>,
+    pub audio_ctrl: AudioCaptureController,
+    pub dsp_rx: UnboundedReceiver<DspSyncEvent>,
+    pub shared_vocal_energy: Arc<AtomicU32>,
+    pub dsp_capture_state: AudioCaptureState,
+    pub dsp_track_gen: u64,
+    pub dsp_active_session_key: String,
+    pub dsp_cc_grace_started_at: Option<Instant>,
+    pub dsp_grace_timer_armed: bool,
+    pub dsp_session_time_map: Option<LyricTimeMap>,
+    pub dsp_pause_hold_sec: Option<f64>,
+    pub dsp_plain_pos: Option<f64>,
+    pub dsp_visual_offset_bias_sec: f64,
+    pub dsp_last_lock_kind: Option<DspLockKind>,
+    pub dsp_last_clock_sync: Instant,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
     pub diag_rx: UnboundedReceiver<tokio::sync::oneshot::Sender<DiagnosticsResponse>>,
@@ -839,6 +858,7 @@ impl AppState {
         self.candidate_pool.clear();
         self.candidate_cc_scores.clear();
         self.active_candidate_idx = 0;
+        self.reset_audio_dsp_session();
         self.user_picked_candidate = false;
         self.pending_provider_sync_hint = None;
         self.sync_status_badge.clear();
@@ -872,6 +892,9 @@ impl AppState {
         self.active_ext_tab_id = None;
         self.active_ext_playing_at = None;
         self.last_live_caption.clear();
+        self.audio_ctrl.stop_capture();
+        self.dsp_capture_state = AudioCaptureState::Idle;
+        self.reset_audio_dsp_session();
         self.ext_has_captions = false;
         self.ext_cc_user_enabled = false;
         self.was_in_ad = false;
@@ -947,8 +970,20 @@ impl AppState {
             self.clock.set_playback_rate(snap.playback_rate);
             self.clock.set_playing(snap.is_playing);
             if snap.last_updated_unix_ms > 0 || !snap.is_playing {
+                let prev_t = self.clock.current_time();
                 let ts_opt = (snap.last_updated_unix_ms > 0).then_some(snap.last_updated_unix_ms);
                 self.clock.sync_position(snap.position, ts_opt, false);
+                if (self.clock.current_time() - prev_t).abs() > 1.0
+                    && !self.dsp_active_session_key.is_empty()
+                {
+                    self.dsp_pause_hold_sec = None;
+                    self.audio_ctrl.sync_clock(
+                        self.dsp_track_gen,
+                        self.clock.current_time(),
+                        self.clock.playback_rate(),
+                        true,
+                    );
+                }
             }
         }
 
@@ -975,9 +1010,260 @@ impl AppState {
         let media_t = self.clock.current_time();
         if self.is_live_wall_mode || self.showcase_active {
             (media_t + (self.current_offset_ms as f64) / 1000.0).max(0.0)
+        } else if self.active_candidate_is_plain() {
+            if let Some(plain_t) = self.dsp_plain_pos {
+                plain_t.max(0.0)
+            } else {
+                self.current_time_map.media_to_lyric(media_t)
+            }
         } else {
-            self.current_time_map.media_to_lyric(media_t)
+            let tm = self
+                .dsp_session_time_map
+                .as_ref()
+                .unwrap_or(&self.current_time_map);
+            let mut eff = (tm.media_to_lyric(media_t) + self.dsp_visual_offset_bias_sec).max(0.0);
+            if let Some(hold) = self.dsp_pause_hold_sec {
+                eff = eff.min(hold);
+            }
+            eff
         }
+    }
+
+    pub(crate) fn active_candidate_is_plain(&self) -> bool {
+        self.candidate_pool
+            .get(self.active_candidate_idx)
+            .is_some_and(|c| c.is_plain)
+            && self.current_time_map.effective_auto_sync_source() != AutoSyncSource::YoutubeCc
+    }
+
+    pub fn reset_audio_dsp_session(&mut self) {
+        self.dsp_session_time_map = None;
+        self.dsp_pause_hold_sec = None;
+        self.dsp_plain_pos = None;
+        self.dsp_visual_offset_bias_sec = 0.0;
+        self.dsp_last_lock_kind = None;
+        self.dsp_active_session_key.clear();
+        self.dsp_cc_grace_started_at = None;
+        if self.sync_status_badge.starts_with("🎧 DSP:") {
+            self.sync_status_badge.clear();
+        }
+    }
+
+    pub(crate) fn should_run_audio_dsp(&self, now: Instant) -> DspRunDecision {
+        let grace_elapsed_ms = self
+            .dsp_cc_grace_started_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+            .unwrap_or(0);
+        let input = DspRunInput {
+            auto_sync_with_audio: self.cfg.auto_sync_with_audio,
+            auto_sync_with_cc: self.cfg.auto_sync_with_cc,
+            is_playing: self.clock.is_playing,
+            playback_stopped: self.playback_stopped,
+            visible: self.visible,
+            fullscreen_hidden: self.fullscreen_hidden,
+            showcase_active: self.showcase_active,
+            is_live_wall_mode: self.is_live_wall_mode,
+            has_online_lyrics: self.has_online_lyrics,
+            ext_has_captions: self.ext_has_captions,
+            is_tts: self.last_ext_video_id.starts_with("tts:"),
+            has_lines: !self.lines.is_empty(),
+            has_manual_override: self.has_manual_override,
+            user_customized_map: self.current_time_map.is_user_customized(),
+            auto_sync_source: self.current_time_map.effective_auto_sync_source(),
+            is_plain: self.active_candidate_is_plain(),
+            ext_driving: self.ext_driving,
+            cc_fetch_state: self.cc_fetch_state.as_str(),
+            grace_elapsed_ms,
+            media_pos_sec: self.clock.current_time(),
+        };
+        evaluate_audio_dsp_decision(&input)
+    }
+
+    pub(crate) fn update_dsp_status_badge(&mut self) {
+        if !self.sync_status_badge.is_empty() && !self.sync_status_badge.starts_with("🎧 DSP:") {
+            return;
+        }
+        if self.active_candidate_is_plain()
+            && matches!(self.dsp_capture_state, AudioCaptureState::Listening { .. })
+        {
+            self.sync_status_badge = "🎧 DSP: hãm nhịp lời thuần".to_string();
+            return;
+        }
+        if let Some(kind) = self.dsp_last_lock_kind {
+            if kind == DspLockKind::Verified || self.current_offset_ms.abs() <= 140 {
+                self.sync_status_badge = "🎧 DSP: chuẩn nhịp".to_string();
+            } else {
+                let off_sec = self.current_offset_ms as f64 / 1000.0;
+                self.sync_status_badge = format!(
+                    "🎧 DSP: khóa {}{:.2}s",
+                    if off_sec >= 0.0 { "+" } else { "" },
+                    off_sec
+                );
+            }
+            return;
+        }
+        match self.dsp_capture_state {
+            AudioCaptureState::Listening { .. } => {
+                self.sync_status_badge = "🎧 DSP: đang lắng nghe...".to_string();
+            }
+            AudioCaptureState::StandbyNoTarget => {
+                self.sync_status_badge = "🎧 DSP: chờ tách tiến trình phát".to_string();
+            }
+            AudioCaptureState::StandbyUnsupportedOs | AudioCaptureState::Idle => {
+                if self.sync_status_badge.starts_with("🎧 DSP:") {
+                    self.sync_status_badge.clear();
+                }
+            }
+        }
+    }
+
+    pub fn refresh_audio_dsp_state(&mut self) -> Vec<WindowAction> {
+        let mut actions = Vec::new();
+        let now = Instant::now();
+        if self.ext_driving
+            && self.cfg.auto_sync_with_cc
+            && self.cc_fetch_state.is_empty()
+            && self.has_online_lyrics
+            && self.dsp_cc_grace_started_at.is_none()
+        {
+            self.dsp_cc_grace_started_at = Some(now);
+        }
+
+        match self.should_run_audio_dsp(now) {
+            DspRunDecision::Stop => {
+                if self.dsp_grace_timer_armed {
+                    self.dsp_grace_timer_armed = false;
+                    actions.push(WindowAction::SetDspGraceTimer(false));
+                }
+                if !self.dsp_active_session_key.is_empty()
+                    || self.dsp_capture_state != AudioCaptureState::Idle
+                {
+                    self.audio_ctrl.stop_capture();
+                    self.dsp_capture_state = AudioCaptureState::Idle;
+                    self.dsp_active_session_key.clear();
+                    self.dsp_pause_hold_sec = None;
+                    if self.sync_status_badge.starts_with("🎧 DSP:") {
+                        self.sync_status_badge.clear();
+                    }
+                }
+            }
+            DspRunDecision::DeferForCcGrace => {
+                if !self.dsp_active_session_key.is_empty()
+                    || self.dsp_capture_state != AudioCaptureState::Idle
+                {
+                    self.audio_ctrl.stop_capture();
+                    self.dsp_capture_state = AudioCaptureState::Idle;
+                    self.dsp_active_session_key.clear();
+                }
+                if !self.dsp_grace_timer_armed {
+                    self.dsp_grace_timer_armed = true;
+                    actions.push(WindowAction::SetDspGraceTimer(true));
+                }
+            }
+            DspRunDecision::Run {
+                role_plain,
+                start_in_mid_mode,
+            } => {
+                if self.dsp_grace_timer_armed {
+                    self.dsp_grace_timer_armed = false;
+                    actions.push(WindowAction::SetDspGraceTimer(false));
+                }
+                let session_key = format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    self.track_sig,
+                    self.last_ext_video_id,
+                    self.active_candidate_idx,
+                    role_plain,
+                    self.ext_driving,
+                    self.current_smtc_app_id
+                );
+                if session_key != self.dsp_active_session_key {
+                    self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
+                    self.dsp_active_session_key = session_key;
+                    self.dsp_pause_hold_sec = None;
+                    self.dsp_plain_pos = None;
+                    self.dsp_last_clock_sync = now;
+                    let sess = DspTrackSession {
+                        track_gen: self.dsp_track_gen,
+                        smtc_app_id: self.current_smtc_app_id.clone(),
+                        ext_driving: self.ext_driving,
+                        is_plain: role_plain,
+                        duration_sec: self.clock.duration,
+                        initial_offset_sec: self.current_time_map.offset_ms as f64 / 1000.0,
+                        start_in_mid_mode,
+                        media_anchor_sec: self.clock.current_time(),
+                        playback_rate: self.clock.playback_rate(),
+                        lines: self.lines.clone(),
+                    };
+                    self.audio_ctrl.start_session(sess);
+                }
+            }
+        }
+        actions
+    }
+
+    #[allow(dead_code)]
+    pub fn set_auto_sync_with_audio(&mut self, enabled: bool) -> Vec<WindowAction> {
+        if enabled == self.cfg.auto_sync_with_audio {
+            return Vec::new();
+        }
+        self.cfg.auto_sync_with_audio = enabled;
+        save_config(&self.cfg);
+        if !enabled {
+            self.audio_ctrl.stop_capture();
+            self.dsp_capture_state = AudioCaptureState::Idle;
+            self.reset_audio_dsp_session();
+            if reset_time_map_if_source_matches(&mut self.current_time_map, AutoSyncSource::AudioDsp)
+            {
+                self.current_offset_ms = 0;
+                self.persist_current_time_map();
+            }
+        }
+        let actions = self.refresh_audio_dsp_state();
+        self.ensure_pacer();
+        actions
+    }
+
+    #[allow(dead_code)]
+    pub fn set_auto_sync_with_cc(&mut self, enabled: bool) -> Vec<WindowAction> {
+        if enabled == self.cfg.auto_sync_with_cc {
+            return Vec::new();
+        }
+        self.cfg.auto_sync_with_cc = enabled;
+        save_config(&self.cfg);
+        self.last_auto_aligned_key.clear();
+        if enabled {
+            self.reconcile_lyrics_and_cc(false);
+        } else if reset_time_map_if_source_matches(
+            &mut self.current_time_map,
+            AutoSyncSource::YoutubeCc,
+        ) {
+            self.current_offset_ms = 0;
+            self.persist_current_time_map();
+            if !self.sync_status_badge.starts_with("🎧 DSP:") {
+                self.sync_status_badge.clear();
+            }
+        }
+        let actions = self.refresh_audio_dsp_state();
+        self.ensure_pacer();
+        actions
+    }
+
+    #[allow(dead_code)]
+    pub fn audio_dsp_diag_summary(&self) -> String {
+        let state_str = match &self.dsp_capture_state {
+            AudioCaptureState::Idle => "Idle".to_string(),
+            AudioCaptureState::Listening { app_label } => format!("Listening({app_label})"),
+            AudioCaptureState::StandbyNoTarget => "StandbyNoTarget".to_string(),
+            AudioCaptureState::StandbyUnsupportedOs => "StandbyUnsupportedOs".to_string(),
+        };
+        format!(
+            "enabled={} | state={} | source={:?} | lock={:?}",
+            self.cfg.auto_sync_with_audio,
+            state_str,
+            self.current_time_map.effective_auto_sync_source(),
+            self.dsp_last_lock_kind
+        )
     }
 
     fn persist_current_time_map(&mut self) {
@@ -1002,6 +1288,7 @@ impl AppState {
         };
         self.current_offset_ms = next;
         self.current_time_map.set_offset_ms(next);
+        self.reset_audio_dsp_session();
         self.persist_current_time_map();
         self.show_toast(format!(
             "Bù trễ lời: {}{:.2}s",
@@ -1095,6 +1382,8 @@ impl AppState {
             self.current_time_map.offset_ms = 0;
             self.current_offset_ms = 0;
         }
+        self.current_time_map.set_auto_synced(AutoSyncSource::None);
+        self.reset_audio_dsp_session();
         self.persist_current_time_map();
         self.show_toast(if reset_rate {
             "Đã đặt lại toàn bộ đồng bộ Remix (1.00x · 0.00s)"
@@ -1960,6 +2249,7 @@ impl AppState {
                 actions.push(WindowAction::SetVisible(!want_fs_hide));
             }
             if want_fs_hide {
+                actions.extend(self.refresh_audio_dsp_state());
                 if self.idle_poll_timer_armed {
                     self.idle_poll_timer_armed = false;
                     actions.push(WindowAction::SetIdlePollTimer(false));
@@ -1973,8 +2263,33 @@ impl AppState {
             }
             self.ensure_pacer();
         } else if self.fullscreen_hidden {
+            actions.extend(self.refresh_audio_dsp_state());
             self.stop_pacer();
             return actions;
+        }
+
+        // Reconcile Audio DSP capture lifecycle & periodic clock sync
+        actions.extend(self.refresh_audio_dsp_state());
+        if !self.dsp_active_session_key.is_empty()
+            && self.clock.is_playing
+            && self.dsp_last_clock_sync.elapsed() >= Duration::from_secs(2)
+        {
+            self.dsp_last_clock_sync = now;
+            self.audio_ctrl.sync_clock(
+                self.dsp_track_gen,
+                self.clock.current_time(),
+                self.clock.playback_rate(),
+                false,
+            );
+        }
+
+        // Smoothly decay visual offset easing bias (~0.6s) so small DSP corrections never jerk backward
+        if self.dsp_visual_offset_bias_sec.abs() > 0.001 {
+            let decay = (1.0 - (dt as f64) * 5.0).clamp(0.0, 1.0);
+            self.dsp_visual_offset_bias_sec *= decay;
+            if self.dsp_visual_offset_bias_sec.abs() < 0.004 {
+                self.dsp_visual_offset_bias_sec = 0.0;
+            }
         }
 
         // Smooth auto-hide fade when paused or stopped (arms a 1-shot Win32 timer for the 1.8s
@@ -2039,6 +2354,15 @@ impl AppState {
 
         let effective_time = self.effective_lyric_time();
 
+        let live_vocal_energy = if self.cfg.fx_enabled
+            && self.clock.is_playing
+            && matches!(self.dsp_capture_state, AudioCaptureState::Listening { .. })
+        {
+            load_vocal_energy(&self.shared_vocal_energy)
+        } else {
+            0.0
+        };
+
         let snap = RenderSnapshot {
             bubbles: &self.bubbles,
             lines: &self.lines,
@@ -2056,7 +2380,7 @@ impl AppState {
             paused_fade_target,
             hover_dim_alpha: self.hover_dim_alpha,
             hover_dim_target,
-            vocal_energy: 0.0,
+            vocal_energy: live_vocal_energy,
             cfg: &self.cfg,
         };
 
@@ -2155,6 +2479,103 @@ fn apply_manual_ai_video_frame(
 
 fn should_apply_update_check_result(stage: &UpdateStage) -> bool {
     !matches!(stage, UpdateStage::Downloading | UpdateStage::ReadyToRestart)
+}
+
+const DSP_CC_GRACE_MS: u64 = 2_500;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DspRunInput<'a> {
+    pub auto_sync_with_audio: bool,
+    pub auto_sync_with_cc: bool,
+    pub is_playing: bool,
+    pub playback_stopped: bool,
+    pub visible: bool,
+    pub fullscreen_hidden: bool,
+    pub showcase_active: bool,
+    pub is_live_wall_mode: bool,
+    pub has_online_lyrics: bool,
+    pub ext_has_captions: bool,
+    pub is_tts: bool,
+    pub has_lines: bool,
+    pub has_manual_override: bool,
+    pub user_customized_map: bool,
+    pub auto_sync_source: AutoSyncSource,
+    pub is_plain: bool,
+    pub ext_driving: bool,
+    pub cc_fetch_state: &'a str,
+    pub grace_elapsed_ms: u64,
+    pub media_pos_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DspRunDecision {
+    Run {
+        role_plain: bool,
+        start_in_mid_mode: bool,
+    },
+    DeferForCcGrace,
+    Stop,
+}
+
+pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecision {
+    if !inp.auto_sync_with_audio
+        || !inp.is_playing
+        || inp.playback_stopped
+        || !inp.visible
+        || inp.fullscreen_hidden
+        || inp.showcase_active
+        || inp.is_live_wall_mode
+        || !inp.has_online_lyrics
+        || inp.ext_has_captions
+        || inp.is_tts
+        || !inp.has_lines
+        || inp.has_manual_override
+        || inp.user_customized_map
+    {
+        return DspRunDecision::Stop;
+    }
+
+    // Confirmed YouTube CC alignment always owns live timing (both Play #1 and Play #2)
+    if inp.auto_sync_source == AutoSyncSource::YoutubeCc {
+        return DspRunDecision::Stop;
+    }
+
+    // YouTube CC startup grace window (2.5s): avoid WASAPI churn on videos that already have CC
+    if inp.ext_driving
+        && inp.auto_sync_with_cc
+        && inp.cc_fetch_state.is_empty()
+        && inp.grace_elapsed_ms < DSP_CC_GRACE_MS
+    {
+        return DspRunDecision::DeferForCcGrace;
+    }
+
+    if inp.is_plain {
+        return DspRunDecision::Run {
+            role_plain: true,
+            start_in_mid_mode: false,
+        };
+    }
+
+    let start_in_mid_mode =
+        inp.auto_sync_source == AutoSyncSource::AudioDsp || inp.media_pos_sec > 5.0;
+    DspRunDecision::Run {
+        role_plain: false,
+        start_in_mid_mode,
+    }
+}
+
+/// Resets `map` back to identity iff its effective auto-sync provenance matches `target`.
+/// Guarantees toggling YT CC OFF never wipes an Audio DSP lock and vice versa.
+pub(crate) fn reset_time_map_if_source_matches(
+    map: &mut LyricTimeMap,
+    target: AutoSyncSource,
+) -> bool {
+    if map.effective_auto_sync_source() == target {
+        *map = LyricTimeMap::default();
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -2546,5 +2967,180 @@ mod tests {
         assert!(!redacted.contains("tok999"));
         assert!(!redacted.contains("sk-live-1234567890abcdef"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_should_run_audio_dsp_stops_when_paused_hidden_fullscreen_or_manual() {
+        let base = DspRunInput {
+            auto_sync_with_audio: true,
+            auto_sync_with_cc: true,
+            is_playing: true,
+            playback_stopped: false,
+            visible: true,
+            fullscreen_hidden: false,
+            showcase_active: false,
+            is_live_wall_mode: false,
+            has_online_lyrics: true,
+            ext_has_captions: false,
+            is_tts: false,
+            has_lines: true,
+            has_manual_override: false,
+            user_customized_map: false,
+            auto_sync_source: crate::clock::AutoSyncSource::None,
+            is_plain: false,
+            ext_driving: false,
+            cc_fetch_state: "",
+            grace_elapsed_ms: 0,
+            media_pos_sec: 1.0,
+        };
+        assert_eq!(
+            evaluate_audio_dsp_decision(&base),
+            DspRunDecision::Run {
+                role_plain: false,
+                start_in_mid_mode: false
+            }
+        );
+
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { auto_sync_with_audio: false, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { is_playing: false, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { visible: false, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { fullscreen_hidden: true, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { showcase_active: true, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { is_live_wall_mode: true, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { has_manual_override: true, ..base }),
+            DspRunDecision::Stop
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { user_customized_map: true, ..base }),
+            DspRunDecision::Stop
+        );
+    }
+
+    #[test]
+    fn test_should_run_audio_dsp_yields_to_yt_cc_and_defers_during_2500ms_grace() {
+        let yt_pending = DspRunInput {
+            auto_sync_with_audio: true,
+            auto_sync_with_cc: true,
+            is_playing: true,
+            playback_stopped: false,
+            visible: true,
+            fullscreen_hidden: false,
+            showcase_active: false,
+            is_live_wall_mode: false,
+            has_online_lyrics: true,
+            ext_has_captions: false,
+            is_tts: false,
+            has_lines: true,
+            has_manual_override: false,
+            user_customized_map: false,
+            auto_sync_source: crate::clock::AutoSyncSource::None,
+            is_plain: false,
+            ext_driving: true,
+            cc_fetch_state: "",
+            grace_elapsed_ms: 1000,
+            media_pos_sec: 1.0,
+        };
+        assert_eq!(
+            evaluate_audio_dsp_decision(&yt_pending),
+            DspRunDecision::DeferForCcGrace
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { grace_elapsed_ms: 2600, ..yt_pending }),
+            DspRunDecision::Run {
+                role_plain: false,
+                start_in_mid_mode: false
+            }
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { cc_fetch_state: "none", ..yt_pending }),
+            DspRunDecision::Run {
+                role_plain: false,
+                start_in_mid_mode: false
+            }
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput { cc_fetch_state: "pot_gated", ..yt_pending }),
+            DspRunDecision::Run {
+                role_plain: false,
+                start_in_mid_mode: false
+            }
+        );
+
+        // Confirmed YT CC alignment -> Stop (yields on both Play #1 and Play #2!)
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                auto_sync_source: crate::clock::AutoSyncSource::YoutubeCc,
+                cc_fetch_state: "ok",
+                ..yt_pending
+            }),
+            DspRunDecision::Stop
+        );
+
+        // Persisted AudioDsp alignment -> warm-starts in mid-song +-4s mode!
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                auto_sync_source: crate::clock::AutoSyncSource::AudioDsp,
+                ext_driving: false,
+                ..yt_pending
+            }),
+            DspRunDecision::Run {
+                role_plain: false,
+                start_in_mid_mode: true
+            }
+        );
+    }
+
+    #[test]
+    fn test_toggling_cc_and_audio_sync_never_clobber_each_other() {
+        let mut dsp_map = LyricTimeMap {
+            offset_ms: -3500,
+            ..Default::default()
+        };
+        dsp_map.set_auto_synced(crate::clock::AutoSyncSource::AudioDsp);
+        assert!(!reset_time_map_if_source_matches(
+            &mut dsp_map,
+            crate::clock::AutoSyncSource::YoutubeCc
+        ));
+        assert_eq!(dsp_map.offset_ms, -3500);
+        assert!(reset_time_map_if_source_matches(
+            &mut dsp_map,
+            crate::clock::AutoSyncSource::AudioDsp
+        ));
+        assert!(dsp_map.is_identity());
+
+        let mut cc_map = LyricTimeMap {
+            offset_ms: 4200,
+            ..Default::default()
+        };
+        cc_map.set_auto_synced(crate::clock::AutoSyncSource::YoutubeCc);
+        assert!(!reset_time_map_if_source_matches(
+            &mut cc_map,
+            crate::clock::AutoSyncSource::AudioDsp
+        ));
+        assert_eq!(cc_map.offset_ms, 4200);
+        assert!(reset_time_map_if_source_matches(
+            &mut cc_map,
+            crate::clock::AutoSyncSource::YoutubeCc
+        ));
+        assert!(cc_map.is_identity());
     }
 }

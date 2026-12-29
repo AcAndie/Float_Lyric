@@ -54,6 +54,7 @@ pub const TIMER_PAUSE_FADE: usize = 1;
 pub const TIMER_FS_POLL: usize = 2;
 pub const TIMER_IDLE_POLL: usize = 3;
 pub const TIMER_CONFIG_SAVE: usize = 4;
+pub const TIMER_DSP_CC_GRACE: usize = 5;
 
 fn dpi_scaled_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
     let scale = unsafe { (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0) };
@@ -129,6 +130,7 @@ pub enum WindowAction {
     SetPauseFadeTimer(bool),
     SetFsPollTimer(bool),
     SetIdlePollTimer(bool),
+    SetDspGraceTimer(bool),
     ScheduleConfigSave,
     OpenShell(String),
     DestroyWindow,
@@ -214,6 +216,13 @@ pub unsafe fn execute_window_actions(hwnd: HWND, actions: Vec<WindowAction>) {
                     let _ = SetTimer(hwnd, TIMER_IDLE_POLL, 250, None);
                 } else {
                     let _ = KillTimer(hwnd, TIMER_IDLE_POLL);
+                }
+            }
+            WindowAction::SetDspGraceTimer(enable) => {
+                if enable {
+                    let _ = SetTimer(hwnd, TIMER_DSP_CC_GRACE, 2500, None);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_DSP_CC_GRACE);
                 }
             }
             WindowAction::ScheduleConfigSave => {
@@ -945,6 +954,9 @@ pub unsafe extern "system" fn wnd_proc(
                                 app.ensure_pacer();
                             } else if tid == TIMER_FS_POLL {
                                 app.last_fs_check = Instant::now() - Duration::from_secs(5);
+                            } else if tid == TIMER_DSP_CC_GRACE {
+                                app.dsp_grace_timer_armed = false;
+                                let _ = KillTimer(hwnd, TIMER_DSP_CC_GRACE);
                             }
                             app.tick_and_render()
                         })
@@ -1099,6 +1111,7 @@ pub unsafe extern "system" fn wnd_proc(
                         if let Some(app) = g.as_mut() {
                             app.renderer.recover_after_resume();
                             app.smtc_ctrl.notify_resume();
+                            app.audio_ctrl.notify_resume();
                             app.last_frame_instant = Instant::now();
                             app.ensure_pacer();
                         }
@@ -1158,12 +1171,14 @@ pub unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_FS_POLL);
             let _ = KillTimer(hwnd, TIMER_IDLE_POLL);
             let _ = KillTimer(hwnd, TIMER_CONFIG_SAVE);
+            let _ = KillTimer(hwnd, TIMER_DSP_CC_GRACE);
             APP_STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(app) = g.as_mut() {
                         app.flush_pending_config_save();
                         app.pacer.stop();
                         app.smtc_ctrl.stop();
+                        app.audio_ctrl.shutdown();
                     }
                 }
             });
