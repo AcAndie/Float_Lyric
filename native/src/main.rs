@@ -4,6 +4,7 @@ mod align;
 mod bridge_http;
 mod clock;
 mod config;
+mod dsp_sync;
 mod logger;
 mod lrc;
 mod lyrics;
