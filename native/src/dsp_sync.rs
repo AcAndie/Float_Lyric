@@ -1736,7 +1736,11 @@ fn align_line_words_dp(
     let confidence =
         (0.45 * peak_hit_ratio + 0.35 * mean_vocal_prob + 0.20 * (1.0 - mean_norm_residual))
             .clamp(0.0, 1.0);
-    if confidence < LEARNER_MIN_CONFIDENCE {
+    if !confidence.is_finite()
+        || confidence
+            .partial_cmp(&LEARNER_MIN_CONFIDENCE)
+            .is_none_or(std::cmp::Ordering::is_lt)
+    {
         return None;
     }
 
@@ -1818,7 +1822,11 @@ impl SyllableWordLearner {
             chorus_keys,
             eligible,
             eligible_line_count,
-            best_confidences: already_learned.clone(),
+            best_confidences: already_learned
+                .iter()
+                .filter(|(_, &c)| c.is_finite())
+                .map(|(&k, &v)| (k, v))
+                .collect(),
             active_line_idx: None,
             active_frames: Vec::with_capacity(256),
             prev_media_t: None,
@@ -1848,7 +1856,10 @@ impl SyllableWordLearner {
         mapped_lyric_t: f64,
         pause_gate_holding: bool,
     ) -> Option<LearnedLineUpdate> {
-        if !frame.media_t.is_finite() || !mapped_lyric_t.is_finite() {
+        if !frame.media_t.is_finite()
+            || !mapped_lyric_t.is_finite()
+            || !frame.vocal_prob.is_finite()
+        {
             self.reset_active_line();
             return None;
         }
@@ -1950,7 +1961,11 @@ impl SyllableWordLearner {
             .map(|(_, f)| f.vocal_prob.clamp(0.0, 1.0))
             .sum::<f32>()
             / (frames.len() as f32);
-        if mean_vocal_prob < LEARNER_MIN_MEAN_VOCAL_PROB {
+        if !mean_vocal_prob.is_finite()
+            || mean_vocal_prob
+                .partial_cmp(&LEARNER_MIN_MEAN_VOCAL_PROB)
+                .is_none_or(std::cmp::Ordering::is_lt)
+        {
             return None;
         }
 
@@ -1963,8 +1978,15 @@ impl SyllableWordLearner {
             mean_vocal_prob,
         )?;
 
+        if !timing.confidence.is_finite() {
+            return None;
+        }
         if let Some(&prev_best) = self.best_confidences.get(&line_idx) {
-            if timing.confidence - prev_best < DSP_WORD_CACHE_UPGRADE_MARGIN - 1e-5 {
+            if prev_best.is_finite()
+                && (timing.confidence - prev_best)
+                    .partial_cmp(&(DSP_WORD_CACHE_UPGRADE_MARGIN - 1e-5))
+                    .is_none_or(std::cmp::Ordering::is_lt)
+            {
                 return None;
             }
         }
@@ -3149,5 +3171,115 @@ mod tests {
         assert!(exported.contains("<00:10.05> Mình"));
         assert!(exported.contains("<00:10.95> đi"));
         assert!(exported.contains("<00:21.00> đi")); // 20.0 + 0.9975 rounds to 21.00
+    }
+
+    #[test]
+    fn test_syllable_word_learner_rejects_nan_vocal_prob_without_poisoning_best_confidences() {
+        let make_line = || SyncedLine {
+            start_time: 10.0,
+            end_time: 14.0,
+            text: "Em đi qua phố cũ".to_string(),
+            secondary: None,
+            word_start_idx: 0,
+            word_end_idx: 5,
+        };
+        let make_words = || {
+            vec!["Em", "đi", "qua", "phố", "cũ"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        };
+        let true_onsets = [10.06, 10.42, 11.18, 12.40, 13.10];
+        let flux_at = |t: f64| -> f32 {
+            true_onsets
+                .iter()
+                .map(|&on| {
+                    let dt = (t - on).abs();
+                    if dt <= 0.011 {
+                        0.90
+                    } else if dt <= 0.031 {
+                        0.28
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(0.01f32, f32::max)
+        };
+
+        // 1. Single NaN vocal_prob frame MUST NOT emit a NaN LearnedLineUpdate
+        let mut learner = SyllableWordLearner::new(vec![make_line()], vec![make_words()], &HashMap::new());
+        let mut nan_emitted: Option<LearnedLineUpdate> = None;
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            let vp = if (t - 11.5).abs() < 0.005 {
+                f32::NAN
+            } else {
+                0.82
+            };
+            if let Some(upd) = learner.push_frame(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: true,
+                    vocal_prob: vp,
+                    vocal_energy: 0.65,
+                    onset_flux: flux_at(t),
+                },
+                t,
+                false,
+            ) {
+                nan_emitted = Some(upd);
+            }
+        }
+        assert!(
+            nan_emitted.is_none(),
+            "NaN vocal_prob frame must not emit update, got {:?}",
+            nan_emitted
+        );
+
+        // 2. Replaying clean frames on the same learner MUST succeed (best_confidences not poisoned)
+        learner.reset_active_line();
+        let mut clean_emitted: Option<LearnedLineUpdate> = None;
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            if let Some(upd) = learner.push_frame(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: true,
+                    vocal_prob: 0.82,
+                    vocal_energy: 0.65,
+                    onset_flux: flux_at(t),
+                },
+                t,
+                false,
+            ) {
+                clean_emitted = Some(upd);
+            }
+        }
+        let upd = clean_emitted.expect("Clean replay after NaN frame must still emit");
+        assert!(upd.timing.confidence.is_finite() && upd.timing.confidence >= 0.62);
+
+        // 3. Non-finite entry in already_learned must be sanitized so it cannot block learning
+        let mut poisoned_cache = HashMap::new();
+        poisoned_cache.insert(0, f32::NAN);
+        let mut learner2 = SyllableWordLearner::new(vec![make_line()], vec![make_words()], &poisoned_cache);
+        let mut emitted2: Option<LearnedLineUpdate> = None;
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            if let Some(upd) = learner2.push_frame(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: true,
+                    vocal_prob: 0.82,
+                    vocal_energy: 0.65,
+                    onset_flux: flux_at(t),
+                },
+                t,
+                false,
+            ) {
+                emitted2 = Some(upd);
+            }
+        }
+        let upd2 = emitted2.expect("NaN already_learned entry must be sanitized away");
+        assert!(upd2.timing.confidence.is_finite() && upd2.timing.confidence >= 0.62);
     }
 }
