@@ -5,10 +5,11 @@
 
 #![allow(dead_code)]
 
-use crate::clock::LyricTimeMap;
+use crate::clock::{LyricTimeMap, TimeAnchor};
 use crate::dsp_sync::{
-    DspLockUpdate, LiveDspAligner, PauseGateEvent, PlainVocalPacer, VocalFrame, VocalFrontEnd,
-    VocalMaskTemplate, VocalPauseGate,
+    DspLockUpdate, LearnedLineUpdate, LiveDspAligner, PauseGateEvent, PlainVocalPacer,
+    SyllableWordLearner, VocalFrame, VocalFrontEnd, VocalMaskTemplate, VocalPauseGate,
+    DSP_WORD_CACHE_MIN_AUDIBLE_SEC,
 };
 use crate::logger;
 use crate::lrc::SyncedLine;
@@ -66,6 +67,14 @@ pub enum AudioCaptureState {
     StandbyUnsupportedOs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DspSessionMode {
+    LiveAlignOnly,
+    LiveAlignAndLearn,
+    PlainPace,
+    WordLearnOnly,
+}
+
 #[derive(Debug, Clone)]
 pub enum DspSyncEvent {
     StateChanged {
@@ -84,6 +93,15 @@ pub enum DspSyncEvent {
         track_gen: u64,
         lyric_sec: f64,
     },
+    LineWordsLearned {
+        track_gen: u64,
+        update: LearnedLineUpdate,
+        audible_sec: f64,
+    },
+    AudibleProgress {
+        track_gen: u64,
+        audible_sec: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -91,13 +109,17 @@ pub struct DspTrackSession {
     pub track_gen: u64,
     pub smtc_app_id: String,
     pub ext_driving: bool,
-    pub is_plain: bool,
+    pub mode: DspSessionMode,
     pub duration_sec: f64,
     pub initial_offset_sec: f64,
+    pub lyric_rate: f64,
+    pub anchors: Vec<TimeAnchor>,
     pub start_in_mid_mode: bool,
     pub media_anchor_sec: f64,
     pub playback_rate: f64,
     pub lines: Vec<SyncedLine>,
+    pub words_per_line: Vec<Vec<String>>,
+    pub learned_confidences: HashMap<usize, f32>,
 }
 
 enum CaptureCmd {
@@ -781,6 +803,8 @@ struct ActiveDspRuntime {
     aligner: Option<LiveDspAligner>,
     pause_gate: VocalPauseGate,
     plain_pacer: Option<PlainVocalPacer>,
+    word_learner: Option<SyllableWordLearner>,
+    audible_progress_sent: bool,
     session_time_map: LyricTimeMap,
     active_offset_sec: f64,
     clock_anchor_sec: f64,
@@ -805,36 +829,58 @@ impl ActiveDspRuntime {
             1.0
         };
 
-        let (aligner, plain_pacer) = if session.is_plain {
-            let lyric_span = session
-                .lines
-                .last()
-                .map(|l| l.end_time)
-                .unwrap_or(session.duration_sec)
-                .max(10.0);
-            let mut pacer = PlainVocalPacer::new(lyric_span, session.duration_sec.max(10.0));
-            if session.media_anchor_sec > 1.5 {
-                pacer.reset_for_seek(session.media_anchor_sec);
+        let aligner = match session.mode {
+            DspSessionMode::LiveAlignOnly | DspSessionMode::LiveAlignAndLearn => {
+                let tpl = VocalMaskTemplate::from_lines(&session.lines, session.duration_sec);
+                let first_line_start = session
+                    .lines
+                    .first()
+                    .map(|l| l.start_time)
+                    .unwrap_or(0.0);
+                Some(LiveDspAligner::new(
+                    tpl,
+                    first_line_start,
+                    initial_offset_sec,
+                    session.start_in_mid_mode,
+                ))
             }
-            (None, Some(pacer))
-        } else {
-            let tpl = VocalMaskTemplate::from_lines(&session.lines, session.duration_sec);
-            let first_line_start = session
-                .lines
-                .first()
-                .map(|l| l.start_time)
-                .unwrap_or(0.0);
-            let aln = LiveDspAligner::new(
-                tpl,
-                first_line_start,
-                initial_offset_sec,
-                session.start_in_mid_mode,
-            );
-            (Some(aln), None)
+            DspSessionMode::PlainPace | DspSessionMode::WordLearnOnly => None,
+        };
+
+        let plain_pacer = match session.mode {
+            DspSessionMode::PlainPace => {
+                let lyric_span = session
+                    .lines
+                    .last()
+                    .map(|l| l.end_time)
+                    .unwrap_or(session.duration_sec)
+                    .max(10.0);
+                let mut pacer = PlainVocalPacer::new(lyric_span, session.duration_sec.max(10.0));
+                if session.media_anchor_sec > 1.5 {
+                    pacer.reset_for_seek(session.media_anchor_sec);
+                }
+                Some(pacer)
+            }
+            DspSessionMode::LiveAlignOnly
+            | DspSessionMode::LiveAlignAndLearn
+            | DspSessionMode::WordLearnOnly => None,
+        };
+
+        let word_learner = match session.mode {
+            DspSessionMode::LiveAlignAndLearn | DspSessionMode::WordLearnOnly => {
+                Some(SyllableWordLearner::new(
+                    session.lines.clone(),
+                    session.words_per_line.clone(),
+                    &session.learned_confidences,
+                ))
+            }
+            DspSessionMode::LiveAlignOnly | DspSessionMode::PlainPace => None,
         };
 
         let mut session_time_map = LyricTimeMap {
             offset_ms: (initial_offset_sec * 1000.0).round() as i32,
+            lyric_rate: LyricTimeMap::sanitize_lyric_rate(session.lyric_rate),
+            anchors: session.anchors.clone(),
             ..Default::default()
         };
         session_time_map.auto_synced = true;
@@ -850,6 +896,8 @@ impl ActiveDspRuntime {
             aligner,
             pause_gate: VocalPauseGate::new(),
             plain_pacer,
+            word_learner,
+            audible_progress_sent: false,
             last_plain_emit: now - Duration::from_secs(1),
             frames_scratch: Vec::with_capacity(32),
             silence_scratch: Vec::new(),
@@ -896,10 +944,102 @@ impl ActiveDspRuntime {
             if let Some(ref mut pacer) = self.plain_pacer {
                 pacer.reset_for_seek(media_t);
             }
+            if let Some(ref mut learner) = self.word_learner {
+                learner.reset_active_line();
+            }
         } else {
             // Keep local media_t monotonic on minor periodic heartbeat syncs (never rewind <100ms jitter)
             self.clock_anchor_sec = media_t.max(est);
             self.clock_anchor_instant = Instant::now();
+        }
+    }
+
+    fn process_vocal_frame(&mut self, frame: VocalFrame, event_tx: &WakeSender<DspSyncEvent>) {
+        let track_gen = self.session.track_gen;
+        let hop_dt = scaled_hop_dt_sec(self.playback_rate);
+        if let Some(ref mut pacer) = self.plain_pacer {
+            let pos = pacer.update(frame, hop_dt);
+            let now = Instant::now();
+            if now.duration_since(self.last_plain_emit) >= Duration::from_millis(100) {
+                self.last_plain_emit = now;
+                let _ = event_tx.send(DspSyncEvent::PlainPos {
+                    track_gen,
+                    lyric_sec: pos,
+                });
+            }
+            return;
+        }
+
+        if let Some(ref mut aln) = self.aligner {
+            if let Some(update) = aln.push_frame(frame) {
+                let prev_offset = self.active_offset_sec;
+                let delta = (update.offset_sec - prev_offset).abs();
+                self.active_offset_sec = update.offset_sec;
+                self.session_time_map.offset_ms = (update.offset_sec * 1000.0).round() as i32;
+                if delta > 0.15 {
+                    if let Some(ref mut learner) = self.word_learner {
+                        learner.reset_active_line();
+                    }
+                }
+                let _ = event_tx.send(DspSyncEvent::LockUpdated { track_gen, update });
+            }
+
+            let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
+            let lyric_expects = aln.template().expects_vocal_at(mapped_lyric_t);
+            let next_idx = self
+                .session
+                .lines
+                .partition_point(|l| l.start_time <= mapped_lyric_t);
+            let next_start = self.session.lines.get(next_idx).map(|l| l.start_time);
+
+            if let Some(ev) =
+                self.pause_gate
+                    .update(frame, mapped_lyric_t, lyric_expects, next_start)
+            {
+                if let PauseGateEvent::Release {
+                    drop_anchor: Some((ds, de, hl)),
+                } = ev
+                {
+                    self.session_time_map.add_session_drop_anchor_pair(ds, de, hl);
+                    self.active_offset_sec = hl - de;
+                    aln.reset_for_seek(self.active_offset_sec, de);
+                    if let Some(ref mut learner) = self.word_learner {
+                        learner.reset_active_line();
+                    }
+                }
+                let _ = event_tx.send(DspSyncEvent::PauseGate {
+                    track_gen,
+                    event: ev,
+                });
+            }
+        }
+
+        let can_learn = self.session.mode == DspSessionMode::WordLearnOnly
+            || self
+                .aligner
+                .as_ref()
+                .is_some_and(LiveDspAligner::is_aligned);
+        if can_learn {
+            if let Some(ref mut learner) = self.word_learner {
+                let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
+                let pause_holding = self.pause_gate.active_hold_lyric_sec().is_some();
+                if let Some(update) = learner.push_frame(frame, mapped_lyric_t, pause_holding) {
+                    let _ = event_tx.send(DspSyncEvent::LineWordsLearned {
+                        track_gen,
+                        update,
+                        audible_sec: learner.audible_sec(),
+                    });
+                }
+                if !self.audible_progress_sent
+                    && learner.audible_sec() >= DSP_WORD_CACHE_MIN_AUDIBLE_SEC
+                {
+                    self.audible_progress_sent = true;
+                    let _ = event_tx.send(DspSyncEvent::AudibleProgress {
+                        track_gen,
+                        audible_sec: learner.audible_sec(),
+                    });
+                }
+            }
         }
     }
 
@@ -911,61 +1051,19 @@ impl ActiveDspRuntime {
     ) {
         // Subtract ~30ms capture latency to align features cleanly with playback clock
         let end_media_t = (self.current_media_t() - 0.03).max(0.0);
-        self.frames_scratch.clear();
+        let mut frames = std::mem::take(&mut self.frames_scratch);
+        frames.clear();
         self.frontend
-            .push_stereo_interleaved(interleaved, end_media_t, &mut self.frames_scratch);
+            .push_stereo_interleaved(interleaved, end_media_t, &mut frames);
 
-        if let Some(last) = self.frames_scratch.last() {
+        if let Some(last) = frames.last() {
             store_vocal_energy(energy_slot, last.vocal_energy);
         }
 
-        let track_gen = self.session.track_gen;
-        let hop_dt = scaled_hop_dt_sec(self.playback_rate);
-        for &frame in &self.frames_scratch {
-            if let Some(ref mut pacer) = self.plain_pacer {
-                let pos = pacer.update(frame, hop_dt);
-                let now = Instant::now();
-                if now.duration_since(self.last_plain_emit) >= Duration::from_millis(100) {
-                    self.last_plain_emit = now;
-                    let _ = event_tx.send(DspSyncEvent::PlainPos {
-                        track_gen,
-                        lyric_sec: pos,
-                    });
-                }
-            } else if let Some(ref mut aln) = self.aligner {
-                if let Some(update) = aln.push_frame(frame) {
-                    self.active_offset_sec = update.offset_sec;
-                    self.session_time_map.offset_ms = (update.offset_sec * 1000.0).round() as i32;
-                    let _ = event_tx.send(DspSyncEvent::LockUpdated { track_gen, update });
-                }
-
-                let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
-                let lyric_expects = aln.template().expects_vocal_at(mapped_lyric_t);
-                let next_idx = self
-                    .session
-                    .lines
-                    .partition_point(|l| l.start_time <= mapped_lyric_t);
-                let next_start = self.session.lines.get(next_idx).map(|l| l.start_time);
-
-                if let Some(ev) =
-                    self.pause_gate
-                        .update(frame, mapped_lyric_t, lyric_expects, next_start)
-                {
-                    if let PauseGateEvent::Release {
-                        drop_anchor: Some((ds, de, hl)),
-                    } = ev
-                    {
-                        self.session_time_map.add_session_drop_anchor_pair(ds, de, hl);
-                        self.active_offset_sec = hl - de;
-                        aln.reset_for_seek(self.active_offset_sec, de);
-                    }
-                    let _ = event_tx.send(DspSyncEvent::PauseGate {
-                        track_gen,
-                        event: ev,
-                    });
-                }
-            }
+        for &frame in &frames {
+            self.process_vocal_frame(frame, event_tx);
         }
+        self.frames_scratch = frames;
     }
 }
 
@@ -1395,5 +1493,109 @@ mod tests {
         assert!((scaled_hop_dt_sec(1.5) - 0.03).abs() < 1e-6);
         assert!((scaled_hop_dt_sec(0.75) - 0.015).abs() < 1e-6);
         assert!((scaled_hop_dt_sec(f64::NAN) - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_word_learn_only_mode_never_emits_lock_updated_and_learns_lines() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
+        let wake_tx = WakeSender::new(tx, windows::Win32::Foundation::HWND(std::ptr::null_mut()));
+
+        let line = SyncedLine {
+            start_time: 10.0,
+            end_time: 12.4,
+            text: "one two three four".to_string(),
+            secondary: None,
+            word_start_idx: 0,
+            word_end_idx: 4,
+        };
+        let words_per_line = vec![vec![
+            "one".to_string(),
+            "two".to_string(),
+            "three".to_string(),
+            "four".to_string(),
+        ]];
+        let session = DspTrackSession {
+            track_gen: 7,
+            smtc_app_id: "chrome.exe".to_string(),
+            ext_driving: true,
+            mode: DspSessionMode::WordLearnOnly,
+            lyric_rate: 1.0,
+            anchors: Vec::new(),
+            words_per_line,
+            learned_confidences: HashMap::new(),
+            duration_sec: 120.0,
+            initial_offset_sec: -3.0,
+            start_in_mid_mode: false,
+            media_anchor_sec: 0.0,
+            playback_rate: 1.0,
+            lines: vec![line],
+        };
+
+        let mut rt = ActiveDspRuntime::new(session);
+        assert!(rt.aligner.is_none());
+        assert!(rt.plain_pacer.is_none());
+        assert!(rt.word_learner.is_some());
+
+        // Stream 22.0s of 50 Hz frames (1100 hops). With offset = -3.0s, lyric [10.0, 12.4]
+        // maps to media_t [13.0, 15.4], with four sharp onset peaks at 13.0, 13.6, 14.2, 14.8.
+        let peak_times = [13.0f64, 13.6, 14.2, 14.8];
+        for i in 0..1100 {
+            let media_t = i as f64 * 0.02;
+            let in_line = (12.8..=15.6).contains(&media_t);
+            let is_peak = peak_times.iter().any(|&pt| (media_t - pt).abs() < 0.009);
+            let frame = VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: if in_line { 0.88 } else { 0.65 },
+                vocal_energy: if in_line { 0.7 } else { 0.3 },
+                onset_flux: if is_peak { 0.8 } else { 0.02 },
+            };
+            rt.process_vocal_frame(frame, &wake_tx);
+        }
+
+        let mut learned = Vec::new();
+        let mut audible_progress = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                DspSyncEvent::LockUpdated { .. } => {
+                    panic!("WordLearnOnly must never emit LockUpdated");
+                }
+                DspSyncEvent::PauseGate { .. } => {
+                    panic!("WordLearnOnly must never emit PauseGate");
+                }
+                DspSyncEvent::PlainPos { .. } => {
+                    panic!("WordLearnOnly must never emit PlainPos");
+                }
+                DspSyncEvent::LineWordsLearned {
+                    track_gen,
+                    update,
+                    audible_sec,
+                } => {
+                    learned.push((track_gen, update, audible_sec));
+                }
+                DspSyncEvent::AudibleProgress {
+                    track_gen,
+                    audible_sec,
+                } => {
+                    audible_progress.push((track_gen, audible_sec));
+                }
+                DspSyncEvent::StateChanged { .. } => {}
+            }
+        }
+
+        assert_eq!(learned.len(), 1, "expected 1 LineWordsLearned event");
+        assert_eq!(learned[0].0, 7);
+        assert_eq!(learned[0].1.line_idx, 0);
+        assert_eq!(learned[0].1.timing.words.len(), 4);
+        assert!(learned[0].1.timing.confidence >= 0.62);
+        assert!(learned[0].2 >= 15.0);
+
+        assert_eq!(
+            audible_progress.len(),
+            1,
+            "AudibleProgress must fire exactly once on crossing 20.0s"
+        );
+        assert_eq!(audible_progress[0].0, 7);
+        assert!(audible_progress[0].1 >= 20.0);
     }
 }

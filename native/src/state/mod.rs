@@ -7,7 +7,8 @@ use crate::align::{
     AlignmentResult, PreparedCcIndex,
 };
 use crate::audio_capture::{
-    load_vocal_energy, AudioCaptureController, AudioCaptureState, DspSyncEvent, DspTrackSession,
+    load_vocal_energy, AudioCaptureController, AudioCaptureState, DspSessionMode, DspSyncEvent,
+    DspTrackSession,
 };
 use crate::bridge_http::{
     AppRemoteState, BridgeControlRequest, CandidateChoiceInfo, DiagnosticsResponse,
@@ -1200,13 +1201,21 @@ impl AppState {
                         track_gen: self.dsp_track_gen,
                         smtc_app_id: self.current_smtc_app_id.clone(),
                         ext_driving: self.ext_driving,
-                        is_plain: role_plain,
+                        mode: if role_plain {
+                            DspSessionMode::PlainPace
+                        } else {
+                            DspSessionMode::LiveAlignOnly
+                        },
                         duration_sec: self.clock.duration,
                         initial_offset_sec: self.current_time_map.offset_ms as f64 / 1000.0,
+                        lyric_rate: self.current_time_map.lyric_rate,
+                        anchors: self.current_time_map.anchors.clone(),
                         start_in_mid_mode,
                         media_anchor_sec: self.clock.current_time(),
                         playback_rate: self.clock.playback_rate(),
                         lines: self.lines.clone(),
+                        words_per_line: Vec::new(),
+                        learned_confidences: std::collections::HashMap::new(),
                     };
                     self.audio_ctrl.start_session(sess);
                     self.update_dsp_status_badge();

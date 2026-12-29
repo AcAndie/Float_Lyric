@@ -111,6 +111,7 @@ impl AppState {
                         self.dsp_plain_pos = Some(lyric_sec);
                     }
                 }
+                DspSyncEvent::LineWordsLearned { .. } | DspSyncEvent::AudibleProgress { .. } => {}
             }
         }
 
