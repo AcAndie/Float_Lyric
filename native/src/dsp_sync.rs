@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+use crate::lrc::SyncedLine;
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
 pub const DSP_FRAME_SIZE: usize = 2048;
@@ -474,6 +476,439 @@ impl VocalFrontEnd {
     }
 }
 
+// ================================================================
+// 2. Lyric Vocal-Mask Template & Context-Aware LiveDspAligner
+// ================================================================
+
+const TEMPLATE_BIN_SEC: f64 = 0.02; // 50 Hz
+const TEMPLATE_RAMP_BINS: usize = 5; // 100ms soft edge ramp
+const INTRO_SEARCH_BOUND_SEC: f64 = 30.0;
+const MID_SEARCH_BOUND_SEC: f64 = 4.0;
+const MID_HYSTERESIS_SEC: f64 = 0.18;
+const SEEK_DISCONTINUITY_SEC: f64 = 0.60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DspLockKind {
+    IntroLock,
+    MidRefinement,
+    Verified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DspLockUpdate {
+    pub offset_sec: f64,
+    pub confidence: f32,
+    pub kind: DspLockKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct VocalMaskTemplate {
+    bins: Vec<f32>,
+    bin_sec: f64,
+}
+
+impl VocalMaskTemplate {
+    pub fn from_lines(lines: &[SyncedLine], duration_sec: f64) -> Self {
+        let max_end = lines
+            .iter()
+            .map(|l| l.end_time)
+            .fold(0.0f64, f64::max)
+            .max(if duration_sec.is_finite() {
+                duration_sec.max(0.0)
+            } else {
+                0.0
+            });
+        let total_bins = (((max_end + 2.0) / TEMPLATE_BIN_SEC).ceil() as usize).clamp(1, 300_000);
+        let mut bins = vec![0.0f32; total_bins];
+
+        for line in lines {
+            if !line.start_time.is_finite() || !line.end_time.is_finite() {
+                continue;
+            }
+            let s = line.start_time.max(0.0);
+            let e = line.end_time.max(s + 0.15);
+            let s_bin = ((s / TEMPLATE_BIN_SEC).round() as usize).min(total_bins.saturating_sub(1));
+            let e_bin = ((e / TEMPLATE_BIN_SEC).round() as usize).min(total_bins.saturating_sub(1));
+            for (idx, slot) in bins.iter_mut().enumerate().take(e_bin + 1).skip(s_bin) {
+                let from_start = idx - s_bin;
+                let from_end = e_bin - idx;
+                let ramp = if from_start < TEMPLATE_RAMP_BINS {
+                    (from_start as f32 + 1.0) / (TEMPLATE_RAMP_BINS as f32)
+                } else if from_end < TEMPLATE_RAMP_BINS {
+                    (from_end as f32 + 1.0) / (TEMPLATE_RAMP_BINS as f32)
+                } else {
+                    1.0
+                };
+                if ramp > *slot {
+                    *slot = ramp;
+                }
+            }
+        }
+
+        Self {
+            bins,
+            bin_sec: TEMPLATE_BIN_SEC,
+        }
+    }
+
+    #[inline]
+    pub fn sample_at(&self, lyric_t: f64) -> f32 {
+        if !lyric_t.is_finite() || lyric_t < 0.0 || self.bins.is_empty() {
+            return 0.0;
+        }
+        let f_idx = lyric_t / self.bin_sec;
+        let idx = f_idx as usize;
+        if idx >= self.bins.len() {
+            return 0.0;
+        }
+        let frac = (f_idx - idx as f64) as f32;
+        let v0 = self.bins[idx];
+        let v1 = self.bins.get(idx + 1).copied().unwrap_or(0.0);
+        v0 + (v1 - v0) * frac
+    }
+
+    #[inline]
+    pub fn expects_vocal_at(&self, lyric_t: f64) -> bool {
+        self.sample_at(lyric_t) >= 0.45
+    }
+}
+
+pub struct LiveDspAligner {
+    template: VocalMaskTemplate,
+    first_line_start: f64,
+    current_offset_sec: f64,
+    started_near_beginning: bool,
+    start_in_mid_mode: bool,
+    has_locked: bool,
+    reported_verified: bool,
+    prev_media_t: Option<f64>,
+    samples: VecDeque<(f64, f32)>,
+    pre_vocal_quiet_sec: f64,
+    sustained_vocal_sec: f64,
+    first_vocal_media_t: Option<f64>,
+    in_vocal_state: bool,
+    phrase_transitions: usize,
+    total_audible_sec: f64,
+    total_vocal_sec: f64,
+    last_eval_media_t: f64,
+}
+
+impl LiveDspAligner {
+    pub fn new(
+        template: VocalMaskTemplate,
+        first_line_start: f64,
+        initial_offset_sec: f64,
+        start_in_mid_mode: bool,
+    ) -> Self {
+        let safe_off = if initial_offset_sec.is_finite() {
+            initial_offset_sec.clamp(-60.0, 60.0)
+        } else {
+            0.0
+        };
+        Self {
+            template,
+            first_line_start: first_line_start.max(0.0),
+            current_offset_sec: safe_off,
+            started_near_beginning: !start_in_mid_mode,
+            start_in_mid_mode,
+            has_locked: start_in_mid_mode,
+            reported_verified: false,
+            prev_media_t: None,
+            samples: VecDeque::with_capacity(2048),
+            pre_vocal_quiet_sec: 0.0,
+            sustained_vocal_sec: 0.0,
+            first_vocal_media_t: None,
+            in_vocal_state: false,
+            phrase_transitions: 0,
+            total_audible_sec: 0.0,
+            total_vocal_sec: 0.0,
+            last_eval_media_t: -10.0,
+        }
+    }
+
+    pub fn current_offset_sec(&self) -> f64 {
+        self.current_offset_sec
+    }
+
+    pub fn template(&self) -> &VocalMaskTemplate {
+        &self.template
+    }
+
+    pub fn reset_for_seek(&mut self, current_offset_sec: f64, new_media_t: f64) {
+        if current_offset_sec.is_finite() {
+            self.current_offset_sec = current_offset_sec.clamp(-60.0, 60.0);
+        }
+        self.samples.clear();
+        self.prev_media_t = None;
+        self.pre_vocal_quiet_sec = 0.0;
+        self.sustained_vocal_sec = 0.0;
+        self.first_vocal_media_t = None;
+        self.in_vocal_state = false;
+        self.phrase_transitions = 0;
+        self.total_audible_sec = 0.0;
+        self.total_vocal_sec = 0.0;
+        self.last_eval_media_t = new_media_t - 1.0;
+        if new_media_t > 5.0 || self.start_in_mid_mode {
+            self.started_near_beginning = false;
+        }
+    }
+
+    pub fn push_frame(&mut self, frame: VocalFrame) -> Option<DspLockUpdate> {
+        if !frame.media_t.is_finite() || frame.media_t < 0.0 {
+            return None;
+        }
+
+        if let Some(prev) = self.prev_media_t {
+            let step = frame.media_t - prev;
+            if (step - TEMPLATE_BIN_SEC).abs() > SEEK_DISCONTINUITY_SEC || step < -0.05 {
+                let off = self.current_offset_sec;
+                self.reset_for_seek(off, frame.media_t);
+            }
+        } else if frame.media_t > 5.0 {
+            self.started_near_beginning = false;
+        }
+        self.prev_media_t = Some(frame.media_t);
+
+        // Ignore muted digital silence frames so muting never corrupts correlation statistics
+        if !frame.is_audible_audio {
+            return None;
+        }
+
+        let vp = frame.vocal_prob.clamp(0.0, 1.0);
+        self.samples.push_back((frame.media_t, vp));
+        self.total_audible_sec += TEMPLATE_BIN_SEC;
+        if vp >= 0.45 {
+            self.total_vocal_sec += TEMPLATE_BIN_SEC;
+        }
+
+        // Trim rolling history: keep up to 44s during Intro Lock, 20s during Mid-Song refinement
+        let max_win_sec = if self.started_near_beginning && !self.has_locked {
+            44.0
+        } else {
+            20.0
+        };
+        while let Some(&(t0, _)) = self.samples.front() {
+            if frame.media_t - t0 > max_win_sec {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // Track first sustained vocal entry & phrase transitions for Intro Lock readiness
+        if self.first_vocal_media_t.is_none() {
+            if vp >= 0.55 {
+                self.sustained_vocal_sec += TEMPLATE_BIN_SEC;
+                if self.sustained_vocal_sec >= 0.45 {
+                    self.first_vocal_media_t = Some((frame.media_t - 0.45).max(0.0));
+                    self.in_vocal_state = true;
+                    self.phrase_transitions = 1;
+                }
+            } else {
+                if self.sustained_vocal_sec == 0.0 && vp < 0.25 {
+                    self.pre_vocal_quiet_sec += TEMPLATE_BIN_SEC;
+                }
+                self.sustained_vocal_sec = 0.0;
+            }
+        } else if self.in_vocal_state && vp <= 0.25 {
+            self.in_vocal_state = false;
+            self.phrase_transitions += 1;
+        } else if !self.in_vocal_state && vp >= 0.52 {
+            self.in_vocal_state = true;
+            self.phrase_transitions += 1;
+        }
+
+        // Mode 1: Intro / Early Lock (+-30.0s)
+        if self.started_near_beginning && !self.has_locked {
+            let ready_after_onset = self.first_vocal_media_t.is_some_and(|fv| {
+                (frame.media_t - fv) >= 10.0 && self.phrase_transitions >= 2
+            });
+            let ready_fallback = self.total_audible_sec >= 18.0 && self.total_vocal_sec >= 3.0;
+            if (ready_after_onset || ready_fallback)
+                && (frame.media_t - self.last_eval_media_t) >= 1.0
+            {
+                self.last_eval_media_t = frame.media_t;
+                return self.evaluate_intro_lock();
+            }
+            return None;
+        }
+
+        // Mode 2: Mid-Song Micro-Refinement (+-4.0s)
+        if (frame.media_t - self.last_eval_media_t) >= 2.0 && self.samples.len() >= 600 {
+            self.last_eval_media_t = frame.media_t;
+            return self.evaluate_mid_refinement();
+        }
+
+        None
+    }
+
+    fn score_candidate(&self, delta: f64, stride: usize, use_onset_bonus: bool) -> f32 {
+        let mut count = 0usize;
+        let mut sum_v = 0.0f64;
+        let mut sum_l = 0.0f64;
+        for &(t, v) in self.samples.iter().step_by(stride.max(1)) {
+            let l = self.template.sample_at(t + delta) as f64;
+            sum_v += v as f64;
+            sum_l += l;
+            count += 1;
+        }
+        if count < 40 {
+            return 0.0;
+        }
+        let n = count as f64;
+        let mean_v = sum_v / n;
+        let mean_l = sum_l / n;
+
+        let mut cov = 0.0f64;
+        let mut var_v = 0.0f64;
+        let mut var_l = 0.0f64;
+        let mut abs_err = 0.0f64;
+        for &(t, v) in self.samples.iter().step_by(stride.max(1)) {
+            let vf = v as f64;
+            let lf = self.template.sample_at(t + delta) as f64;
+            let dv = vf - mean_v;
+            let dl = lf - mean_l;
+            cov += dv * dl;
+            var_v += dv * dv;
+            var_l += dl * dl;
+            abs_err += (vf - lf).abs();
+        }
+        if var_v < 1e-4 || var_l < 1e-4 {
+            return 0.0;
+        }
+        let pearson = (cov / (var_v * var_l).sqrt()).clamp(-1.0, 1.0);
+        let l1_sim = (1.0 - (abs_err / n)).clamp(0.0, 1.0);
+        let mut score = (0.85 * pearson + 0.15 * l1_sim) as f32;
+
+        if use_onset_bonus {
+            if let Some(fv) = self.first_vocal_media_t {
+                if self.pre_vocal_quiet_sec >= 1.0 {
+                    let err = ((fv + delta) - self.first_line_start).abs();
+                    if err <= 0.50 {
+                        score += 0.12 * (1.0 - (err / 0.50) as f32);
+                    }
+                }
+            }
+        }
+        score.clamp(-1.0, 1.0)
+    }
+
+    fn search_window(
+        &self,
+        min_delta: f64,
+        max_delta: f64,
+        coarse_step: f64,
+        use_onset_bonus: bool,
+    ) -> Option<(f64, f32, f32)> {
+        let mut coarse_scores: Vec<(f64, f32)> = Vec::new();
+        let mut d = min_delta;
+        let mut best_coarse_d = min_delta;
+        let mut best_coarse_s = f32::NEG_INFINITY;
+
+        while d <= max_delta + 1e-6 {
+            let sc = self.score_candidate(d, 2, use_onset_bonus);
+            coarse_scores.push((d, sc));
+            if sc > best_coarse_s {
+                best_coarse_s = sc;
+                best_coarse_d = d;
+            }
+            d += coarse_step;
+        }
+        if !best_coarse_s.is_finite() {
+            return None;
+        }
+
+        // Fine refinement around coarse peak at 0.02s step using full sample resolution
+        let fine_lo = (best_coarse_d - coarse_step * 2.0).max(min_delta);
+        let fine_hi = (best_coarse_d + coarse_step * 2.0).min(max_delta);
+        let mut best_d = best_coarse_d;
+        let mut best_s = f32::NEG_INFINITY;
+        let mut fd = fine_lo;
+        while fd <= fine_hi + 1e-6 {
+            let sc = self.score_candidate(fd, 1, use_onset_bonus);
+            if sc > best_s {
+                best_s = sc;
+                best_d = fd;
+            }
+            fd += 0.02;
+        }
+
+        // Second-best distinct peak separated by >= 1.5s
+        let mut second_best = 0.0f32;
+        for &(cd, cs) in &coarse_scores {
+            if (cd - best_d).abs() >= 1.50 && cs > second_best {
+                second_best = cs;
+            }
+        }
+        let margin = best_s - second_best;
+        Some((best_d, best_s, margin))
+    }
+
+    fn evaluate_intro_lock(&mut self) -> Option<DspLockUpdate> {
+        let (best_d, best_s, margin) =
+            self.search_window(-INTRO_SEARCH_BOUND_SEC, INTRO_SEARCH_BOUND_SEC, 0.08, true)?;
+        if best_s < 0.48 || margin < 0.08 {
+            return None;
+        }
+        let rounded = (best_d * 50.0).round() / 50.0;
+        self.has_locked = true;
+        self.reported_verified = true;
+        if rounded.abs() <= 0.14 {
+            self.current_offset_sec = 0.0;
+            Some(DspLockUpdate {
+                offset_sec: 0.0,
+                confidence: best_s,
+                kind: DspLockKind::Verified,
+            })
+        } else {
+            self.current_offset_sec = rounded;
+            Some(DspLockUpdate {
+                offset_sec: rounded,
+                confidence: best_s,
+                kind: DspLockKind::IntroLock,
+            })
+        }
+    }
+
+    fn evaluate_mid_refinement(&mut self) -> Option<DspLockUpdate> {
+        // Require non-trivial singing & pause contrast inside rolling buffer
+        let vocal_cnt = self.samples.iter().filter(|&&(_, v)| v >= 0.45).count();
+        let quiet_cnt = self.samples.iter().filter(|&&(_, v)| v <= 0.25).count();
+        if vocal_cnt < 100 || quiet_cnt < 75 {
+            return None;
+        }
+
+        let lo = (self.current_offset_sec - MID_SEARCH_BOUND_SEC).max(-60.0);
+        let hi = (self.current_offset_sec + MID_SEARCH_BOUND_SEC).min(60.0);
+        let (best_d, best_s, margin) = self.search_window(lo, hi, 0.04, false)?;
+        if best_s < 0.52 || margin < 0.07 {
+            return None;
+        }
+
+        let delta = (best_d - self.current_offset_sec).abs();
+        if delta >= MID_HYSTERESIS_SEC {
+            let rounded = (best_d * 50.0).round() / 50.0;
+            self.current_offset_sec = rounded;
+            self.has_locked = true;
+            self.reported_verified = true;
+            Some(DspLockUpdate {
+                offset_sec: rounded,
+                confidence: best_s,
+                kind: DspLockKind::MidRefinement,
+            })
+        } else if !self.reported_verified && delta <= 0.14 {
+            self.reported_verified = true;
+            Some(DspLockUpdate {
+                offset_sec: self.current_offset_sec,
+                confidence: best_s,
+                kind: DspLockKind::Verified,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +1064,210 @@ mod tests {
             assert!(f.vocal_prob.is_finite() && (0.0..=1.0).contains(&f.vocal_prob));
             assert!(f.vocal_energy.is_finite() && (0.0..=1.0).contains(&f.vocal_energy));
             assert!(f.onset_flux.is_finite() && f.onset_flux >= 0.0);
+        }
+    }
+
+    fn make_synthetic_lines(intervals: &[(f64, f64)]) -> Vec<crate::lrc::SyncedLine> {
+        intervals
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e))| crate::lrc::SyncedLine {
+                start_time: s,
+                end_time: e,
+                text: format!("line {i}"),
+                secondary: None,
+                word_start_idx: 0,
+                word_end_idx: 0,
+            })
+            .collect()
+    }
+
+    fn synth_vocal_prob_from_intervals(t: f64, intervals: &[(f64, f64)]) -> f32 {
+        for &(s, e) in intervals {
+            if t >= s && t <= e {
+                return 0.86;
+            }
+        }
+        0.08
+    }
+
+    #[test]
+    fn test_live_aligner_locks_long_mv_intro_within_250ms() {
+        // Distinctive non-periodic phrase intervals starting at lyric_t = 4.0s
+        let intervals = vec![
+            (4.0, 6.8),
+            (8.4, 11.9),
+            (13.1, 15.6),
+            (19.2, 23.0),
+            (24.0, 26.4),
+            (28.8, 33.5),
+            (36.0, 39.2),
+            (41.5, 45.0),
+            (50.0, 54.0),
+        ];
+        let lines = make_synthetic_lines(&intervals);
+        let tpl = VocalMaskTemplate::from_lines(&lines, 90.0);
+        let mut aligner = LiveDspAligner::new(tpl, 4.0, 0.0, false);
+
+        // Simulated MV with +14.2s extra intro => offset = lyric_t - media_t = -14.2s
+        let true_offset = -14.2;
+        let mut locked: Option<DspLockUpdate> = None;
+        for step in 0..2200 {
+            let media_t = step as f64 * 0.02; // 0..44s
+            let lyric_t = media_t + true_offset;
+            let vp = synth_vocal_prob_from_intervals(lyric_t, &intervals);
+            let frame = VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: vp,
+                vocal_energy: vp,
+                onset_flux: 0.0,
+            };
+            if let Some(upd) = aligner.push_frame(frame) {
+                if upd.kind == DspLockKind::IntroLock {
+                    locked = Some(upd);
+                    break;
+                }
+            }
+        }
+        let upd = locked.expect("Expected IntroLock on +14.2s MV intro");
+        assert!(
+            (upd.offset_sec - true_offset).abs() <= 0.25,
+            "Expected intro lock near {true_offset:.2}s, got {:.3}s",
+            upd.offset_sec
+        );
+    }
+
+    #[test]
+    fn test_live_aligner_mid_song_never_jumps_beyond_4s_on_repeated_chorus() {
+        // Identical chorus pattern at 20..40s and 60..80s
+        let chorus = [(0.0, 2.5), (3.8, 7.2), (8.5, 11.0), (13.4, 17.5)];
+        let mut intervals = Vec::new();
+        for &(s, e) in &chorus {
+            intervals.push((20.0 + s, 20.0 + e));
+        }
+        for &(s, e) in &chorus {
+            intervals.push((60.0 + s, 60.0 + e));
+        }
+        let lines = make_synthetic_lines(&intervals);
+        let tpl = VocalMaskTemplate::from_lines(&lines, 100.0);
+        let mut aligner = LiveDspAligner::new(tpl, 20.0, 0.0, true);
+
+        let true_offset = 1.1;
+        let mut updates = Vec::new();
+        for step in 0..1200 {
+            let media_t = 58.0 + step as f64 * 0.02; // 58..82s
+            let vp = synth_vocal_prob_from_intervals(media_t + true_offset, &intervals);
+            if let Some(upd) = aligner.push_frame(VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: vp,
+                vocal_energy: vp,
+                onset_flux: 0.0,
+            }) {
+                assert!(
+                    upd.offset_sec.abs() <= 4.0,
+                    "Mid-song mode MUST NEVER jump beyond +-4.0s, got {:.2}s",
+                    upd.offset_sec
+                );
+                updates.push(upd);
+            }
+        }
+        let last = updates.last().expect("Expected mid-song refinement update");
+        assert!(
+            (last.offset_sec - true_offset).abs() <= 0.25,
+            "Expected mid-song refinement near +{true_offset:.2}s, got {:.3}s",
+            last.offset_sec
+        );
+    }
+
+    #[test]
+    fn test_live_aligner_seek_flushes_buffer_and_hysteresis_blocks_micro_jitter() {
+        let intervals = vec![
+            (5.0, 8.0),
+            (9.5, 13.0),
+            (15.2, 18.0),
+            (20.5, 24.0),
+            (26.0, 29.0),
+            (72.0, 75.5),
+            (77.2, 81.0),
+            (83.5, 87.0),
+            (89.0, 93.0),
+        ];
+        let lines = make_synthetic_lines(&intervals);
+        let tpl = VocalMaskTemplate::from_lines(&lines, 110.0);
+        let mut aligner = LiveDspAligner::new(tpl, 5.0, 0.0, true);
+
+        // Feed 0..30s with tiny 0.10s drift (< 0.18s hysteresis) -> must never shift offset
+        for step in 0..1500 {
+            let media_t = step as f64 * 0.02;
+            let vp = synth_vocal_prob_from_intervals(media_t + 0.10, &intervals);
+            if let Some(upd) = aligner.push_frame(VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: vp,
+                vocal_energy: vp,
+                onset_flux: 0.0,
+            }) {
+                assert_ne!(
+                    upd.kind,
+                    DspLockKind::MidRefinement,
+                    "0.10s drift below 0.18s hysteresis must not emit MidRefinement (got {:?})",
+                    upd
+                );
+            }
+        }
+
+        // Abrupt forward seek 30.0 -> 71.0 must flush history cleanly without bogus jump
+        let mut after_seek_updates = Vec::new();
+        for step in 0..1100 {
+            let media_t = 71.0 + step as f64 * 0.02;
+            let vp = synth_vocal_prob_from_intervals(media_t, &intervals);
+            if let Some(upd) = aligner.push_frame(VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: vp,
+                vocal_energy: vp,
+                onset_flux: 0.0,
+            }) {
+                assert!(upd.offset_sec.abs() <= 0.25);
+                after_seek_updates.push(upd);
+            }
+        }
+        let _ = after_seek_updates;
+    }
+
+    #[test]
+    fn test_live_aligner_warm_starts_persisted_dsp_offset_in_mid_mode() {
+        let intervals = vec![
+            (4.0, 7.2),
+            (8.8, 12.0),
+            (14.0, 17.5),
+            (21.0, 24.8),
+            (26.2, 29.5),
+        ];
+        let lines = make_synthetic_lines(&intervals);
+        let tpl = VocalMaskTemplate::from_lines(&lines, 70.0);
+        // Play #2 warm-start with persisted AudioDsp offset = -12.0s in mid mode
+        let mut aligner = LiveDspAligner::new(tpl, 4.0, -12.0, true);
+
+        for step in 0..2100 {
+            let media_t = step as f64 * 0.02; // 0..42s
+            let vp = synth_vocal_prob_from_intervals(media_t - 12.0, &intervals);
+            if let Some(upd) = aligner.push_frame(VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: vp,
+                vocal_energy: vp,
+                onset_flux: 0.0,
+            }) {
+                assert_ne!(upd.kind, DspLockKind::IntroLock);
+                assert!(
+                    (upd.offset_sec - (-12.0)).abs() <= 4.0,
+                    "Warm-started persisted offset must stay bounded within +-4s of -12.0s, got {:.2}s",
+                    upd.offset_sec
+                );
+            }
         }
     }
 }
