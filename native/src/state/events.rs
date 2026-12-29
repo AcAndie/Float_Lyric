@@ -9,16 +9,33 @@ impl AppState {
             self.show_toast(notice);
         }
 
-        // 0.1. Drain Audio DSP events from `fl-audio` (strictly guard by `track_gen`, never wake pacer while hidden/paused)
+        // 0.1. Drain Audio DSP events from `fl-audio` (strictly guard by `track_gen` & active state; never wake pacer while hidden/paused)
         while let Ok(ev) = self.dsp_rx.try_recv() {
+            let has_active = !self.dsp_active_session_key.is_empty();
             match ev {
-                DspSyncEvent::StateChanged(next_st) => {
-                    self.dsp_capture_state = next_st;
-                    self.update_dsp_status_badge();
+                DspSyncEvent::StateChanged { track_gen, state } => {
+                    if state == AudioCaptureState::Idle {
+                        if !has_active || track_gen == self.dsp_track_gen {
+                            self.dsp_capture_state = AudioCaptureState::Idle;
+                            self.update_dsp_status_badge();
+                        }
+                    } else if should_accept_dsp_event(
+                        self.cfg.auto_sync_with_audio,
+                        has_active,
+                        self.dsp_track_gen,
+                        track_gen,
+                    ) {
+                        self.dsp_capture_state = state;
+                        self.update_dsp_status_badge();
+                    }
                 }
                 DspSyncEvent::LockUpdated { track_gen, update } => {
-                    if track_gen != self.dsp_track_gen
-                        || self.has_manual_override
+                    if !should_accept_dsp_event(
+                        self.cfg.auto_sync_with_audio,
+                        has_active,
+                        self.dsp_track_gen,
+                        track_gen,
+                    ) || self.has_manual_override
                         || self.current_time_map.is_user_customized()
                         || self.current_time_map.effective_auto_sync_source()
                             == AutoSyncSource::YoutubeCc
@@ -38,11 +55,12 @@ impl AppState {
                     } else {
                         self.dsp_visual_offset_bias_sec = 0.0;
                     }
-                    self.current_time_map.offset_ms = new_off_ms;
-                    self.current_time_map
-                        .set_auto_synced(AutoSyncSource::AudioDsp);
+                    apply_dsp_offset_preserving_session_drops(
+                        &mut self.current_time_map,
+                        &mut self.dsp_session_time_map,
+                        new_off_ms,
+                    );
                     self.current_offset_ms = new_off_ms;
-                    self.dsp_session_time_map = None;
                     self.dsp_pause_hold_sec = None;
                     self.dsp_last_lock_kind = Some(update.kind);
                     self.persist_current_time_map();
@@ -53,7 +71,13 @@ impl AppState {
                     ));
                 }
                 DspSyncEvent::PauseGate { track_gen, event } => {
-                    if track_gen != self.dsp_track_gen || self.active_candidate_is_plain() {
+                    if !should_accept_dsp_event(
+                        self.cfg.auto_sync_with_audio,
+                        has_active,
+                        self.dsp_track_gen,
+                        track_gen,
+                    ) || self.active_candidate_is_plain()
+                    {
                         continue;
                     }
                     match event {
@@ -77,7 +101,13 @@ impl AppState {
                     track_gen,
                     lyric_sec,
                 } => {
-                    if track_gen == self.dsp_track_gen && self.active_candidate_is_plain() {
+                    if should_accept_dsp_event(
+                        self.cfg.auto_sync_with_audio,
+                        has_active,
+                        self.dsp_track_gen,
+                        track_gen,
+                    ) && self.active_candidate_is_plain()
+                    {
                         self.dsp_plain_pos = Some(lyric_sec);
                     }
                 }
@@ -265,7 +295,8 @@ impl AppState {
                             {
                                 self.current_time_map.lyric_rate =
                                     LyricTimeMap::sanitize_lyric_rate(auto_rate);
-                                self.current_time_map.auto_synced = true;
+                                self.current_time_map
+                                    .set_auto_synced(AutoSyncSource::CrossProvider);
                                 self.persist_current_time_map();
                                 self.show_toast(format!(
                                     "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",

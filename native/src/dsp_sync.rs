@@ -968,6 +968,16 @@ impl VocalPauseGate {
         self.suppressed_until_vocal = false;
     }
 
+    pub fn reset_returning_release(&mut self) -> Option<PauseGateEvent> {
+        let was_holding = self.active_hold.is_some();
+        self.reset();
+        if was_holding {
+            Some(PauseGateEvent::Release { drop_anchor: None })
+        } else {
+            None
+        }
+    }
+
     pub fn active_hold_lyric_sec(&self) -> Option<f64> {
         self.active_hold.map(|h| h.lyric_sec)
     }
@@ -985,16 +995,24 @@ impl VocalPauseGate {
         let dt = match self.prev_media_t {
             Some(prev) => {
                 let d = frame.media_t - prev;
-                if !(0.0..=0.60).contains(&d) {
-                    self.reset();
+                if (-0.10..0.0).contains(&d) {
+                    // Minor clock-sync jitter: keep hold & accumulators intact without jumping backward
+                    self.prev_media_t = Some(prev);
                     TEMPLATE_BIN_SEC
+                } else if !(0.0..=0.60).contains(&d) {
+                    let release = self.reset_returning_release();
+                    self.prev_media_t = Some(frame.media_t);
+                    return release;
                 } else {
+                    self.prev_media_t = Some(frame.media_t);
                     d.max(0.005)
                 }
             }
-            None => TEMPLATE_BIN_SEC,
+            None => {
+                self.prev_media_t = Some(frame.media_t);
+                TEMPLATE_BIN_SEC
+            }
         };
-        self.prev_media_t = Some(frame.media_t);
 
         // Digital silence / mute bypass: never hold or emit an anchor when player is muted!
         if !frame.is_audible_audio {
@@ -1813,5 +1831,66 @@ mod tests {
         // 5. Seek to 90s / 180s re-anchors proportionally near 50% of 150s span (= 75s)
         pacer.reset_for_seek(90.0);
         assert!((pacer.current_pos() - 75.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_pause_gate_tolerates_minor_jitter_and_emits_release_on_seek() {
+        let mut gate = VocalPauseGate::new();
+        // Engage audible hold at t = 12.8s
+        let mut engaged = false;
+        for s in 500..660 {
+            let t = s as f64 * 0.02;
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.08,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            };
+            if matches!(gate.update(f, t, true, Some(13.0)), Some(PauseGateEvent::HoldAt { .. })) {
+                engaged = true;
+            }
+        }
+        assert!(engaged);
+        assert!(gate.active_hold_lyric_sec().is_some());
+
+        // Minor -40ms backward clock jitter from periodic sync_clock MUST NOT silently drop active_hold!
+        let jitter_ev = gate.update(
+            VocalFrame {
+                media_t: 13.14,
+                is_audible_audio: true,
+                vocal_prob: 0.08,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            },
+            13.14,
+            true,
+            Some(13.0),
+        );
+        assert!(jitter_ev.is_none());
+        assert!(
+            gate.active_hold_lyric_sec().is_some(),
+            "Small clock jitter must NOT drop active_hold"
+        );
+
+        // Genuine +5.0s seek discontinuity MUST emit explicit Release { drop_anchor: None }!
+        let seek_ev = gate.update(
+            VocalFrame {
+                media_t: 18.50,
+                is_audible_audio: true,
+                vocal_prob: 0.08,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            },
+            18.50,
+            true,
+            Some(20.0),
+        );
+        assert_eq!(
+            seek_ev,
+            Some(PauseGateEvent::Release { drop_anchor: None }),
+            "Discontinuity reset while holding must emit explicit Release"
+        );
+        assert!(gate.active_hold_lyric_sec().is_none());
     }
 }

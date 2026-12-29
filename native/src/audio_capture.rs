@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use crate::clock::LyricTimeMap;
 use crate::dsp_sync::{
     DspLockUpdate, LiveDspAligner, PauseGateEvent, PlainVocalPacer, VocalFrame, VocalFrontEnd,
     VocalMaskTemplate, VocalPauseGate,
@@ -46,6 +47,7 @@ use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 
@@ -66,7 +68,10 @@ pub enum AudioCaptureState {
 
 #[derive(Debug, Clone)]
 pub enum DspSyncEvent {
-    StateChanged(AudioCaptureState),
+    StateChanged {
+        track_gen: u64,
+        state: AudioCaptureState,
+    },
     LockUpdated {
         track_gen: u64,
         update: DspLockUpdate,
@@ -135,6 +140,31 @@ pub fn load_vocal_energy(slot: &AtomicU32) -> f32 {
 
 pub(crate) fn build_supports_process_loopback(build_number: u32) -> bool {
     build_number >= MIN_PROCESS_LOOPBACK_BUILD
+}
+
+pub(crate) fn should_zero_stale_energy(elapsed_ms: u64) -> bool {
+    elapsed_ms >= 300
+}
+
+pub(crate) fn scaled_hop_dt_sec(playback_rate: f64) -> f64 {
+    let rate = if playback_rate.is_finite() && playback_rate > 0.05 {
+        playback_rate.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    0.02 * rate
+}
+
+fn is_known_browser_smtc_id(smtc_app_id: &str) -> bool {
+    let tok = normalize_app_token(smtc_app_id);
+    if !tok.is_empty() && is_known_browser_exe(&format!("{tok}.exe")) {
+        return true;
+    }
+    let friendly = friendly_app_label(smtc_app_id).to_ascii_lowercase();
+    matches!(
+        friendly.as_str(),
+        "google chrome" | "microsoft edge" | "brave" | "opera" | "vivaldi" | "firefox"
+    )
 }
 
 fn is_known_browser_exe(exe_lower: &str) -> bool {
@@ -208,6 +238,28 @@ pub(crate) fn select_target_session_pid(
     ext_driving: bool,
 ) -> Option<(u32, String)> {
     let target = smtc_app_id.trim();
+
+    if ext_driving {
+        // Extension drives browser playback: prefer `smtc_app_id` ONLY if it names a known browser
+        // (never capture a stale paused/background Spotify session while YouTube is playing!).
+        if !target.is_empty() && is_known_browser_smtc_id(target) {
+            if let Some(c) = sessions
+                .iter()
+                .find(|c| c.pid != 0 && c.is_active && session_matches_smtc_app(c, target))
+            {
+                return Some((c.pid, c.exe_name.clone()));
+            }
+        }
+        // Otherwise match ONLY an active known browser session
+        if let Some(c) = sessions
+            .iter()
+            .find(|c| c.pid != 0 && c.is_active && is_known_browser_exe(&c.exe_name.to_ascii_lowercase()))
+        {
+            return Some((c.pid, c.exe_name.clone()));
+        }
+        return None;
+    }
+
     if !target.is_empty() {
         // Prefer Active exact match first
         if let Some(c) = sessions
@@ -220,16 +272,6 @@ pub(crate) fn select_target_session_pid(
         if let Some(c) = sessions
             .iter()
             .find(|c| c.pid != 0 && session_matches_smtc_app(c, target))
-        {
-            return Some((c.pid, c.exe_name.clone()));
-        }
-    }
-
-    if ext_driving {
-        // Extension-driven playback (YouTube / YTM / SoundCloud in browser): match ONLY an active browser!
-        if let Some(c) = sessions
-            .iter()
-            .find(|c| c.pid != 0 && c.is_active && is_known_browser_exe(&c.exe_name.to_ascii_lowercase()))
         {
             return Some((c.pid, c.exe_name.clone()));
         }
@@ -385,12 +427,69 @@ const _: () = assert!(
     std::mem::size_of::<RawBlobPropVariant>() == std::mem::size_of::<PROPVARIANT>()
 );
 
+/// Heap-pinned activation parameter bundle held by `ActivationHandler` (via COM refcount) so
+/// `ActivateAudioInterfaceAsync` never touches freed stack memory even if waiting times out!
+pub(crate) struct PinnedLoopbackActivation {
+    // Field order matters: `raw_pv` drops before `params` (and `RawBlobPropVariant` has no Drop).
+    raw_pv: Box<RawBlobPropVariant>,
+    params: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
+}
+
+// Safe because after construction both heap boxes are read-only and stay alive together until
+// Windows releases the `ActivationHandler` COM object.
+unsafe impl Send for PinnedLoopbackActivation {}
+unsafe impl Sync for PinnedLoopbackActivation {}
+
+impl PinnedLoopbackActivation {
+    pub(crate) fn new(pid: u32) -> Self {
+        let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        });
+        let p_blob_data = (&mut *params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>();
+        let raw_pv = Box::new(RawBlobPropVariant {
+            vt: VT_BLOB.0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            blob: RawBlob {
+                cb_size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                p_blob_data,
+            },
+        });
+        Self { raw_pv, params }
+    }
+
+    pub(crate) fn propvariant_ptr(&self) -> *const PROPVARIANT {
+        (&*self.raw_pv as *const RawBlobPropVariant).cast::<PROPVARIANT>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn params_ptr(&self) -> *const AUDIOCLIENT_ACTIVATION_PARAMS {
+        &*self.params as *const AUDIOCLIENT_ACTIVATION_PARAMS
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
 struct ActivationHandler {
     tx: Mutex<Option<mpsc::SyncSender<()>>>,
+    _pinned_params: Arc<PinnedLoopbackActivation>,
 }
 
 impl IAgileObject_Impl for ActivationHandler_Impl {}
+
+fn open_process_sync_handle(pid: u32) -> Option<OwnedHandle> {
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok()?;
+    Some(OwnedHandle(h))
+}
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     fn ActivateCompleted(
@@ -578,6 +677,8 @@ struct ActiveCapture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     cap_event: OwnedHandle,
+    proc_handle: Option<OwnedHandle>,
+    last_packet_at: Instant,
     pid: u32,
     app_label: String,
 }
@@ -592,31 +693,13 @@ impl Drop for ActiveCapture {
 
 fn open_process_loopback_capture(pid: u32, app_label: String) -> Result<ActiveCapture, String> {
     unsafe {
-        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
-            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                    TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                },
-            },
-        };
-
-        let raw_pv = RawBlobPropVariant {
-            vt: VT_BLOB.0,
-            reserved1: 0,
-            reserved2: 0,
-            reserved3: 0,
-            blob: RawBlob {
-                cb_size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                p_blob_data: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>(),
-            },
-        };
-        let pv_ptr = (&raw_pv as *const RawBlobPropVariant).cast::<PROPVARIANT>();
+        let pinned = Arc::new(PinnedLoopbackActivation::new(pid));
+        let pv_ptr = pinned.propvariant_ptr();
 
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
             tx: Mutex::new(Some(tx)),
+            _pinned_params: pinned.clone(),
         }
         .into();
 
@@ -684,6 +767,8 @@ fn open_process_loopback_capture(pid: u32, app_label: String) -> Result<ActiveCa
             client,
             capture,
             cap_event,
+            proc_handle: open_process_sync_handle(pid),
+            last_packet_at: Instant::now(),
             pid,
             app_label,
         })
@@ -696,6 +781,7 @@ struct ActiveDspRuntime {
     aligner: Option<LiveDspAligner>,
     pause_gate: VocalPauseGate,
     plain_pacer: Option<PlainVocalPacer>,
+    session_time_map: LyricTimeMap,
     active_offset_sec: f64,
     clock_anchor_sec: f64,
     clock_anchor_instant: Instant,
@@ -747,10 +833,17 @@ impl ActiveDspRuntime {
             (Some(aln), None)
         };
 
+        let mut session_time_map = LyricTimeMap {
+            offset_ms: (initial_offset_sec * 1000.0).round() as i32,
+            ..Default::default()
+        };
+        session_time_map.auto_synced = true;
+
         Self {
             clock_anchor_sec: session.media_anchor_sec.max(0.0),
             clock_anchor_instant: now,
             playback_rate,
+            session_time_map,
             active_offset_sec: initial_offset_sec,
             session,
             frontend: VocalFrontEnd::new(CAPTURE_SAMPLE_RATE),
@@ -773,24 +866,40 @@ impl ActiveDspRuntime {
         }
     }
 
-    fn sync_clock(&mut self, media_t: f64, playback_rate: f64, is_seek: bool) {
+    fn sync_clock(
+        &mut self,
+        media_t: f64,
+        playback_rate: f64,
+        is_seek: bool,
+        event_tx: &WakeSender<DspSyncEvent>,
+    ) {
         if !media_t.is_finite() || media_t < 0.0 {
             return;
         }
         let est = self.current_media_t();
-        self.clock_anchor_sec = media_t;
-        self.clock_anchor_instant = Instant::now();
         if playback_rate.is_finite() && playback_rate > 0.05 {
             self.playback_rate = playback_rate.clamp(0.25, 4.0);
         }
-        if is_seek || (media_t - est).abs() > 0.75 {
+        let large_jump = is_seek || (media_t - est).abs() > 0.75;
+        if large_jump {
+            self.clock_anchor_sec = media_t;
+            self.clock_anchor_instant = Instant::now();
             if let Some(ref mut aln) = self.aligner {
                 aln.reset_for_seek(self.active_offset_sec, media_t);
             }
-            self.pause_gate.reset();
+            if let Some(ev) = self.pause_gate.reset_returning_release() {
+                let _ = event_tx.send(DspSyncEvent::PauseGate {
+                    track_gen: self.session.track_gen,
+                    event: ev,
+                });
+            }
             if let Some(ref mut pacer) = self.plain_pacer {
                 pacer.reset_for_seek(media_t);
             }
+        } else {
+            // Keep local media_t monotonic on minor periodic heartbeat syncs (never rewind <100ms jitter)
+            self.clock_anchor_sec = media_t.max(est);
+            self.clock_anchor_instant = Instant::now();
         }
     }
 
@@ -811,9 +920,10 @@ impl ActiveDspRuntime {
         }
 
         let track_gen = self.session.track_gen;
+        let hop_dt = scaled_hop_dt_sec(self.playback_rate);
         for &frame in &self.frames_scratch {
             if let Some(ref mut pacer) = self.plain_pacer {
-                let pos = pacer.update(frame, 0.02);
+                let pos = pacer.update(frame, hop_dt);
                 let now = Instant::now();
                 if now.duration_since(self.last_plain_emit) >= Duration::from_millis(100) {
                     self.last_plain_emit = now;
@@ -825,10 +935,11 @@ impl ActiveDspRuntime {
             } else if let Some(ref mut aln) = self.aligner {
                 if let Some(update) = aln.push_frame(frame) {
                     self.active_offset_sec = update.offset_sec;
+                    self.session_time_map.offset_ms = (update.offset_sec * 1000.0).round() as i32;
                     let _ = event_tx.send(DspSyncEvent::LockUpdated { track_gen, update });
                 }
 
-                let mapped_lyric_t = (frame.media_t + self.active_offset_sec).max(0.0);
+                let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
                 let lyric_expects = aln.template().expects_vocal_at(mapped_lyric_t);
                 let next_idx = self
                     .session
@@ -840,6 +951,14 @@ impl ActiveDspRuntime {
                     self.pause_gate
                         .update(frame, mapped_lyric_t, lyric_expects, next_start)
                 {
+                    if let PauseGateEvent::Release {
+                        drop_anchor: Some((ds, de, hl)),
+                    } = ev
+                    {
+                        self.session_time_map.add_session_drop_anchor_pair(ds, de, hl);
+                        self.active_offset_sec = hl - de;
+                        aln.reset_for_seek(self.active_offset_sec, de);
+                    }
                     let _ = event_tx.send(DspSyncEvent::PauseGate {
                         track_gen,
                         event: ev,
@@ -851,17 +970,20 @@ impl ActiveDspRuntime {
 }
 
 fn drain_capture_packets(
-    cap: &ActiveCapture,
+    cap: &mut ActiveCapture,
     rt: &mut ActiveDspRuntime,
     energy_slot: &AtomicU32,
     event_tx: &WakeSender<DspSyncEvent>,
-) -> Result<(), windows::core::Error> {
+) -> Result<bool, windows::core::Error> {
+    let mut got_any = false;
     unsafe {
         loop {
             let pkt_frames = cap.capture.GetNextPacketSize()?;
             if pkt_frames == 0 {
                 break;
             }
+            got_any = true;
+            cap.last_packet_at = Instant::now();
             let mut data_ptr = std::ptr::null_mut();
             let mut num_frames = 0u32;
             let mut flags = 0u32;
@@ -886,17 +1008,21 @@ fn drain_capture_packets(
             cap.capture.ReleaseBuffer(num_frames)?;
         }
     }
-    Ok(())
+    Ok(got_any)
 }
 
 fn emit_state(
     last_state: &mut AudioCaptureState,
+    track_gen: u64,
     next: AudioCaptureState,
     event_tx: &WakeSender<DspSyncEvent>,
 ) {
     if *last_state != next {
         *last_state = next.clone();
-        let _ = event_tx.send(DspSyncEvent::StateChanged(next));
+        let _ = event_tx.send(DspSyncEvent::StateChanged {
+            track_gen,
+            state: next,
+        });
     }
 }
 
@@ -929,7 +1055,7 @@ fn audio_worker_main(
                     active_cap = None;
                     runtime = None;
                     store_vocal_energy(&energy_slot, 0.0);
-                    emit_state(&mut last_state, AudioCaptureState::Idle, &event_tx);
+                    emit_state(&mut last_state, 0, AudioCaptureState::Idle, &event_tx);
                 }
                 CaptureCmd::Resume => {
                     active_cap = None;
@@ -944,10 +1070,19 @@ fn audio_worker_main(
                             r.session.smtc_app_id.eq_ignore_ascii_case(&sess.smtc_app_id)
                                 && r.session.ext_driving == sess.ext_driving
                         });
+                    let new_gen = sess.track_gen;
                     runtime = Some(ActiveDspRuntime::new(*sess));
                     if !same_target {
                         active_cap = None;
                         need_reattach = true;
+                    } else if let Some(ref cap) = active_cap {
+                        // Notify UI with new track_gen so reused player sessions refresh status badge cleanly
+                        let _ = event_tx.send(DspSyncEvent::StateChanged {
+                            track_gen: new_gen,
+                            state: AudioCaptureState::Listening {
+                                app_label: cap.app_label.clone(),
+                            },
+                        });
                     }
                 }
                 CaptureCmd::SyncClock {
@@ -958,7 +1093,7 @@ fn audio_worker_main(
                 } => {
                     if let Some(ref mut rt) = runtime {
                         if rt.session.track_gen == track_gen {
-                            rt.sync_clock(media_t, playback_rate, is_seek);
+                            rt.sync_clock(media_t, playback_rate, is_seek, &event_tx);
                         }
                     }
                 }
@@ -979,11 +1114,14 @@ fn audio_worker_main(
             continue;
         };
 
+        let cur_gen = rt.session.track_gen;
+
         if !os_supported {
             active_cap = None;
             store_vocal_energy(&energy_slot, 0.0);
             emit_state(
                 &mut last_state,
+                cur_gen,
                 AudioCaptureState::StandbyUnsupportedOs,
                 &event_tx,
             );
@@ -1004,6 +1142,7 @@ fn audio_worker_main(
                         ));
                         emit_state(
                             &mut last_state,
+                            cur_gen,
                             AudioCaptureState::Listening {
                                 app_label: cap.app_label.clone(),
                             },
@@ -1018,6 +1157,7 @@ fn audio_worker_main(
                         store_vocal_energy(&energy_slot, 0.0);
                         emit_state(
                             &mut last_state,
+                            cur_gen,
                             AudioCaptureState::StandbyNoTarget,
                             &event_tx,
                         );
@@ -1027,6 +1167,7 @@ fn audio_worker_main(
                     store_vocal_energy(&energy_slot, 0.0);
                     emit_state(
                         &mut last_state,
+                        cur_gen,
                         AudioCaptureState::StandbyNoTarget,
                         &event_tx,
                     );
@@ -1034,7 +1175,7 @@ fn audio_worker_main(
             }
         }
 
-        let Some(ref cap) = active_cap else {
+        let Some(ref mut cap) = active_cap else {
             // 0% CPU standby wait; retry target PID resolution every 5s or immediately on next command
             unsafe {
                 let _ = WaitForSingleObject(ctrl.wake.raw(), RETRY_STANDBY_MS);
@@ -1042,29 +1183,62 @@ fn audio_worker_main(
             continue;
         };
 
-        let handles = [ctrl.wake.raw(), cap.cap_event.raw()];
-        let wait_res = unsafe { WaitForMultipleObjects(&handles, false, 250) };
+        let wait_res = if let Some(ref ph) = cap.proc_handle {
+            let handles = [ctrl.wake.raw(), cap.cap_event.raw(), ph.raw()];
+            unsafe { WaitForMultipleObjects(&handles, false, 250) }
+        } else {
+            let handles = [ctrl.wake.raw(), cap.cap_event.raw()];
+            unsafe { WaitForMultipleObjects(&handles, false, 250) }
+        };
+
         if wait_res == WAIT_OBJECT_0 {
             // Control command arrived; handle immediately at top of loop
             continue;
         }
+        if cap.proc_handle.is_some() && wait_res.0 == WAIT_OBJECT_0.0 + 2 {
+            logger::log_info(&format!(
+                "Audio DSP target process exited: {} (PID={}); detaching cleanly",
+                cap.app_label, cap.pid
+            ));
+            active_cap = None;
+            store_vocal_energy(&energy_slot, 0.0);
+            emit_state(
+                &mut last_state,
+                cur_gen,
+                AudioCaptureState::StandbyNoTarget,
+                &event_tx,
+            );
+            continue;
+        }
         if wait_res.0 == WAIT_OBJECT_0.0 + 1 || wait_res == WAIT_TIMEOUT {
-            if let Err(err) = drain_capture_packets(cap, rt, &energy_slot, &event_tx) {
-                if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                    logger::log_info("Audio DSP capture device invalidated; detaching to re-resolve");
-                } else {
-                    logger::log_warn(&format!(
-                        "Audio DSP capture error on {} (PID={}): {err}",
-                        cap.app_label, cap.pid
-                    ));
+            match drain_capture_packets(cap, rt, &energy_slot, &event_tx) {
+                Ok(got_any) => {
+                    if !got_any
+                        && should_zero_stale_energy(cap.last_packet_at.elapsed().as_millis() as u64)
+                    {
+                        store_vocal_energy(&energy_slot, 0.0);
+                    }
                 }
-                active_cap = None;
-                store_vocal_energy(&energy_slot, 0.0);
-                emit_state(
-                    &mut last_state,
-                    AudioCaptureState::StandbyNoTarget,
-                    &event_tx,
-                );
+                Err(err) => {
+                    if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                        logger::log_info(
+                            "Audio DSP capture device invalidated; detaching to re-resolve",
+                        );
+                    } else {
+                        logger::log_warn(&format!(
+                            "Audio DSP capture error on {} (PID={}): {err}",
+                            cap.app_label, cap.pid
+                        ));
+                    }
+                    active_cap = None;
+                    store_vocal_energy(&energy_slot, 0.0);
+                    emit_state(
+                        &mut last_state,
+                        cur_gen,
+                        AudioCaptureState::StandbyNoTarget,
+                        &event_tx,
+                    );
+                }
             }
         }
     }
@@ -1153,5 +1327,73 @@ mod tests {
         assert_eq!(load_vocal_energy(&slot), 0.0);
         store_vocal_energy(&slot, f32::NAN);
         assert_eq!(load_vocal_energy(&slot), 0.0);
+    }
+
+    #[test]
+    fn test_ext_driving_ignores_stale_non_browser_smtc_app() {
+        let sessions = vec![
+            AudioSessionCandidate {
+                pid: 101,
+                exe_name: "Spotify.exe".to_string(),
+                aumid: None,
+                is_active: false,
+            },
+            AudioSessionCandidate {
+                pid: 102,
+                exe_name: "Spotify.exe".to_string(),
+                aumid: None,
+                is_active: true,
+            },
+            AudioSessionCandidate {
+                pid: 404,
+                exe_name: "chrome.exe".to_string(),
+                aumid: None,
+                is_active: true,
+            },
+            AudioSessionCandidate {
+                pid: 505,
+                exe_name: "msedge.exe".to_string(),
+                aumid: None,
+                is_active: true,
+            },
+        ];
+
+        // Extension driving YouTube while stale SMTC still reports Spotify.exe -> MUST pick browser, NOT Spotify!
+        let picked = select_target_session_pid(&sessions, "Spotify.exe", true);
+        assert_eq!(picked.map(|(pid, _)| pid), Some(404));
+
+        // Extension driving YouTube when SMTC names a specific browser -> prefer that browser!
+        let picked_edge = select_target_session_pid(&sessions, "msedge.exe", true);
+        assert_eq!(picked_edge.map(|(pid, _)| pid), Some(505));
+    }
+
+    #[test]
+    fn test_activation_params_pinned_on_heap_inside_handler() {
+        let pinned = PinnedLoopbackActivation::new(4242);
+        let ptr_before = pinned.params_ptr();
+        let moved = pinned;
+        assert_eq!(
+            moved.params_ptr(),
+            ptr_before,
+            "Heap-allocated activation params must keep stable address across moves"
+        );
+        unsafe {
+            assert_eq!((*moved.params_ptr()).Anonymous.ProcessLoopbackParams.TargetProcessId, 4242);
+        }
+    }
+
+    #[test]
+    fn test_process_exit_handle_and_stale_energy_zeroing() {
+        assert!(open_process_sync_handle(0).is_none());
+        assert!(open_process_sync_handle(std::process::id()).is_some());
+        assert!(!should_zero_stale_energy(100));
+        assert!(should_zero_stale_energy(300));
+    }
+
+    #[test]
+    fn test_plain_pacer_dt_scales_with_playback_rate() {
+        assert!((scaled_hop_dt_sec(1.5) - 0.03).abs() < 1e-6);
+        assert!((scaled_hop_dt_sec(0.75) - 0.015).abs() < 1e-6);
+        assert!((scaled_hop_dt_sec(f64::NAN) - 0.02).abs() < 1e-6);
     }
 }

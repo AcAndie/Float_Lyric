@@ -727,6 +727,7 @@ pub struct AppState {
     pub dsp_visual_offset_bias_sec: f64,
     pub dsp_last_lock_kind: Option<DspLockKind>,
     pub dsp_last_clock_sync: Instant,
+    pub plain_upgraded_by_cc: bool,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
     pub diag_rx: UnboundedReceiver<tokio::sync::oneshot::Sender<DiagnosticsResponse>>,
@@ -858,6 +859,7 @@ impl AppState {
         self.candidate_pool.clear();
         self.candidate_cc_scores.clear();
         self.active_candidate_idx = 0;
+        self.plain_upgraded_by_cc = false;
         self.reset_audio_dsp_session();
         self.user_picked_candidate = false;
         self.pending_provider_sync_hint = None;
@@ -1030,13 +1032,19 @@ impl AppState {
     }
 
     pub(crate) fn active_candidate_is_plain(&self) -> bool {
-        self.candidate_pool
+        let cand_is_plain = self
+            .candidate_pool
             .get(self.active_candidate_idx)
-            .is_some_and(|c| c.is_plain)
-            && self.current_time_map.effective_auto_sync_source() != AutoSyncSource::YoutubeCc
+            .is_some_and(|c| c.is_plain);
+        is_effective_plain(
+            cand_is_plain,
+            self.plain_upgraded_by_cc,
+            self.current_time_map.effective_auto_sync_source(),
+        )
     }
 
     pub fn reset_audio_dsp_session(&mut self) {
+        self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
         self.dsp_session_time_map = None;
         self.dsp_pause_hold_sec = None;
         self.dsp_plain_pos = None;
@@ -1080,7 +1088,7 @@ impl AppState {
     }
 
     pub(crate) fn update_dsp_status_badge(&mut self) {
-        if !self.sync_status_badge.is_empty() && !self.sync_status_badge.starts_with("🎧 DSP:") {
+        if !dsp_can_own_status_badge(&self.sync_status_badge) {
             return;
         }
         if self.active_candidate_is_plain()
@@ -1137,11 +1145,15 @@ impl AppState {
                 }
                 if !self.dsp_active_session_key.is_empty()
                     || self.dsp_capture_state != AudioCaptureState::Idle
+                    || self.dsp_plain_pos.is_some()
+                    || self.dsp_pause_hold_sec.is_some()
                 {
+                    self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
                     self.dsp_capture_state = AudioCaptureState::Idle;
                     self.dsp_active_session_key.clear();
                     self.dsp_pause_hold_sec = None;
+                    self.dsp_plain_pos = None;
                     if self.sync_status_badge.starts_with("🎧 DSP:") {
                         self.sync_status_badge.clear();
                     }
@@ -1151,6 +1163,7 @@ impl AppState {
                 if !self.dsp_active_session_key.is_empty()
                     || self.dsp_capture_state != AudioCaptureState::Idle
                 {
+                    self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
                     self.dsp_capture_state = AudioCaptureState::Idle;
                     self.dsp_active_session_key.clear();
@@ -1196,6 +1209,7 @@ impl AppState {
                         lines: self.lines.clone(),
                     };
                     self.audio_ctrl.start_session(sess);
+                    self.update_dsp_status_badge();
                 }
             }
         }
@@ -1300,6 +1314,7 @@ impl AppState {
             return;
         }
         self.current_time_map.set_lyric_rate(next);
+        self.reset_audio_dsp_session();
         self.persist_current_time_map();
         if !silent {
             self.show_toast(format!("Nhịp lời (Remix / Speed Up): {:.2}x", next));
@@ -1319,6 +1334,7 @@ impl AppState {
             .current_time_map
             .add_or_update_anchor(media_sec, lyric_sec);
         self.current_offset_ms = self.current_time_map.offset_ms;
+        self.reset_audio_dsp_session();
         self.persist_current_time_map();
         let count = self.current_time_map.anchors.len();
         if let Some(r) = solved_rate {
@@ -1939,6 +1955,7 @@ impl AppState {
                         ));
                         self.bubbles = synced.bubbles;
                         self.lines = synced.lines;
+                        self.plain_upgraded_by_cc = true;
                         self.renderer.clear_word_cache();
                         self.source_badge =
                             format_display_badge(&active_cand, self.has_manual_override, true);
@@ -2039,6 +2056,8 @@ impl AppState {
         }
         self.user_picked_candidate = true;
         if self.apply_online_candidate(idx, false) {
+            self.plain_upgraded_by_cc = false;
+            self.reset_audio_dsp_session();
             if !self.current_time_map.is_user_customized() {
                 self.current_time_map = LyricTimeMap::default();
                 self.current_offset_ms = 0;
@@ -2280,13 +2299,10 @@ impl AppState {
             );
         }
 
-        // Smoothly decay visual offset easing bias (~0.6s) so small DSP corrections never jerk backward
+        // Smoothly decay visual offset easing bias without ever rewinding lyric time backward!
         if self.dsp_visual_offset_bias_sec.abs() > 0.001 {
-            let decay = (1.0 - (dt as f64) * 5.0).clamp(0.0, 1.0);
-            self.dsp_visual_offset_bias_sec *= decay;
-            if self.dsp_visual_offset_bias_sec.abs() < 0.004 {
-                self.dsp_visual_offset_bias_sec = 0.0;
-            }
+            self.dsp_visual_offset_bias_sec =
+                advance_visual_offset_bias(self.dsp_visual_offset_bias_sec, dt as f64);
         }
 
         // Smooth auto-hide fade when paused or stopped (arms a 1-shot Win32 timer for the 1.8s
@@ -2573,6 +2589,64 @@ pub(crate) fn reset_time_map_if_source_matches(
     } else {
         false
     }
+}
+
+pub(crate) fn should_accept_dsp_event(
+    auto_sync_with_audio: bool,
+    has_active_session: bool,
+    current_gen: u64,
+    event_gen: u64,
+) -> bool {
+    auto_sync_with_audio && has_active_session && current_gen == event_gen
+}
+
+pub(crate) fn apply_dsp_offset_preserving_session_drops(
+    persisted: &mut LyricTimeMap,
+    session: &mut Option<LyricTimeMap>,
+    new_offset_ms: i32,
+) {
+    persisted.offset_ms = new_offset_ms;
+    persisted.set_auto_synced(AutoSyncSource::AudioDsp);
+    if let Some(ref mut sess) = session {
+        sess.offset_ms = new_offset_ms;
+        sess.set_auto_synced(AutoSyncSource::AudioDsp);
+    }
+}
+
+/// Decays visual offset easing bias cleanly toward `0.0`:
+/// - When `bias > 0.0` (from a negative offset update), clamps decay rate to `0.85 * dt` so
+///   `media_t + bias` stays strictly monotonic forward (`d(eff)/dt >= 0.15`, never rewinds!).
+/// - When `bias < 0.0` (catching forward), eases smoothly over ~0.6s.
+pub(crate) fn advance_visual_offset_bias(bias: f64, dt: f64) -> f64 {
+    if !bias.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        return 0.0;
+    }
+    let next = if bias > 0.0 {
+        (bias - dt * 0.85).max(0.0)
+    } else {
+        let decay = (1.0 - dt * 4.5).clamp(0.0, 1.0);
+        bias * decay
+    };
+    if next.abs() < 0.004 {
+        0.0
+    } else {
+        next
+    }
+}
+
+pub(crate) fn is_effective_plain(
+    cand_is_plain: bool,
+    plain_upgraded_by_cc: bool,
+    auto_sync_source: AutoSyncSource,
+) -> bool {
+    cand_is_plain && !plain_upgraded_by_cc && auto_sync_source != AutoSyncSource::YoutubeCc
+}
+
+pub(crate) fn dsp_can_own_status_badge(badge: &str) -> bool {
+    badge.is_empty()
+        || badge.starts_with("🎧 DSP:")
+        || badge.starts_with("Lời thuần")
+        || badge.starts_with("✓ Đồng thuận")
 }
 
 #[cfg(test)]
@@ -3139,5 +3213,83 @@ mod tests {
             crate::clock::AutoSyncSource::YoutubeCc
         ));
         assert!(cc_map.is_identity());
+    }
+
+    #[test]
+    fn test_dsp_event_guard_rejects_stale_gen_and_stopped_session() {
+        assert!(should_accept_dsp_event(true, true, 5, 5));
+        assert!(!should_accept_dsp_event(false, true, 5, 5));
+        assert!(!should_accept_dsp_event(true, false, 5, 5));
+        assert!(!should_accept_dsp_event(true, true, 6, 5));
+    }
+
+    #[test]
+    fn test_post_drop_mid_refinement_preserves_session_drop_anchors() {
+        let mut persisted = LyricTimeMap::default();
+        persisted.set_auto_synced(AutoSyncSource::AudioDsp);
+        let mut session = Some(persisted.clone());
+        session
+            .as_mut()
+            .unwrap()
+            .add_session_drop_anchor_pair(40.0, 50.0, 40.0);
+
+        apply_dsp_offset_preserving_session_drops(&mut persisted, &mut session, -500);
+        assert_eq!(persisted.offset_ms, -500);
+        assert!(persisted.anchors.is_empty(), "Persisted map must NEVER carry session drop anchors");
+        let sess = session.expect("Session map with DJ-drop anchors must be preserved");
+        assert_eq!(sess.offset_ms, -500);
+        assert_eq!(sess.anchors.len(), 2);
+    }
+
+    #[test]
+    fn test_visual_offset_easing_never_rewinds_on_negative_correction() {
+        // Negative offset update of -1.0s sets initial visual bias = +1.0s
+        let mut bias = 1.0f64;
+        let mut media_t = 20.0f64;
+        let dt = 1.0 / 60.0;
+        let mut prev_eff = media_t + bias;
+        for _ in 0..180 {
+            media_t += dt;
+            bias = advance_visual_offset_bias(bias, dt);
+            let eff = media_t + bias;
+            assert!(
+                eff >= prev_eff - 1e-6,
+                "Monotonic visual easing must NEVER rewind backward: prev={prev_eff:.4}, eff={eff:.4}"
+            );
+            prev_eff = eff;
+        }
+        assert!(bias.abs() < 0.01, "Bias should converge to 0, got {bias:.4}");
+    }
+
+    #[test]
+    fn test_plain_upgraded_by_cc_not_reclassified_on_cc_toggle_off() {
+        assert!(is_effective_plain(true, false, AutoSyncSource::None));
+        assert!(!is_effective_plain(true, true, AutoSyncSource::YoutubeCc));
+        // After toggling auto_sync_with_cc OFF, auto_sync_source resets to None,
+        // but CC-upgraded lines stay synced (NOT plain)!
+        assert!(!is_effective_plain(true, true, AutoSyncSource::None));
+    }
+
+    #[test]
+    fn test_heuristic_tempo_rate_source_allows_audio_dsp() {
+        let mut tm = LyricTimeMap {
+            lyric_rate: 1.25,
+            ..Default::default()
+        };
+        tm.set_auto_synced(AutoSyncSource::CrossProvider);
+        assert_eq!(tm.effective_auto_sync_source(), AutoSyncSource::CrossProvider);
+        assert!(!reset_time_map_if_source_matches(&mut tm, AutoSyncSource::YoutubeCc));
+        assert!((tm.lyric_rate - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_dsp_can_own_status_badge_policy() {
+        assert!(dsp_can_own_status_badge(""));
+        assert!(dsp_can_own_status_badge("🎧 DSP: đang lắng nghe..."));
+        assert!(dsp_can_own_status_badge("Lời thuần (ước lượng thời gian)"));
+        assert!(dsp_can_own_status_badge("✓ Đồng thuận 3 nguồn"));
+        assert!(!dsp_can_own_status_badge("🎯 Tự căn YT CC (+1.20s · 18 câu)"));
+        assert!(!dsp_can_own_status_badge("✓ Khớp chuẩn YT CC (24 câu)"));
+        assert!(!dsp_can_own_status_badge("⚠ Bật nút CC trên YouTube 1s để tự căn giờ"));
     }
 }

@@ -421,6 +421,7 @@ fn main() -> windows::core::Result<()> {
             dsp_visual_offset_bias_sec: 0.0,
             dsp_last_lock_kind: None,
             dsp_last_clock_sync: now,
+            plain_upgraded_by_cc: false,
             ext_rx,
             control_rx,
             diag_rx,
