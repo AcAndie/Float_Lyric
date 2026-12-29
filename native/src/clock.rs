@@ -242,18 +242,14 @@ impl LyricTimeMap {
         None
     }
 
-    /// Maps actual media playback time `media_sec` onto the reference lyric timeline.
-    /// Smoothly handles:
-    /// - Linear speed shifts (`Speed Up` / `Slowed`)
-    /// - DJ intro offsets (1 anchor)
-    /// - DJ drops / inserted instrumental breaks (`seg_slope < 0.62`: sings at natural `lyric_rate`
-    ///   then holds cleanly in the instrumental pause until the next anchor!)
-    /// - Cut verses / Chorus jumps (`seg_slope > 1.65`: sings cleanly until jump anchor)
-    pub fn media_to_lyric(&self, media_sec: f64) -> f64 {
+    /// Maps actual media playback time `media_sec` onto the reference lyric timeline without
+    /// clamping negative pre-start timestamps to `0.0` (used by Audio DSP to inspect true
+    /// piecewise anchor/tempo shift relative to `offset_ms` even near `t = 0`).
+    pub(crate) fn media_to_lyric_unclamped(&self, media_sec: f64) -> f64 {
         let rate = Self::sanitize_lyric_rate(self.lyric_rate);
         let offset_sec = (self.offset_ms as f64) / 1000.0;
 
-        let raw = if self.anchors.is_empty() {
+        if self.anchors.is_empty() {
             media_sec * rate + offset_sec
         } else if self.anchors.len() == 1 {
             let a0 = self.anchors[0];
@@ -289,9 +285,18 @@ impl LyricTimeMap {
                 // Cut verse or repeated chorus jump: sing at natural `rate` from `a0` until `a1` triggers
                 a0.lyric_sec + (media_sec - a0.media_sec) * rate + offset_sec
             }
-        };
+        }
+    }
 
-        raw.max(0.0)
+    /// Maps actual media playback time `media_sec` onto the reference lyric timeline.
+    /// Smoothly handles:
+    /// - Linear speed shifts (`Speed Up` / `Slowed`)
+    /// - DJ intro offsets (1 anchor)
+    /// - DJ drops / inserted instrumental breaks (`seg_slope < 0.62`: sings at natural `lyric_rate`
+    ///   then holds cleanly in the instrumental pause until the next anchor!)
+    /// - Cut verses / Chorus jumps (`seg_slope > 1.65`: sings cleanly until jump anchor)
+    pub fn media_to_lyric(&self, media_sec: f64) -> f64 {
+        self.media_to_lyric_unclamped(media_sec).max(0.0)
     }
 
     /// Maps a reference lyric timestamp back onto media playback time (used for exporting warped `.lrc`).

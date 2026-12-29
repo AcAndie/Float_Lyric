@@ -799,12 +799,8 @@ fn open_process_loopback_capture(pid: u32, app_label: String) -> Result<ActiveCa
 }
 
 fn compute_drop_shift_at(map: &LyricTimeMap, media_t: f64) -> f64 {
-    let rate = LyricTimeMap::sanitize_lyric_rate(map.lyric_rate);
-    if map.anchors.is_empty() && (rate - 1.0).abs() < 1e-6 {
-        return 0.0;
-    }
     let base_off = map.offset_ms as f64 / 1000.0;
-    let eff_off = map.media_to_lyric(media_t) - media_t;
+    let eff_off = map.media_to_lyric_unclamped(media_t) - media_t;
     eff_off - base_off
 }
 
@@ -991,7 +987,7 @@ impl ActiveDspRuntime {
         if self.aligner.is_some() {
             let pending_update = self.aligner.as_mut().and_then(|aln| aln.push_frame(frame));
             if let Some(update) = pending_update {
-                self.apply_aligner_lock_update(update, event_tx);
+                self.apply_aligner_lock_update(update, frame.media_t, event_tx);
             }
 
             let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
@@ -1060,11 +1056,13 @@ impl ActiveDspRuntime {
     fn apply_aligner_lock_update(
         &mut self,
         mut update: DspLockUpdate,
+        at_media_t: f64,
         event_tx: &WakeSender<DspSyncEvent>,
     ) {
         let prev_eff = self.active_offset_sec;
         let delta = (update.offset_sec - prev_eff).abs();
         self.active_offset_sec = update.offset_sec;
+        self.drop_shift_sec = compute_drop_shift_at(&self.session_time_map, at_media_t);
         let new_base_offset_sec = update.offset_sec - self.drop_shift_sec;
         self.session_time_map.offset_ms = (new_base_offset_sec * 1000.0).round() as i32;
         update.offset_sec = new_base_offset_sec;
@@ -1691,6 +1689,7 @@ mod tests {
                 confidence: 0.85,
                 kind: crate::dsp_sync::DspLockKind::MidRefinement,
             },
+            80.0,
             &wake_tx,
         );
 
@@ -1711,6 +1710,81 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_post_drop_seek_near_zero_and_mid_drop_does_not_corrupt_offset() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
+        let wake_tx = WakeSender::new(tx, windows::Win32::Foundation::HWND(std::ptr::null_mut()));
+        let make_session = |initial_offset_sec: f64| DspTrackSession {
+            track_gen: 12,
+            smtc_app_id: "chrome.exe".to_string(),
+            ext_driving: true,
+            mode: DspSessionMode::LiveAlignOnly,
+            duration_sec: 180.0,
+            initial_offset_sec,
+            lyric_rate: 1.0,
+            anchors: Vec::new(),
+            start_in_mid_mode: true,
+            media_anchor_sec: 50.0,
+            playback_rate: 1.0,
+            lines: vec![SyncedLine {
+                start_time: 10.0,
+                end_time: 14.0,
+                text: "test line".to_string(),
+                secondary: None,
+                word_start_idx: 0,
+                word_end_idx: 0,
+            }],
+            words_per_line: Vec::new(),
+            learned_confidences: HashMap::new(),
+        };
+
+        // Case 1: negative offset (-5.0s) + session drop [50..62] holding 45.0, then seek back to t=0.0.
+        // media_to_lyric(0.0) clamps -5.0 to 0.0, which MUST NOT corrupt drop_shift_sec to +5.0!
+        let mut rt = ActiveDspRuntime::new(make_session(-5.0));
+        rt.apply_drop_anchor_release(50.0, 62.0, 45.0);
+        rt.sync_clock(0.0, 1.0, true, &wake_tx);
+        assert!(
+            rt.drop_shift_sec.abs() < 1e-6,
+            "seek near t=0 with negative offset must have 0.0 drop_shift_sec, got {}",
+            rt.drop_shift_sec
+        );
+        assert!(
+            (rt.active_offset_sec - (-5.0)).abs() < 1e-6,
+            "seek near t=0 must keep active_offset_sec == -5.0, got {}",
+            rt.active_offset_sec
+        );
+        rt.apply_aligner_lock_update(
+            DspLockUpdate {
+                offset_sec: -5.0,
+                confidence: 0.85,
+                kind: crate::dsp_sync::DspLockKind::MidRefinement,
+            },
+            15.0,
+            &wake_tx,
+        );
+        assert_eq!(rt.session_time_map.offset_ms, -5000);
+
+        // Case 2: seek into the interior of a session drop [50..62] at t=55.0, then lock post-drop at t=80.0.
+        let mut rt2 = ActiveDspRuntime::new(make_session(0.0));
+        rt2.apply_drop_anchor_release(50.0, 62.0, 50.0);
+        rt2.sync_clock(55.0, 1.0, true, &wake_tx);
+        rt2.apply_aligner_lock_update(
+            DspLockUpdate {
+                offset_sec: -12.0,
+                confidence: 0.85,
+                kind: crate::dsp_sync::DspLockKind::MidRefinement,
+            },
+            80.0,
+            &wake_tx,
+        );
+        assert_eq!(
+            rt2.session_time_map.offset_ms, 0,
+            "post-drop lock after mid-drop seek must NOT bake partial drop shift into offset_ms"
+        );
+        assert!((rt2.session_time_map.media_to_lyric(80.0) - 68.0).abs() < 1e-6);
+        let _ = rx.try_recv();
     }
 
     #[test]
