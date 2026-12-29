@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use crate::lrc::SyncedLine;
+use crate::lrc::{LyricWordBubble, SyncedLine};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
@@ -630,6 +630,10 @@ impl LiveDspAligner {
 
     pub fn current_offset_sec(&self) -> f64 {
         self.current_offset_sec
+    }
+
+    pub fn is_aligned(&self) -> bool {
+        self.has_locked
     }
 
     pub fn template(&self) -> &VocalMaskTemplate {
@@ -1477,6 +1481,579 @@ pub fn delete_dsp_word_cache_in(dir: &Path, key: &str) {
     let _ = std::fs::remove_file(dsp_word_cache_path(dir, key));
 }
 
+// ================================================================
+// 5. Onset Peak Picker, Monotonic DP Word Aligner & Chorus Propagator
+// ================================================================
+
+const LEARNER_MIN_WORDS: usize = 2;
+const LEARNER_MAX_WORDS: usize = 32;
+const LEARNER_PAD_SEC: f64 = 0.10;
+const LEARNER_ENTRY_GRACE_SEC: f64 = 0.25;
+const LEARNER_MIN_LINE_SPAN_SEC: f64 = 0.15;
+const LEARNER_MIN_MEAN_VOCAL_PROB: f32 = 0.40;
+const LEARNER_PEAK_MIN_VOCAL_PROB: f32 = 0.30;
+const LEARNER_PEAK_MAD_MULT: f32 = 1.25;
+const LEARNER_PEAK_MIN_FLUX: f32 = 0.015;
+const LEARNER_PEAK_NMS_HOPS: usize = 5; // 90ms @ 50 Hz (keep peaks separated by >= 5 hops)
+const LEARNER_DP_WINDOW_SEC: f64 = 0.90;
+const LEARNER_DP_FALLBACK_PENALTY: f64 = 0.45;
+const LEARNER_DP_FLUX_BONUS: f64 = 0.28;
+const LEARNER_DP_MAX_WORD_GAP_SEC: f64 = 2.6;
+const LEARNER_MIN_CONFIDENCE: f32 = 0.62;
+const CHORUS_PROPAGATE_SPAN_RATIO_MIN: f64 = 0.75;
+const CHORUS_PROPAGATE_SPAN_RATIO_MAX: f64 = 1.25;
+
+#[derive(Debug, Clone)]
+pub struct LearnedLineUpdate {
+    pub line_idx: usize,
+    pub chorus_key: Option<String>,
+    pub timing: CachedLineWords,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OnsetPeak {
+    frame_idx: usize,
+    lyric_t: f64,
+    flux: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DpCandidate {
+    lyric_t: f64,
+    is_peak: bool,
+    norm_flux: f64,
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        0.5 * (vals[mid - 1] + vals[mid])
+    }
+}
+
+fn pick_onset_peaks(frames: &[(f64, VocalFrame)]) -> Vec<OnsetPeak> {
+    if frames.len() < 3 {
+        return Vec::new();
+    }
+    let fluxes: Vec<f32> = frames
+        .iter()
+        .map(|(_, f)| {
+            if f.onset_flux.is_finite() {
+                f.onset_flux.max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut scratch = fluxes.clone();
+    let median = median_f32(&mut scratch);
+    for (dst, &fx) in scratch.iter_mut().zip(fluxes.iter()) {
+        *dst = (fx - median).abs();
+    }
+    let mad = median_f32(&mut scratch);
+    let threshold = (median + LEARNER_PEAK_MAD_MULT * mad).max(LEARNER_PEAK_MIN_FLUX);
+
+    let mut raw_peaks: Vec<OnsetPeak> = Vec::new();
+    for i in 1..(frames.len() - 1) {
+        let vp = frames[i].1.vocal_prob.clamp(0.0, 1.0);
+        let fx = fluxes[i];
+        if vp >= LEARNER_PEAK_MIN_VOCAL_PROB
+            && fx > threshold
+            && fx >= fluxes[i - 1]
+            && fx > fluxes[i + 1]
+        {
+            raw_peaks.push(OnsetPeak {
+                frame_idx: i,
+                lyric_t: frames[i].0,
+                flux: fx,
+            });
+        }
+    }
+
+    // Greedy non-maximum suppression within 90ms (5 hops), keeping the stronger peak.
+    raw_peaks.sort_by(|a, b| {
+        b.flux
+            .partial_cmp(&a.flux)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.frame_idx.cmp(&b.frame_idx))
+    });
+    let mut kept: Vec<OnsetPeak> = Vec::new();
+    for cand in raw_peaks {
+        if kept
+            .iter()
+            .all(|k| k.frame_idx.abs_diff(cand.frame_idx) >= LEARNER_PEAK_NMS_HOPS)
+        {
+            kept.push(cand);
+        }
+    }
+    kept.sort_by(|a, b| {
+        a.lyric_t
+            .partial_cmp(&b.lyric_t)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    kept
+}
+
+fn align_line_words_dp(
+    line_start: f64,
+    line_end: f64,
+    sylls: &[usize],
+    peaks: &[OnsetPeak],
+    mean_vocal_prob: f32,
+) -> Option<CachedLineWords> {
+    let m = sylls.len();
+    let line_span = line_end - line_start;
+    if !(LEARNER_MIN_WORDS..=LEARNER_MAX_WORDS).contains(&m)
+        || !line_span.is_finite()
+        || line_span <= LEARNER_MIN_LINE_SPAN_SEC
+    {
+        return None;
+    }
+
+    let total_syll: f64 = sylls.iter().map(|&s| s.max(1) as f64).sum();
+    let mut exp_t = Vec::with_capacity(m);
+    let mut acc = 0.0f64;
+    for &s in sylls {
+        exp_t.push(line_start + (acc / total_syll) * line_span);
+        acc += s.max(1) as f64;
+    }
+
+    let max_flux = peaks.iter().map(|p| p.flux).fold(0.0f32, f32::max);
+    let mut cands_per_word: Vec<Vec<DpCandidate>> = Vec::with_capacity(m);
+    for &et in &exp_t {
+        let mut cands = Vec::new();
+        for p in peaks {
+            if (p.lyric_t - et).abs() <= LEARNER_DP_WINDOW_SEC {
+                let norm_flux = if max_flux > 0.0 {
+                    (p.flux / max_flux).clamp(0.0, 1.0) as f64
+                } else {
+                    0.0
+                };
+                cands.push(DpCandidate {
+                    lyric_t: p.lyric_t,
+                    is_peak: true,
+                    norm_flux,
+                });
+            }
+        }
+        // Fallback slot guarantees a candidate exists even when no peak falls in window.
+        cands.push(DpCandidate {
+            lyric_t: et,
+            is_peak: false,
+            norm_flux: 0.0,
+        });
+        cands_per_word.push(cands);
+    }
+
+    let node_cost = |i: usize, c: DpCandidate| -> f64 {
+        let resid = (c.lyric_t - exp_t[i]).abs() / line_span;
+        let fallback = if c.is_peak {
+            0.0
+        } else {
+            LEARNER_DP_FALLBACK_PENALTY
+        };
+        let bonus = if c.is_peak {
+            LEARNER_DP_FLUX_BONUS * c.norm_flux
+        } else {
+            0.0
+        };
+        0.9 * resid + fallback - bonus
+    };
+
+    let mut dp: Vec<Vec<f64>> = Vec::with_capacity(m);
+    let mut back: Vec<Vec<usize>> = Vec::with_capacity(m);
+
+    dp.push(
+        cands_per_word[0]
+            .iter()
+            .map(|&c| node_cost(0, c))
+            .collect(),
+    );
+    back.push(vec![0; cands_per_word[0].len()]);
+
+    for i in 1..m {
+        let min_gap = (0.08 * sylls[i - 1].max(1) as f64).max(0.07);
+        let max_gap = if i + 1 == m {
+            f64::INFINITY
+        } else {
+            LEARNER_DP_MAX_WORD_GAP_SEC
+        };
+        let mut cur_dp = vec![f64::INFINITY; cands_per_word[i].len()];
+        let mut cur_back = vec![0usize; cands_per_word[i].len()];
+
+        for (ci, &cc) in cands_per_word[i].iter().enumerate() {
+            let mut best_prev_cost = f64::INFINITY;
+            let mut best_pi = 0usize;
+            for (pi, &pc) in cands_per_word[i - 1].iter().enumerate() {
+                let prev_cost = dp[i - 1][pi];
+                if !prev_cost.is_finite() {
+                    continue;
+                }
+                let gap = cc.lyric_t - pc.lyric_t;
+                if gap >= min_gap && gap <= max_gap && prev_cost < best_prev_cost {
+                    best_prev_cost = prev_cost;
+                    best_pi = pi;
+                }
+            }
+            if best_prev_cost.is_finite() {
+                cur_dp[ci] = best_prev_cost + node_cost(i, cc);
+                cur_back[ci] = best_pi;
+            }
+        }
+        dp.push(cur_dp);
+        back.push(cur_back);
+    }
+
+    let (mut best_idx, &best_cost) = dp[m - 1]
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    if !best_cost.is_finite() {
+        return None;
+    }
+
+    let mut chosen = vec![cands_per_word[m - 1][best_idx]; m];
+    for i in (1..m).rev() {
+        best_idx = back[i][best_idx];
+        chosen[i - 1] = cands_per_word[i - 1][best_idx];
+    }
+
+    let peak_hits = chosen.iter().filter(|c| c.is_peak).count() as f32;
+    let peak_hit_ratio = peak_hits / (m as f32);
+    let mean_norm_residual = ((chosen
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.lyric_t - exp_t[i]).abs() / line_span)
+        .sum::<f64>()
+        / (m as f64)) as f32)
+        .clamp(0.0, 1.0);
+    let confidence =
+        (0.45 * peak_hit_ratio + 0.35 * mean_vocal_prob + 0.20 * (1.0 - mean_norm_residual))
+            .clamp(0.0, 1.0);
+    if confidence < LEARNER_MIN_CONFIDENCE {
+        return None;
+    }
+
+    let mut rel_starts: Vec<u32> = Vec::with_capacity(m);
+    for (i, c) in chosen.iter().enumerate() {
+        let mut rel_s = ((c.lyric_t - line_start).max(0.0) * 1000.0).round() as u32;
+        if i > 0 {
+            let min_s = rel_starts[i - 1].saturating_add(45);
+            if rel_s < min_s {
+                rel_s = min_s;
+            }
+        }
+        rel_starts.push(rel_s);
+    }
+
+    // Ruling #1: final word rel_end_ms carries the source line's full vocal span.
+    let span_ms = (line_span.max(0.0) * 1000.0).round() as u32;
+    let mut words: Vec<(u32, u32)> = Vec::with_capacity(m);
+    for (i, &rel_s) in rel_starts.iter().enumerate() {
+        let rel_e = if i + 1 < m {
+            rel_starts[i + 1]
+        } else {
+            span_ms.max(rel_s.saturating_add(60))
+        };
+        words.push((rel_s, rel_e));
+    }
+
+    Some(CachedLineWords { confidence, words })
+}
+
+pub struct SyllableWordLearner {
+    lines: Vec<SyncedLine>,
+    syllables_per_line: Vec<Vec<usize>>,
+    chorus_keys: Vec<Option<String>>,
+    eligible: Vec<bool>,
+    eligible_line_count: usize,
+    best_confidences: HashMap<usize, f32>,
+    active_line_idx: Option<usize>,
+    active_frames: Vec<(f64, VocalFrame)>,
+    prev_media_t: Option<f64>,
+    prev_lyric_t: Option<f64>,
+    audible_sec: f64,
+}
+
+impl SyllableWordLearner {
+    pub fn new(
+        lines: Vec<SyncedLine>,
+        words_per_line: Vec<Vec<String>>,
+        already_learned: &HashMap<usize, f32>,
+    ) -> Self {
+        let mut syllables_per_line = Vec::with_capacity(lines.len());
+        let mut chorus_keys = Vec::with_capacity(lines.len());
+        let mut eligible = Vec::with_capacity(lines.len());
+        let mut eligible_line_count = 0usize;
+
+        for (i, line) in lines.iter().enumerate() {
+            let words = words_per_line.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            let line_is_vn = crate::align::text_looks_vietnamese(&line.text);
+            let sylls: Vec<usize> = words
+                .iter()
+                .map(|w| estimate_word_syllables(w, line_is_vn))
+                .collect();
+            let valid_span = line.start_time.is_finite()
+                && line.end_time.is_finite()
+                && line.end_time > line.start_time + LEARNER_MIN_LINE_SPAN_SEC;
+            let is_eligible = valid_span
+                && (LEARNER_MIN_WORDS..=LEARNER_MAX_WORDS).contains(&words.len());
+            if is_eligible {
+                eligible_line_count += 1;
+            }
+            syllables_per_line.push(sylls);
+            chorus_keys.push(normalized_chorus_key(&line.text));
+            eligible.push(is_eligible);
+        }
+
+        Self {
+            lines,
+            syllables_per_line,
+            chorus_keys,
+            eligible,
+            eligible_line_count,
+            best_confidences: already_learned.clone(),
+            active_line_idx: None,
+            active_frames: Vec::with_capacity(256),
+            prev_media_t: None,
+            prev_lyric_t: None,
+            audible_sec: 0.0,
+        }
+    }
+
+    pub fn reset_active_line(&mut self) {
+        self.active_line_idx = None;
+        self.active_frames.clear();
+        self.prev_media_t = None;
+        self.prev_lyric_t = None;
+    }
+
+    pub fn eligible_line_count(&self) -> usize {
+        self.eligible_line_count
+    }
+
+    pub fn audible_sec(&self) -> f64 {
+        self.audible_sec
+    }
+
+    pub fn push_frame(
+        &mut self,
+        frame: VocalFrame,
+        mapped_lyric_t: f64,
+        pause_gate_holding: bool,
+    ) -> Option<LearnedLineUpdate> {
+        if !frame.media_t.is_finite() || !mapped_lyric_t.is_finite() {
+            self.reset_active_line();
+            return None;
+        }
+        if frame.is_audible_audio {
+            self.audible_sec += TEMPLATE_BIN_SEC;
+        }
+
+        let mut jumped = false;
+        if let Some(pm) = self.prev_media_t {
+            let step = frame.media_t - pm;
+            if (step - TEMPLATE_BIN_SEC).abs() > SEEK_DISCONTINUITY_SEC || step < -0.05 {
+                jumped = true;
+            }
+        }
+        if let Some(pl) = self.prev_lyric_t {
+            let step = mapped_lyric_t - pl;
+            if step.abs() > SEEK_DISCONTINUITY_SEC || step < -0.05 {
+                jumped = true;
+            }
+        }
+        if jumped {
+            self.active_line_idx = None;
+            self.active_frames.clear();
+        }
+        self.prev_media_t = Some(frame.media_t);
+        self.prev_lyric_t = Some(mapped_lyric_t);
+
+        if !frame.is_audible_audio || pause_gate_holding {
+            self.active_line_idx = None;
+            self.active_frames.clear();
+            return None;
+        }
+
+        if let Some(idx) = self.active_line_idx {
+            let line_start = self.lines[idx].start_time;
+            let line_end = self.lines[idx].end_time;
+            if mapped_lyric_t < line_start - LEARNER_PAD_SEC {
+                self.active_line_idx = None;
+                self.active_frames.clear();
+                return None;
+            }
+            if mapped_lyric_t <= line_end + LEARNER_PAD_SEC + 0.025 {
+                self.active_frames.push((mapped_lyric_t, frame));
+            }
+            if mapped_lyric_t >= line_end + LEARNER_PAD_SEC {
+                let frames = std::mem::take(&mut self.active_frames);
+                self.active_line_idx = None;
+                return self.finalize_line(idx, &frames);
+            }
+            return None;
+        }
+
+        // Only begin harvesting when entering near the start of an eligible line.
+        let first = self
+            .lines
+            .partition_point(|l| l.end_time + LEARNER_PAD_SEC < mapped_lyric_t);
+        for idx in first..self.lines.len() {
+            let line = &self.lines[idx];
+            if line.start_time - LEARNER_PAD_SEC > mapped_lyric_t {
+                break;
+            }
+            if !self.eligible[idx] {
+                continue;
+            }
+            if self
+                .best_confidences
+                .get(&idx)
+                .is_some_and(|&prev| prev + DSP_WORD_CACHE_UPGRADE_MARGIN > 1.0 + 1e-5)
+            {
+                continue;
+            }
+            let entry_lo = line.start_time - LEARNER_PAD_SEC;
+            let entry_hi = (line.start_time + LEARNER_ENTRY_GRACE_SEC).min(line.end_time);
+            if mapped_lyric_t >= entry_lo && mapped_lyric_t <= entry_hi {
+                self.active_line_idx = Some(idx);
+                self.active_frames.clear();
+                self.active_frames.push((mapped_lyric_t, frame));
+                break;
+            }
+        }
+
+        None
+    }
+
+    fn finalize_line(
+        &mut self,
+        line_idx: usize,
+        frames: &[(f64, VocalFrame)],
+    ) -> Option<LearnedLineUpdate> {
+        let line = &self.lines[line_idx];
+        let line_span = line.end_time - line.start_time;
+        let min_frames = (line_span * 25.0).max(3.0) as usize;
+        if frames.len() < min_frames {
+            return None;
+        }
+
+        let mean_vocal_prob = frames
+            .iter()
+            .map(|(_, f)| f.vocal_prob.clamp(0.0, 1.0))
+            .sum::<f32>()
+            / (frames.len() as f32);
+        if mean_vocal_prob < LEARNER_MIN_MEAN_VOCAL_PROB {
+            return None;
+        }
+
+        let peaks = pick_onset_peaks(frames);
+        let timing = align_line_words_dp(
+            line.start_time,
+            line.end_time,
+            &self.syllables_per_line[line_idx],
+            &peaks,
+            mean_vocal_prob,
+        )?;
+
+        if let Some(&prev_best) = self.best_confidences.get(&line_idx) {
+            if timing.confidence - prev_best < DSP_WORD_CACHE_UPGRADE_MARGIN - 1e-5 {
+                return None;
+            }
+        }
+
+        self.best_confidences.insert(line_idx, timing.confidence);
+        Some(LearnedLineUpdate {
+            line_idx,
+            chorus_key: self.chorus_keys[line_idx].clone(),
+            timing,
+        })
+    }
+}
+
+/// Applies a learned line's relative word timings to `update.line_idx` and immediately propagates
+/// them proportionally to future lines `j > update.line_idx` with matching `normalized_chorus_key`,
+/// identical word count, and duration within `±25%` of the source line span.
+pub fn propagate_learned_line_to_lyrics(
+    lines: &[SyncedLine],
+    bubbles: &mut [LyricWordBubble],
+    update: &LearnedLineUpdate,
+) -> Vec<usize> {
+    let mut updated = Vec::new();
+    if crate::lrc::apply_line_relative_word_timings(
+        lines,
+        bubbles,
+        update.line_idx,
+        &update.timing.words,
+    ) {
+        updated.push(update.line_idx);
+    }
+
+    let Some(ref key) = update.chorus_key else {
+        return updated;
+    };
+    let Some(src_line) = lines.get(update.line_idx) else {
+        return updated;
+    };
+    let src_word_count = update.timing.words.len();
+    if src_word_count == 0 {
+        return updated;
+    }
+
+    // Ruling #1: final word's rel_end_ms carries the source line's full vocal span.
+    let src_span = update
+        .timing
+        .words
+        .last()
+        .map(|&(_, rel_end_ms)| (rel_end_ms as f64) * 0.001)
+        .filter(|&s| s.is_finite() && s > LEARNER_MIN_LINE_SPAN_SEC)
+        .unwrap_or(src_line.end_time - src_line.start_time);
+    if !src_span.is_finite() || src_span <= LEARNER_MIN_LINE_SPAN_SEC {
+        return updated;
+    }
+
+    for (j, target) in lines.iter().enumerate().skip(update.line_idx + 1) {
+        if target.word_end_idx <= target.word_start_idx
+            || target.word_end_idx - target.word_start_idx != src_word_count
+        {
+            continue;
+        }
+        if normalized_chorus_key(&target.text).as_deref() != Some(key.as_str()) {
+            continue;
+        }
+        let target_span = target.end_time - target.start_time;
+        if !target_span.is_finite() || target_span <= LEARNER_MIN_LINE_SPAN_SEC {
+            continue;
+        }
+        let ratio = target_span / src_span;
+        if !(CHORUS_PROPAGATE_SPAN_RATIO_MIN..=CHORUS_PROPAGATE_SPAN_RATIO_MAX).contains(&ratio) {
+            continue;
+        }
+        let scaled: Vec<(u32, u32)> = update
+            .timing
+            .words
+            .iter()
+            .map(|&(rs, re)| {
+                let s = ((rs as f64) * ratio).round().max(0.0) as u32;
+                let e = ((re as f64) * ratio).round().max(s as f64) as u32;
+                (s, e)
+            })
+            .collect();
+        if crate::lrc::apply_line_relative_word_timings(lines, bubbles, j, &scaled) {
+            updated.push(j);
+        }
+    }
+
+    updated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2305,5 +2882,272 @@ mod tests {
         delete_dsp_word_cache_in(&dir, &k1);
         assert!(load_dsp_word_cache_in(&dir, &k1).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_syllable_word_learner_aligns_vietnamese_word_bursts_via_dp() {
+        let line = SyncedLine {
+            start_time: 10.0,
+            end_time: 14.0,
+            text: "Em đi qua phố cũ".to_string(),
+            secondary: None,
+            word_start_idx: 0,
+            word_end_idx: 5,
+        };
+        let words = vec!["Em", "đi", "qua", "phố", "cũ"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let already = HashMap::new();
+        let mut learner = SyllableWordLearner::new(vec![line], vec![words], &already);
+        assert_eq!(learner.eligible_line_count(), 1);
+
+        let true_onsets = [10.06, 10.42, 11.18, 12.40, 13.10];
+        let mut emitted: Option<LearnedLineUpdate> = None;
+
+        // Feed 50 Hz frames from 9.5..14.5s
+        let mut step = 0usize;
+        while step <= 250 {
+            let t = 9.5 + step as f64 * 0.02;
+            let flux = true_onsets
+                .iter()
+                .map(|&on| {
+                    let dt = (t - on).abs();
+                    if dt <= 0.011 {
+                        0.90
+                    } else if dt <= 0.031 {
+                        0.28
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(0.01f32, f32::max);
+            let frame = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.82,
+                vocal_energy: 0.65,
+                onset_flux: flux,
+            };
+            if let Some(upd) = learner.push_frame(frame, t, false) {
+                emitted = Some(upd);
+            }
+            step += 1;
+        }
+
+        let upd = emitted.expect("Expected SyllableWordLearner to emit aligned line");
+        assert_eq!(upd.line_idx, 0);
+        assert_eq!(
+            upd.chorus_key.as_deref(),
+            Some("em di qua pho cu")
+        );
+        assert!(
+            upd.timing.confidence >= 0.62,
+            "Expected confidence >= 0.62, got {:.3}",
+            upd.timing.confidence
+        );
+        assert_eq!(upd.timing.words.len(), 5);
+        let expected_rel = [0.06, 0.42, 1.18, 2.40, 3.10];
+        for (i, (&(rs, _), &exp)) in upd.timing.words.iter().zip(expected_rel.iter()).enumerate() {
+            let got = rs as f64 * 0.001;
+            assert!(
+                (got - exp).abs() <= 0.12,
+                "Word {i} expected near {exp:.2}s, got {got:.3}s"
+            );
+        }
+        // Final word rel_end_ms must carry the full source line span (4000ms) per Ruling #1
+        assert_eq!(upd.timing.words[4].1, 4000);
+        assert!(learner.audible_sec() >= 4.9);
+    }
+
+    #[test]
+    fn test_syllable_word_learner_rejects_noisy_low_vocal_line_and_handles_zero_onsets() {
+        let make_learner = || {
+            let line = SyncedLine {
+                start_time: 10.0,
+                end_time: 14.0,
+                text: "Em đi qua phố cũ".to_string(),
+                secondary: None,
+                word_start_idx: 0,
+                word_end_idx: 5,
+            };
+            let words = vec!["Em", "đi", "qua", "phố", "cũ"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            SyllableWordLearner::new(vec![line], vec![words], &HashMap::new())
+        };
+
+        let true_onsets = [10.06, 10.42, 11.18, 12.40, 13.10];
+
+        // 1. Low vocal_prob = 0.15 (instrumental bleed) -> None
+        let mut l1 = make_learner();
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            let flux = if true_onsets.iter().any(|&on| (t - on).abs() <= 0.011) {
+                0.90
+            } else {
+                0.01
+            };
+            assert!(l1
+                .push_frame(
+                    VocalFrame {
+                        media_t: t,
+                        is_audible_audio: true,
+                        vocal_prob: 0.15,
+                        vocal_energy: 0.1,
+                        onset_flux: flux,
+                    },
+                    t,
+                    false
+                )
+                .is_none());
+        }
+
+        // 2. High vocal_prob = 0.75 with flat onset_flux = 0.0 -> no panic, returns None
+        let mut l2 = make_learner();
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            assert!(l2
+                .push_frame(
+                    VocalFrame {
+                        media_t: t,
+                        is_audible_audio: true,
+                        vocal_prob: 0.75,
+                        vocal_energy: 0.5,
+                        onset_flux: 0.0,
+                    },
+                    t,
+                    false
+                )
+                .is_none());
+        }
+
+        // 3. Interrupted mid-way by pause_gate_holding = true -> aborts cleanly, returns None
+        let mut l3 = make_learner();
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            let flux = if true_onsets.iter().any(|&on| (t - on).abs() <= 0.011) {
+                0.90
+            } else {
+                0.01
+            };
+            let holding = (11.5..=11.6).contains(&t);
+            assert!(l3
+                .push_frame(
+                    VocalFrame {
+                        media_t: t,
+                        is_audible_audio: true,
+                        vocal_prob: 0.82,
+                        vocal_energy: 0.65,
+                        onset_flux: flux,
+                    },
+                    t,
+                    holding
+                )
+                .is_none());
+        }
+
+        // 4. Interrupted mid-way by !is_audible_audio -> aborts cleanly, returns None
+        let mut l4 = make_learner();
+        for step in 0..=250 {
+            let t = 9.5 + step as f64 * 0.02;
+            let flux = if true_onsets.iter().any(|&on| (t - on).abs() <= 0.011) {
+                0.90
+            } else {
+                0.01
+            };
+            let audible = !(12.0..=12.1).contains(&t);
+            assert!(l4
+                .push_frame(
+                    VocalFrame {
+                        media_t: t,
+                        is_audible_audio: audible,
+                        vocal_prob: 0.82,
+                        vocal_energy: 0.65,
+                        onset_flux: flux,
+                    },
+                    t,
+                    false
+                )
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn test_propagate_learned_line_upgrades_repeated_chorus_and_preserves_monotonicity() {
+        let lrc = "[00:10.00] Mình cùng đi qua bão giông\n\
+                   [00:15.00] Một đoạn verse khác hoàn toàn\n\
+                   [00:20.00] Mình cùng đi qua bão giông\n\
+                   [00:26.00] Mình cùng đi qua bão giông\n";
+        let mut synced = crate::lrc::parse_lrc_full(lrc, 35.0);
+        assert_eq!(synced.lines.len(), 4);
+        synced.lines[0].start_time = 10.0;
+        synced.lines[0].end_time = 14.0;
+        synced.lines[1].start_time = 15.0;
+        synced.lines[1].end_time = 19.0;
+        synced.lines[2].start_time = 20.0;
+        synced.lines[2].end_time = 24.2; // +5% -> MUST propagate
+        synced.lines[3].start_time = 26.0;
+        synced.lines[3].end_time = 34.0; // +100% -> MUST NOT propagate
+
+        let line3_before: Vec<(f64, f64)> = synced.bubbles
+            [synced.lines[3].word_start_idx..synced.lines[3].word_end_idx]
+            .iter()
+            .map(|b| (b.start_time, b.end_time))
+            .collect();
+
+        let update = LearnedLineUpdate {
+            line_idx: 0,
+            chorus_key: normalized_chorus_key(&synced.lines[0].text),
+            timing: CachedLineWords {
+                confidence: 0.88,
+                words: vec![
+                    (50, 400),
+                    (400, 950),
+                    (950, 1800),
+                    (1800, 2500),
+                    (2500, 3200),
+                    (3200, 4000),
+                ],
+            },
+        };
+
+        let updated = propagate_learned_line_to_lyrics(&synced.lines, &mut synced.bubbles, &update);
+        assert_eq!(updated, vec![0, 2]);
+
+        // Verify strict monotonicity across ALL bubbles
+        for i in 1..synced.bubbles.len() {
+            assert!(
+                synced.bubbles[i].start_time >= synced.bubbles[i - 1].start_time + 0.045,
+                "Bubble {i} violated monotonicity: {} vs {}",
+                synced.bubbles[i].start_time,
+                synced.bubbles[i - 1].start_time
+            );
+        }
+
+        // Line 0 applied verbatim
+        let l0 = &synced.bubbles[synced.lines[0].word_start_idx..synced.lines[0].word_end_idx];
+        assert!((l0[0].start_time - 10.05).abs() < 1e-6);
+        assert!((l0[2].start_time - 10.95).abs() < 1e-6);
+
+        // Line 2 scaled proportionally by 4.2 / 4.0 = 1.05
+        let l2 = &synced.bubbles[synced.lines[2].word_start_idx..synced.lines[2].word_end_idx];
+        assert!((l2[2].start_time - (20.0 + 0.95 * 1.05)).abs() < 0.01);
+
+        // Line 3 untouched (>25% duration mismatch)
+        let line3_after: Vec<(f64, f64)> = synced.bubbles
+            [synced.lines[3].word_start_idx..synced.lines[3].word_end_idx]
+            .iter()
+            .map(|b| (b.start_time, b.end_time))
+            .collect();
+        assert_eq!(line3_after, line3_before);
+
+        // export_warped_lrc serializes <mm:ss.xx> tags matching learned offsets
+        let exported =
+            crate::lrc::export_warped_lrc(&synced.lines, &synced.bubbles, &crate::clock::LyricTimeMap::default());
+        assert!(exported.contains("<00:10.05> Mình"));
+        assert!(exported.contains("<00:10.95> đi"));
+        assert!(exported.contains("<00:21.00> đi")); // 20.0 + 0.9975 rounds to 21.00
     }
 }

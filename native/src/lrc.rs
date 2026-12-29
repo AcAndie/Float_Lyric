@@ -308,6 +308,135 @@ pub(crate) fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
     }
 }
 
+/// Applies cached or DSP-learned relative word timings `[(rel_start_ms, rel_end_ms)]` in place
+/// onto `bubbles[lines[line_idx].word_start_idx..lines[line_idx].word_end_idx]`.
+/// Strictly validates bounds, non-inverted ordering, `>= 0.045s` monotonic spacing against internal
+/// words and both neighbors, and non-overlap before mutating `bubbles`. Returns `false` with zero
+/// mutation if the slice cannot fit strictly monotonically.
+pub fn apply_line_relative_word_timings(
+    lines: &[SyncedLine],
+    bubbles: &mut [LyricWordBubble],
+    line_idx: usize,
+    rel_words: &[(u32, u32)],
+) -> bool {
+    let Some(line) = lines.get(line_idx) else {
+        return false;
+    };
+    if !line.start_time.is_finite() || !line.end_time.is_finite() {
+        return false;
+    }
+    let start_idx = line.word_start_idx;
+    let end_idx = line.word_end_idx;
+    if start_idx >= end_idx || end_idx > bubbles.len() {
+        return false;
+    }
+    let count = end_idx - start_idx;
+    if rel_words.len() != count {
+        return false;
+    }
+
+    let min_start = if start_idx > 0 {
+        let prev_s = bubbles[start_idx - 1].start_time;
+        if !prev_s.is_finite() {
+            return false;
+        }
+        Some(prev_s + 0.045)
+    } else {
+        None
+    };
+    let next_neighbor_start = if end_idx < bubbles.len() {
+        let next_s = bubbles[end_idx].start_time;
+        if !next_s.is_finite() {
+            return false;
+        }
+        Some(next_s)
+    } else {
+        None
+    };
+
+    if let (Some(lo), Some(next_s)) = (min_start, next_neighbor_start) {
+        if lo + 0.045 * ((count - 1) as f64) + 0.045 > next_s {
+            return false;
+        }
+    }
+
+    let mut cands: Vec<(f64, f64)> = Vec::with_capacity(count);
+    for (i, &(rel_s_ms, rel_e_ms)) in rel_words.iter().enumerate() {
+        if rel_e_ms < rel_s_ms {
+            return false;
+        }
+        if i > 0 && rel_s_ms < rel_words[i - 1].0.saturating_add(45) {
+            return false;
+        }
+        let raw_s = line.start_time + (rel_s_ms as f64) * 0.001;
+        let raw_e = line.start_time + (rel_e_ms as f64) * 0.001;
+        if !raw_s.is_finite() || !raw_e.is_finite() {
+            return false;
+        }
+        let mut s = raw_s;
+        if i == 0 {
+            if let Some(lo) = min_start {
+                if s < lo {
+                    s = lo;
+                }
+            }
+        } else {
+            let floor_s = cands[i - 1].0 + 0.045;
+            if s < floor_s {
+                s = floor_s;
+            }
+        }
+        if let Some(next_s) = next_neighbor_start {
+            let rem_after = (count - 1 - i) as f64;
+            if s + 0.045 * (rem_after + 1.0) > next_s {
+                return false;
+            }
+        }
+        cands.push((s, raw_e));
+    }
+
+    for i in 0..count {
+        let s = cands[i].0;
+        let mut e = cands[i].1.max(s + 0.06);
+        let limit = if i + 1 < count {
+            Some(cands[i + 1].0)
+        } else {
+            next_neighbor_start
+        };
+        if let Some(next_s) = limit {
+            if e > next_s {
+                e = next_s.max(s + 0.045);
+            }
+        }
+        cands[i].1 = e;
+    }
+
+    if start_idx > 0 {
+        let first_s = cands[0].0;
+        if bubbles[start_idx - 1].end_time > first_s {
+            bubbles[start_idx - 1].end_time =
+                first_s.max(bubbles[start_idx - 1].start_time + 0.045);
+        }
+    }
+
+    let avg_dur = cands
+        .iter()
+        .map(|&(s, e)| (e - s).max(0.08))
+        .sum::<f64>()
+        / (count as f64);
+
+    for (i, &(s, e)) in cands.iter().enumerate() {
+        let b = &mut bubbles[start_idx + i];
+        b.start_time = s;
+        b.end_time = e;
+        let w_dur = (e - s).max(0.08);
+        let is_end = i + 1 == count;
+        b.emphasis = compute_word_emphasis(&b.text, w_dur, avg_dur, is_end);
+    }
+
+    true
+}
+
 pub(crate) fn push_line_bubbles(
     bubbles: &mut Vec<LyricWordBubble>,
     global_idx: &mut usize,
@@ -2342,5 +2471,65 @@ mod tests {
             "[00:10.00] <3 and <text> are not timestamps"
         ));
         assert!(!lrc_has_enhanced_word_tags(""));
+    }
+
+    #[test]
+    fn test_apply_line_relative_word_timings_updates_emphasis_and_rejects_invalid_without_mutation() {
+        let lrc = "[00:10.00] Em đi qua phố cũ\n[00:15.00] Đêm nay trời mưa";
+        let mut synced = parse_lrc_full(lrc, 25.0);
+        // Shrink line 0 span to 4.0s and line 1 start to 15.0s for exact expectations
+        synced.lines[0].end_time = 14.0;
+        let orig_bubbles: Vec<(f64, f64, f32)> = synced
+            .bubbles
+            .iter()
+            .map(|b| (b.start_time, b.end_time, b.emphasis))
+            .collect();
+
+        // 1. Rejection: inverted start/end pair -> false, ZERO mutation
+        let inverted_end = [(60, 420), (800, 400), (1180, 2400), (2400, 3100), (3100, 4000)];
+        assert!(!apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 0, &inverted_end));
+        assert_eq!(
+            synced.bubbles.iter().map(|b| (b.start_time, b.end_time, b.emphasis)).collect::<Vec<_>>(),
+            orig_bubbles
+        );
+
+        // 2. Rejection: inverted start ordering -> false, ZERO mutation
+        let inverted_order = [(60, 420), (1200, 1500), (900, 1800), (2400, 3100), (3100, 4000)];
+        assert!(!apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 0, &inverted_order));
+        assert_eq!(
+            synced.bubbles.iter().map(|b| (b.start_time, b.end_time, b.emphasis)).collect::<Vec<_>>(),
+            orig_bubbles
+        );
+
+        // 3. Rejection: collapsed spacing (< 45ms) -> false, ZERO mutation
+        let collapsed = [(60, 200), (80, 400), (1180, 2400), (2400, 3100), (3100, 4000)];
+        assert!(!apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 0, &collapsed));
+        assert_eq!(
+            synced.bubbles.iter().map(|b| (b.start_time, b.end_time, b.emphasis)).collect::<Vec<_>>(),
+            orig_bubbles
+        );
+
+        // 4. Rejection: last word violates next_neighbor - 0.045 -> false, ZERO mutation
+        let overflow_next = [(60, 420), (420, 1180), (1180, 2400), (2400, 4980), (4980, 5200)];
+        assert!(!apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 0, &overflow_next));
+        assert_eq!(
+            synced.bubbles.iter().map(|b| (b.start_time, b.end_time, b.emphasis)).collect::<Vec<_>>(),
+            orig_bubbles
+        );
+
+        // 5. Happy path: updates start_time, end_time, and recomputes emphasis in place
+        let valid = [(60, 420), (420, 1180), (1180, 2400), (2400, 3100), (3100, 4000)];
+        let prev_len = synced.bubbles.len();
+        assert!(apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 0, &valid));
+        assert_eq!(synced.bubbles.len(), prev_len);
+        assert!((synced.bubbles[0].start_time - 10.06).abs() < 1e-6);
+        assert!((synced.bubbles[2].start_time - 11.18).abs() < 1e-6);
+        assert!((synced.bubbles[2].end_time - 12.40).abs() < 1e-6);
+        let expected_emp = compute_word_emphasis(&synced.bubbles[2].text, 1.22, 0.788, false);
+        assert!((synced.bubbles[2].emphasis - expected_emp).abs() < 1e-4);
+        assert_eq!(
+            (synced.bubbles[5].start_time, synced.bubbles[5].end_time),
+            (orig_bubbles[5].0, orig_bubbles[5].1)
+        );
     }
 }
