@@ -559,6 +559,13 @@ pub fn resolve_cache_dir() -> PathBuf {
     dir
 }
 
+#[allow(dead_code)] // Wired into dsp_word_cache lifecycle in Tasks 4-5
+pub fn dsp_word_cache_dir() -> PathBuf {
+    let dir = app_data_dir().join("dsp_word_cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 /// Encrypts a secret string for the current Windows user via DPAPI (`CryptProtectData`).
 pub fn protect_secret_dpapi(plaintext: &str) -> Option<String> {
     if plaintext.is_empty() {
@@ -808,6 +815,12 @@ pub fn prune_resolve_cache(max_age_days: u64, max_files: usize) {
     prune_dir_entries(resolve_cache_dir(), max_age_days, max_files);
 }
 
+/// Prunes old `dsp_word_cache` entries (passive DSP-learned word timings) to prevent unbounded growth.
+#[allow(dead_code)] // Wired into cache pruning in Task 5
+pub fn prune_dsp_word_cache(max_age_days: u64, max_files: usize) {
+    prune_dir_entries(dsp_word_cache_dir(), max_age_days, max_files);
+}
+
 pub fn fnv1a_hex(input: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in input.as_bytes() {
@@ -1023,5 +1036,32 @@ mod tests {
         assert!(cfg.auto_sync_with_audio);
         let off: AppConfig = serde_json::from_str(r#"{"auto_sync_with_audio":false}"#).unwrap();
         assert!(!off.auto_sync_with_audio);
+    }
+
+    #[test]
+    fn test_dsp_word_cache_dir_and_prune_max_files() {
+        assert_eq!(
+            dsp_word_cache_dir().file_name().and_then(|n| n.to_str()),
+            Some("dsp_word_cache")
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "float_lyric_prune_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            fs::write(dir.join(format!("entry_{i}.json")), b"{}").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        prune_dir_entries(dir.clone(), 90, 2);
+        let remaining: usize = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .count();
+        assert_eq!(remaining, 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

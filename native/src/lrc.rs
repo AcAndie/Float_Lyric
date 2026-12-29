@@ -935,6 +935,16 @@ pub fn has_lrc_timestamps(text: &str) -> bool {
     false
 }
 
+/// Returns true if the raw LRC text contains at least one valid Enhanced LRC `<mm:ss.xx>`
+/// word timestamp tag, ignoring literal `<` characters like `<3` or arbitrary `<text>`.
+#[allow(dead_code)] // Wired into dsp_word_cache eligibility in Tasks 3-5
+pub fn lrc_has_enhanced_word_tags(raw: &str) -> bool {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .any(|line| find_next_enhanced_tag(line, 0) < line.len())
+}
+
 /// Fallback parser for plain (unsynced) lyrics: distributes words smoothly across the song duration.
 pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics {
     let mut parsed_lines: Vec<(String, Vec<String>)> = Vec::new();
@@ -2315,5 +2325,22 @@ mod tests {
             Some("Hoshi no shita de"),
             "KRC on J/K-Pop should prefer Romaji (type=0) over Chinese translation (type=1)"
         );
+    }
+
+    #[test]
+    fn test_lrc_has_enhanced_word_tags_distinguishes_elrc_from_plain_lrc_and_emoticons() {
+        assert!(lrc_has_enhanced_word_tags(
+            "[00:10.00] <00:10.00>Hello <00:10.50>world"
+        ));
+        assert!(lrc_has_enhanced_word_tags(
+            "[offset:0]\n[00:10.00] I <00:10.50>love <00:11.00>you"
+        ));
+        assert!(!lrc_has_enhanced_word_tags(
+            "[00:10.00] I <3 you forever"
+        ));
+        assert!(!lrc_has_enhanced_word_tags(
+            "[00:10.00] <3 and <text> are not timestamps"
+        ));
+        assert!(!lrc_has_enhanced_word_tags(""));
     }
 }

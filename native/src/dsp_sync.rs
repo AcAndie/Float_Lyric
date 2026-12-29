@@ -4,8 +4,10 @@
 #![allow(dead_code)]
 
 use crate::lrc::SyncedLine;
-use std::collections::VecDeque;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
 
 pub const DSP_FRAME_SIZE: usize = 2048;
 pub const DSP_TARGET_HOP_HZ: f64 = 50.0;
@@ -1252,6 +1254,229 @@ impl PlainVocalPacer {
     }
 }
 
+// ================================================================
+// 4. Syllable Estimator, Chorus Key & Independent dsp_word_cache
+// ================================================================
+
+pub const DSP_WORD_CACHE_VERSION: u8 = 1;
+pub const DSP_WORD_CACHE_TTL_SECS: i64 = 90 * 24 * 3600;
+pub const DSP_WORD_CACHE_MAX_ATTEMPTS: u8 = 3;
+pub const DSP_WORD_CACHE_COMPLETE_PCT: usize = 80;
+pub const DSP_WORD_CACHE_MIN_LINES: usize = 6;
+pub const DSP_WORD_CACHE_SHORT_PCT: usize = 35;
+pub const DSP_WORD_CACHE_MIN_AUDIBLE_SEC: f64 = 20.0;
+pub const DSP_WORD_CACHE_UPGRADE_MARGIN: f32 = 0.08;
+
+/// Estimates syllable count for a word token across Vietnamese, CJK/Kana/Hangul, and Latin scripts.
+pub fn estimate_word_syllables(word: &str, line_is_vietnamese: bool) -> usize {
+    let cjk_count = word
+        .chars()
+        .filter(|&c| crate::lrc::is_cjk_char(c))
+        .count();
+    if cjk_count > 0 {
+        return cjk_count;
+    }
+    if line_is_vietnamese {
+        return 1;
+    }
+    let folded = crate::providers::strip_vietnamese_diacritics(word);
+    let letters: Vec<char> = folded.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if letters.is_empty() {
+        return 1;
+    }
+
+    let mut groups = 0usize;
+    let mut in_vowel = false;
+    for &ch in &letters {
+        let is_vowel = matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+        if is_vowel {
+            if !in_vowel {
+                groups += 1;
+                in_vowel = true;
+            }
+        } else {
+            in_vowel = false;
+        }
+    }
+
+    let len = letters.len();
+    if groups > 1 && letters[len - 1] == 'e' && (len < 2 || letters[len - 2] != 'l') {
+        groups -= 1;
+    }
+    groups.clamp(1, 6)
+}
+
+/// Returns a normalized chorus matching key built from `align_tokens`, rejecting short lines (`< 3` tokens).
+pub fn normalized_chorus_key(line_text: &str) -> Option<String> {
+    let tokens = crate::align::align_tokens(line_text);
+    if tokens.len() < 3 {
+        return None;
+    }
+    Some(tokens.join(" "))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedLineWords {
+    pub confidence: f32,
+    pub words: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DspWordCacheEntry {
+    pub version: u8,
+    pub cached_at_unix: i64,
+    pub complete: bool,
+    pub attempts: u8,
+    pub eligible_lines: usize,
+    pub lines: HashMap<usize, CachedLineWords>,
+    pub chorus_templates: HashMap<String, CachedLineWords>,
+}
+
+/// Computes a cache key scoped identically to `AppConfig::get_track_time_map_for`,
+/// including provider and raw LRC hash so candidate switches invalidate automatically.
+pub fn dsp_word_cache_key(
+    video_id: &str,
+    track_sig: &str,
+    duration: f64,
+    provider: &str,
+    raw_lrc: &str,
+) -> String {
+    let vid = video_id.trim();
+    let scope = if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
+        format!("vid:{vid}")
+    } else {
+        crate::providers::track_offset_key(track_sig, duration)
+    };
+    let lrc_hash = crate::config::fnv1a_hex(raw_lrc);
+    crate::config::fnv1a_hex(&format!("{scope}|{provider}|{lrc_hash}"))
+}
+
+impl DspWordCacheEntry {
+    /// Merges newly learned line word timings into this cache entry and returns whether it should be persisted.
+    pub fn merge_session(
+        &mut self,
+        newly_learned: &[(usize, Option<String>, CachedLineWords)],
+        audible_sec: f64,
+        eligible_lines: usize,
+    ) -> bool {
+        if self.complete || eligible_lines == 0 {
+            return false;
+        }
+
+        let had_existing = !self.lines.is_empty() || self.attempts > 0 || self.cached_at_unix > 0;
+        let mut lines_updated = false;
+
+        for (line_idx, chorus_key, candidate) in newly_learned {
+            if !candidate.confidence.is_finite() || candidate.words.is_empty() {
+                continue;
+            }
+            let should_replace_line = match self.lines.get(line_idx) {
+                None => true,
+                Some(existing) => {
+                    candidate.confidence - existing.confidence
+                        >= DSP_WORD_CACHE_UPGRADE_MARGIN - 1e-5
+                }
+            };
+            if should_replace_line {
+                self.lines.insert(*line_idx, candidate.clone());
+                lines_updated = true;
+                if let Some(key) = chorus_key.as_deref().filter(|k| !k.is_empty()) {
+                    let should_replace_tpl = match self.chorus_templates.get(key) {
+                        None => true,
+                        Some(existing) => {
+                            candidate.confidence - existing.confidence
+                                >= DSP_WORD_CACHE_UPGRADE_MARGIN - 1e-5
+                        }
+                    };
+                    if should_replace_tpl {
+                        self.chorus_templates
+                            .insert(key.to_string(), candidate.clone());
+                    }
+                }
+            }
+        }
+
+        let safe_audible = if audible_sec.is_finite() {
+            audible_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let attempts_incremented = safe_audible >= DSP_WORD_CACHE_MIN_AUDIBLE_SEC;
+        if attempts_incremented {
+            self.attempts = self.attempts.saturating_add(1);
+        }
+
+        let covered_complete = self.lines.len().saturating_mul(100)
+            >= eligible_lines.saturating_mul(DSP_WORD_CACHE_COMPLETE_PCT);
+        if covered_complete || self.attempts >= DSP_WORD_CACHE_MAX_ATTEMPTS {
+            self.complete = true;
+        }
+
+        let meets_min_lines = self.lines.len() >= DSP_WORD_CACHE_MIN_LINES;
+        let meets_short_pct = self.lines.len().saturating_mul(100)
+            >= eligible_lines.saturating_mul(DSP_WORD_CACHE_SHORT_PCT);
+        let should_persist = meets_min_lines
+            || meets_short_pct
+            || (had_existing && lines_updated)
+            || attempts_incremented;
+
+        if should_persist {
+            self.version = DSP_WORD_CACHE_VERSION;
+            self.eligible_lines = eligible_lines;
+            self.cached_at_unix = crate::config::now_unix_secs();
+        }
+        should_persist
+    }
+}
+
+fn is_valid_dsp_cache_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn dsp_word_cache_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.json"))
+}
+
+pub fn load_dsp_word_cache_in(dir: &Path, key: &str) -> Option<DspWordCacheEntry> {
+    if !is_valid_dsp_cache_key(key) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(dsp_word_cache_path(dir, key)).ok()?;
+    let entry: DspWordCacheEntry = serde_json::from_str(&raw).ok()?;
+    if entry.version != DSP_WORD_CACHE_VERSION {
+        return None;
+    }
+    let now = crate::config::now_unix_secs();
+    if entry.cached_at_unix <= 0
+        || now.saturating_sub(entry.cached_at_unix) > DSP_WORD_CACHE_TTL_SECS
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+pub fn save_dsp_word_cache_in(dir: &Path, key: &str, entry: &DspWordCacheEntry) {
+    if !is_valid_dsp_cache_key(key) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(json) = serde_json::to_vec(entry) {
+        crate::config::write_file_atomic(&dsp_word_cache_path(dir, key), &json);
+    }
+}
+
+pub fn delete_dsp_word_cache_in(dir: &Path, key: &str) {
+    if !is_valid_dsp_cache_key(key) {
+        return;
+    }
+    let _ = std::fs::remove_file(dsp_word_cache_path(dir, key));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1892,5 +2117,193 @@ mod tests {
             "Discontinuity reset while holding must emit explicit Release"
         );
         assert!(gate.active_hold_lyric_sec().is_none());
+    }
+
+    #[test]
+    fn test_estimate_word_syllables_vietnamese_cjk_english() {
+        assert_eq!(estimate_word_syllables("thương", true), 1);
+        assert_eq!(estimate_word_syllables("nghiêng", true), 1);
+        assert_eq!(estimate_word_syllables("khúc", true), 1);
+
+        assert_eq!(estimate_word_syllables("東京", false), 2);
+        assert_eq!(estimate_word_syllables("ありがとう", false), 5);
+        assert_eq!(estimate_word_syllables("사랑해", false), 3);
+
+        assert_eq!(estimate_word_syllables("love", false), 1);
+        assert_eq!(estimate_word_syllables("table", false), 2);
+        assert_eq!(estimate_word_syllables("beautiful", false), 3);
+        assert_eq!(estimate_word_syllables("forever", false), 3);
+        assert_eq!(estimate_word_syllables("sky", false), 1);
+        assert_eq!(estimate_word_syllables("make", false), 1);
+    }
+
+    #[test]
+    fn test_normalized_chorus_key_rejects_short_fillers() {
+        assert_eq!(normalized_chorus_key("Oh yeah"), None);
+        assert_eq!(normalized_chorus_key("[Music]"), None);
+        assert_eq!(
+            normalized_chorus_key("Mình cùng đi qua bão giông"),
+            Some("minh cung di qua bao giong".to_string())
+        );
+    }
+
+    #[test]
+    fn test_dsp_word_cache_key_invalidates_on_candidate_switch_and_incremental_completion() {
+        let k1 = dsp_word_cache_key("abc123", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
+        let k2 = dsp_word_cache_key("abc123", "artist|song", 210.0, "netease", "[00:01.00] hello world");
+        let k3 = dsp_word_cache_key("abc123", "artist|song", 210.0, "lrclib", "[00:01.00] hello there");
+        let k_spotify = dsp_word_cache_key("", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
+        let k_tts = dsp_word_cache_key("tts:foo", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
+        let k_ytm = dsp_word_cache_key("ytm:bar", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k_spotify);
+        assert_eq!(k_spotify, k_tts);
+        assert_eq!(k_spotify, k_ytm);
+
+        let batch10: Vec<(usize, Option<String>, CachedLineWords)> = (0..10)
+            .map(|i| {
+                let ck = if i == 0 {
+                    Some("minh cung di qua bao giong".to_string())
+                } else {
+                    None
+                };
+                (
+                    i,
+                    ck,
+                    CachedLineWords {
+                        confidence: 0.70,
+                        words: vec![(0, 300), (300, 700)],
+                    },
+                )
+            })
+            .collect();
+
+        let mut entry = DspWordCacheEntry::default();
+        assert!(entry.merge_session(&batch10, 45.0, 32));
+        assert_eq!(entry.version, 1);
+        assert_eq!(entry.attempts, 1);
+        assert_eq!(entry.eligible_lines, 32);
+        assert!(!entry.complete);
+        assert_eq!(entry.lines.len(), 10);
+        assert!(entry.cached_at_unix > 0);
+        assert_eq!(
+            entry.chorus_templates.get("minh cung di qua bao giong").map(|w| w.confidence),
+            Some(0.70)
+        );
+
+        // Brief skip (8s < 20s, 0 new lines) must NOT increment attempts
+        entry.merge_session(&[], 8.0, 32);
+        assert_eq!(entry.attempts, 1);
+        assert!(!entry.complete);
+
+        // +0.03 confidence keeps old words; +0.10 replaces old words & chorus template
+        let minor = vec![(
+            0,
+            Some("minh cung di qua bao giong".to_string()),
+            CachedLineWords {
+                confidence: 0.73,
+                words: vec![(10, 310), (310, 710)],
+            },
+        )];
+        entry.merge_session(&minor, 5.0, 32);
+        assert_eq!(entry.lines[&0].words, vec![(0, 300), (300, 700)]);
+        assert_eq!(entry.chorus_templates["minh cung di qua bao giong"].words, vec![(0, 300), (300, 700)]);
+
+        let major = vec![(
+            0,
+            Some("minh cung di qua bao giong".to_string()),
+            CachedLineWords {
+                confidence: 0.80,
+                words: vec![(20, 320), (320, 720)],
+            },
+        )];
+        entry.merge_session(&major, 5.0, 32);
+        assert_eq!(entry.lines[&0].words, vec![(20, 320), (320, 720)]);
+        assert_eq!(entry.chorus_templates["minh cung di qua bao giong"].words, vec![(20, 320), (320, 720)]);
+
+        // Reaching 26/32 lines (>= 80%) sets complete = true, and subsequent calls return false without mutating
+        let more16: Vec<(usize, Option<String>, CachedLineWords)> = (10..26)
+            .map(|i| {
+                (
+                    i,
+                    None,
+                    CachedLineWords {
+                        confidence: 0.75,
+                        words: vec![(0, 400), (400, 800)],
+                    },
+                )
+            })
+            .collect();
+        assert!(entry.merge_session(&more16, 10.0, 32));
+        assert!(entry.complete);
+        let saved_attempts = entry.attempts;
+        assert!(!entry.merge_session(&[], 40.0, 32));
+        assert_eq!(entry.attempts, saved_attempts);
+
+        // Eligible lines == 0 returns false without mutating
+        let mut empty_eligible = DspWordCacheEntry::default();
+        assert!(!empty_eligible.merge_session(&[], 45.0, 0));
+        assert_eq!(empty_eligible.attempts, 0);
+
+        // Short song >= 35% (4/10 = 40%, < 6 lines) persists even with audible_sec < 20s
+        let mut short_song = DspWordCacheEntry::default();
+        let four_lines: Vec<(usize, Option<String>, CachedLineWords)> = (0..4)
+            .map(|i| {
+                (
+                    i,
+                    None,
+                    CachedLineWords {
+                        confidence: 0.72,
+                        words: vec![(0, 500), (500, 1000)],
+                    },
+                )
+            })
+            .collect();
+        assert!(short_song.merge_session(&four_lines, 12.0, 10));
+        assert_eq!(short_song.attempts, 0);
+        assert!(!short_song.complete);
+
+        // 0-line noisy track persists on audible_sec >= 20s and completes after 3 attempts
+        let mut noisy = DspWordCacheEntry::default();
+        assert!(noisy.merge_session(&[], 25.0, 20));
+        assert_eq!(noisy.attempts, 1);
+        assert!(!noisy.complete);
+        assert!(noisy.merge_session(&[], 25.0, 20));
+        assert_eq!(noisy.attempts, 2);
+        assert!(!noisy.complete);
+        assert!(noisy.merge_session(&[], 25.0, 20));
+        assert_eq!(noisy.attempts, 3);
+        assert!(noisy.complete);
+
+        // Disk round-trip, TTL expiration, invalid version rejection, and delete in temp dir
+        let dir = std::env::temp_dir().join(format!(
+            "float_lyric_dsp_cache_test_{}_{}",
+            std::process::id(),
+            crate::config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_dsp_word_cache_in(&dir, &k1, &entry);
+        let loaded = load_dsp_word_cache_in(&dir, &k1).expect("saved entry should load");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.lines.len(), 26);
+        assert!(loaded.complete);
+        assert_eq!(loaded.chorus_templates["minh cung di qua bao giong"].words, vec![(20, 320), (320, 720)]);
+
+        // Expired TTL rejected
+        let mut expired = entry.clone();
+        expired.cached_at_unix = crate::config::now_unix_secs() - DSP_WORD_CACHE_TTL_SECS - 10;
+        save_dsp_word_cache_in(&dir, &k2, &expired);
+        assert!(load_dsp_word_cache_in(&dir, &k2).is_none());
+
+        // Invalid version rejected
+        let mut bad_ver = entry.clone();
+        bad_ver.version = 2;
+        save_dsp_word_cache_in(&dir, &k3, &bad_ver);
+        assert!(load_dsp_word_cache_in(&dir, &k3).is_none());
+
+        delete_dsp_word_cache_in(&dir, &k1);
+        assert!(load_dsp_word_cache_in(&dir, &k1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
