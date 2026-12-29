@@ -909,6 +909,331 @@ impl LiveDspAligner {
     }
 }
 
+// ================================================================
+// 3. Mute-Safe Instrumental Pause Gate & Plain Vocal-Gated Pacing
+// ================================================================
+
+const PAUSE_GATE_ENGAGE_SEC: f64 = 2.8;
+const PAUSE_GATE_RESUME_SEC: f64 = 0.20;
+const PAUSE_GATE_MAX_HOLD_SEC: f64 = 45.0;
+const PAUSE_GATE_ANCHOR_MIN_DROP_SEC: f64 = 4.0;
+
+const PLAIN_INTRO_VOCAL_SEC: f64 = 0.35;
+const PLAIN_BREAK_ENGAGE_SEC: f64 = 2.5;
+const PLAIN_BREAK_RESUME_SEC: f64 = 0.20;
+const PLAIN_MAX_HOLD_SEC: f64 = 45.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PauseGateEvent {
+    HoldAt {
+        lyric_sec: f64,
+    },
+    Release {
+        /// Session-only paired anchor `(drop_start_media, drop_end_media, hold_lyric_sec)` emitted
+        /// iff the audible non-vocal instrumental break lasted >= 4.0s and ended on vocal return.
+        drop_anchor: Option<(f64, f64, f64)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveHold {
+    drop_start_media: f64,
+    lyric_sec: f64,
+}
+
+pub struct VocalPauseGate {
+    prev_media_t: Option<f64>,
+    non_vocal_sec: f64,
+    vocal_return_sec: f64,
+    active_hold: Option<ActiveHold>,
+    suppressed_until_vocal: bool,
+}
+
+impl VocalPauseGate {
+    pub fn new() -> Self {
+        Self {
+            prev_media_t: None,
+            non_vocal_sec: 0.0,
+            vocal_return_sec: 0.0,
+            active_hold: None,
+            suppressed_until_vocal: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_media_t = None;
+        self.non_vocal_sec = 0.0;
+        self.vocal_return_sec = 0.0;
+        self.active_hold = None;
+        self.suppressed_until_vocal = false;
+    }
+
+    pub fn active_hold_lyric_sec(&self) -> Option<f64> {
+        self.active_hold.map(|h| h.lyric_sec)
+    }
+
+    pub fn update(
+        &mut self,
+        frame: VocalFrame,
+        mapped_lyric_t: f64,
+        lyric_expects_vocal: bool,
+        next_line_start: Option<f64>,
+    ) -> Option<PauseGateEvent> {
+        if !frame.media_t.is_finite() || !mapped_lyric_t.is_finite() {
+            return None;
+        }
+        let dt = match self.prev_media_t {
+            Some(prev) => {
+                let d = frame.media_t - prev;
+                if !(0.0..=0.60).contains(&d) {
+                    self.reset();
+                    TEMPLATE_BIN_SEC
+                } else {
+                    d.max(0.005)
+                }
+            }
+            None => TEMPLATE_BIN_SEC,
+        };
+        self.prev_media_t = Some(frame.media_t);
+
+        // Digital silence / mute bypass: never hold or emit an anchor when player is muted!
+        if !frame.is_audible_audio {
+            self.non_vocal_sec = 0.0;
+            self.vocal_return_sec = 0.0;
+            self.suppressed_until_vocal = false;
+            if self.active_hold.take().is_some() {
+                return Some(PauseGateEvent::Release { drop_anchor: None });
+            }
+            return None;
+        }
+
+        if let Some(hold) = self.active_hold {
+            if frame.vocal_prob >= 0.48 {
+                self.vocal_return_sec += dt;
+                if self.vocal_return_sec >= PAUSE_GATE_RESUME_SEC {
+                    self.active_hold = None;
+                    self.non_vocal_sec = 0.0;
+                    self.vocal_return_sec = 0.0;
+                    let drop_end = (frame.media_t - PAUSE_GATE_RESUME_SEC).max(hold.drop_start_media);
+                    let drop_anchor = if (drop_end - hold.drop_start_media)
+                        >= PAUSE_GATE_ANCHOR_MIN_DROP_SEC
+                    {
+                        Some((hold.drop_start_media, drop_end, hold.lyric_sec))
+                    } else {
+                        None
+                    };
+                    return Some(PauseGateEvent::Release { drop_anchor });
+                }
+            } else {
+                self.vocal_return_sec = 0.0;
+                if (frame.media_t - hold.drop_start_media) >= PAUSE_GATE_MAX_HOLD_SEC {
+                    self.active_hold = None;
+                    self.non_vocal_sec = 0.0;
+                    self.suppressed_until_vocal = true;
+                    return Some(PauseGateEvent::Release { drop_anchor: None });
+                }
+            }
+            return None;
+        }
+
+        if self.suppressed_until_vocal {
+            if frame.vocal_prob >= 0.48 {
+                self.vocal_return_sec += dt;
+                if self.vocal_return_sec >= PAUSE_GATE_RESUME_SEC {
+                    self.suppressed_until_vocal = false;
+                    self.vocal_return_sec = 0.0;
+                }
+            } else {
+                self.vocal_return_sec = 0.0;
+            }
+            return None;
+        }
+
+        if frame.vocal_prob < 0.22 && lyric_expects_vocal {
+            self.non_vocal_sec += dt;
+            if self.non_vocal_sec >= PAUSE_GATE_ENGAGE_SEC {
+                let safe_mapped = mapped_lyric_t.max(0.0);
+                let hold_lyric = match next_line_start {
+                    Some(ns) if ns > safe_mapped && (ns - safe_mapped) <= 2.5 => {
+                        (ns - 0.08).max(safe_mapped)
+                    }
+                    _ => safe_mapped,
+                };
+                self.active_hold = Some(ActiveHold {
+                    drop_start_media: frame.media_t,
+                    lyric_sec: hold_lyric,
+                });
+                self.vocal_return_sec = 0.0;
+                return Some(PauseGateEvent::HoldAt {
+                    lyric_sec: hold_lyric,
+                });
+            }
+        } else {
+            self.non_vocal_sec = 0.0;
+        }
+
+        None
+    }
+}
+
+pub struct PlainVocalPacer {
+    total_lyric_span: f64,
+    track_duration: f64,
+    pace_rate: f64,
+    pos: f64,
+    waiting_for_intro: bool,
+    intro_wait_sec: f64,
+    intro_vocal_sec: f64,
+    frozen_in_break: bool,
+    break_non_vocal_sec: f64,
+    break_hold_sec: f64,
+    break_resume_sec: f64,
+    suppressed_break_until_vocal: bool,
+}
+
+impl PlainVocalPacer {
+    pub fn new(total_lyric_span: f64, track_duration: f64) -> Self {
+        let span = if total_lyric_span.is_finite() {
+            total_lyric_span.max(5.0)
+        } else {
+            120.0
+        };
+        let dur = if track_duration.is_finite() {
+            track_duration.max(10.0)
+        } else {
+            span
+        };
+        let pace_rate = (span / (dur * 0.80).max(10.0)).clamp(0.65, 1.35);
+        Self {
+            total_lyric_span: span,
+            track_duration: dur,
+            pace_rate,
+            pos: 0.0,
+            waiting_for_intro: true,
+            intro_wait_sec: 0.0,
+            intro_vocal_sec: 0.0,
+            frozen_in_break: false,
+            break_non_vocal_sec: 0.0,
+            break_hold_sec: 0.0,
+            break_resume_sec: 0.0,
+            suppressed_break_until_vocal: false,
+        }
+    }
+
+    pub fn current_pos(&self) -> f64 {
+        self.pos
+    }
+
+    pub fn reset_for_seek(&mut self, new_media_t: f64) {
+        let safe_t = if new_media_t.is_finite() {
+            new_media_t.max(0.0)
+        } else {
+            0.0
+        };
+        let ratio = (safe_t / self.track_duration).clamp(0.0, 1.0);
+        self.pos = ratio * self.total_lyric_span;
+        self.waiting_for_intro = safe_t <= 1.0;
+        self.intro_wait_sec = 0.0;
+        self.intro_vocal_sec = 0.0;
+        self.frozen_in_break = false;
+        self.break_non_vocal_sec = 0.0;
+        self.break_hold_sec = 0.0;
+        self.break_resume_sec = 0.0;
+        self.suppressed_break_until_vocal = false;
+    }
+
+    pub fn update(&mut self, frame: VocalFrame, dt_sec: f64) -> f64 {
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        if dt <= 0.0 {
+            return self.pos;
+        }
+
+        // Mute bypass: never stall intro or mid-song pacing during digital silence
+        if !frame.is_audible_audio {
+            self.waiting_for_intro = false;
+            self.frozen_in_break = false;
+            self.break_non_vocal_sec = 0.0;
+            self.break_hold_sec = 0.0;
+            self.break_resume_sec = 0.0;
+            self.suppressed_break_until_vocal = false;
+            self.pos = (self.pos + dt * self.pace_rate).min(self.total_lyric_span);
+            return self.pos;
+        }
+
+        if self.waiting_for_intro {
+            if frame.vocal_prob >= 0.50 {
+                self.intro_vocal_sec += dt;
+                if self.intro_vocal_sec >= PLAIN_INTRO_VOCAL_SEC {
+                    self.waiting_for_intro = false;
+                    self.pos = (self.pos + dt * self.pace_rate).min(self.total_lyric_span);
+                }
+            } else {
+                self.intro_vocal_sec = 0.0;
+                self.intro_wait_sec += dt;
+                if self.intro_wait_sec >= PLAIN_MAX_HOLD_SEC {
+                    self.waiting_for_intro = false;
+                }
+            }
+            return self.pos;
+        }
+
+        if self.frozen_in_break {
+            if frame.vocal_prob >= 0.48 {
+                self.break_resume_sec += dt;
+                if self.break_resume_sec >= PLAIN_BREAK_RESUME_SEC {
+                    self.frozen_in_break = false;
+                    self.break_non_vocal_sec = 0.0;
+                    self.break_hold_sec = 0.0;
+                    self.break_resume_sec = 0.0;
+                    self.pos = (self.pos + dt * self.pace_rate).min(self.total_lyric_span);
+                }
+            } else {
+                self.break_resume_sec = 0.0;
+                self.break_hold_sec += dt;
+                if self.break_hold_sec >= PLAIN_MAX_HOLD_SEC {
+                    self.frozen_in_break = false;
+                    self.break_non_vocal_sec = 0.0;
+                    self.break_hold_sec = 0.0;
+                    self.suppressed_break_until_vocal = true;
+                }
+            }
+            return self.pos;
+        }
+
+        self.pos = (self.pos + dt * self.pace_rate).min(self.total_lyric_span);
+
+        if self.suppressed_break_until_vocal {
+            if frame.vocal_prob >= 0.48 {
+                self.break_resume_sec += dt;
+                if self.break_resume_sec >= PLAIN_BREAK_RESUME_SEC {
+                    self.suppressed_break_until_vocal = false;
+                    self.break_resume_sec = 0.0;
+                }
+            } else {
+                self.break_resume_sec = 0.0;
+            }
+            return self.pos;
+        }
+
+        if frame.vocal_prob < 0.22 {
+            self.break_non_vocal_sec += dt;
+            if self.break_non_vocal_sec >= PLAIN_BREAK_ENGAGE_SEC {
+                self.frozen_in_break = true;
+                self.break_hold_sec = 0.0;
+                self.break_resume_sec = 0.0;
+            }
+        } else {
+            self.break_non_vocal_sec = 0.0;
+        }
+
+        self.pos
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1594,224 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_pause_gate_holds_audible_dj_drop_and_emits_paired_anchor() {
+        let mut gate = VocalPauseGate::new();
+        let mut held_events = 0usize;
+        let mut drop_anchor: Option<(f64, f64, f64)> = None;
+
+        // 0..10s singing
+        for s in 0..500 {
+            let t = s as f64 * 0.02;
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.80,
+                vocal_energy: 0.6,
+                onset_flux: 0.0,
+            };
+            assert!(gate.update(f, t, true, Some(t + 1.0)).is_none());
+        }
+
+        // 10..22s audible non-vocal DJ drop while lyrics expect singing (next line at 13.0)
+        for s in 500..1100 {
+            let t = s as f64 * 0.02;
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.10,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            };
+            if let Some(PauseGateEvent::HoldAt { .. }) = gate.update(f, t, true, Some(13.0)) {
+                held_events += 1;
+            }
+        }
+        assert!(held_events >= 1, "Expected PauseGate HoldAt after ~2.8s audible non-vocal drop");
+        assert!(gate.active_hold_lyric_sec().is_some());
+
+        // 22..24s vocals return
+        for s in 1100..1200 {
+            let t = s as f64 * 0.02;
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.78,
+                vocal_energy: 0.6,
+                onset_flux: 0.0,
+            };
+            if let Some(PauseGateEvent::Release { drop_anchor: da }) =
+                gate.update(f, t, true, Some(13.0))
+            {
+                drop_anchor = da;
+            }
+        }
+        let (ds, de, hl) = drop_anchor.expect("Expected paired drop anchor for >=4s audible break");
+        assert!((de - ds) >= 4.0, "Drop span should be >= 4.0s, got {:.2}s", de - ds);
+        assert!((12.5..=13.0).contains(&hl), "Hold lyric sec should be just before 13.0, got {hl:.2}");
+        assert!(gate.active_hold_lyric_sec().is_none());
+    }
+
+    #[test]
+    fn test_pause_gate_bypasses_and_releases_on_digital_silence_mute() {
+        let mut gate = VocalPauseGate::new();
+
+        // 10s of digital silence (muted player) -> NEVER holds!
+        for s in 0..500 {
+            let t = s as f64 * 0.02;
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: false,
+                vocal_prob: 0.0,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            };
+            assert!(gate.update(f, t, true, Some(t + 1.0)).is_none());
+        }
+        assert!(gate.active_hold_lyric_sec().is_none());
+
+        // Enter audible hold for 5s, then user mutes -> must immediately release WITHOUT anchor!
+        let mut got_hold = false;
+        for s in 500..750 {
+            let t = s as f64 * 0.02;
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.05,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            };
+            if matches!(gate.update(f, t, true, Some(14.0)), Some(PauseGateEvent::HoldAt { .. })) {
+                got_hold = true;
+            }
+        }
+        assert!(got_hold);
+
+        let mute_ev = gate.update(
+            VocalFrame {
+                media_t: 15.02,
+                is_audible_audio: false,
+                vocal_prob: 0.0,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            },
+            15.02,
+            true,
+            Some(14.0),
+        );
+        assert_eq!(mute_ev, Some(PauseGateEvent::Release { drop_anchor: None }));
+        assert!(gate.active_hold_lyric_sec().is_none());
+    }
+
+    #[test]
+    fn test_pause_gate_caps_hold_at_45s() {
+        let mut gate = VocalPauseGate::new();
+        let mut released_no_anchor = false;
+        for s in 0..2600 {
+            let t = s as f64 * 0.02; // 0..52s continuous audible instrumental
+            let f = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.05,
+                vocal_energy: 0.0,
+                onset_flux: 0.0,
+            };
+            if let Some(PauseGateEvent::Release { drop_anchor: None }) =
+                gate.update(f, t, true, Some(5.0))
+            {
+                released_no_anchor = true;
+                break;
+            }
+        }
+        assert!(released_no_anchor, "PauseGate must release with no anchor at 45s cap");
+        assert!(gate.active_hold_lyric_sec().is_none());
+    }
+
+    #[test]
+    fn test_plain_vocal_pacer_waits_for_intro_freezes_on_audible_break_and_ignores_mute() {
+        let mut pacer = PlainVocalPacer::new(150.0, 180.0);
+
+        // 1. 8s audible non-vocal intro -> stays at 0.0
+        for s in 0..400 {
+            let t = s as f64 * 0.02;
+            pacer.update(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: true,
+                    vocal_prob: 0.08,
+                    vocal_energy: 0.0,
+                    onset_flux: 0.0,
+                },
+                0.02,
+            );
+        }
+        assert_eq!(pacer.current_pos(), 0.0);
+
+        // 2. 5s singing -> advances cleanly (> 3.0s)
+        for s in 400..650 {
+            let t = s as f64 * 0.02;
+            pacer.update(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: true,
+                    vocal_prob: 0.78,
+                    vocal_energy: 0.5,
+                    onset_flux: 0.0,
+                },
+                0.02,
+            );
+        }
+        let after_sing = pacer.current_pos();
+        assert!(after_sing > 3.0, "Expected plain pacer to advance >3s while singing, got {after_sing:.2}");
+
+        // 3. 6s audible instrumental break -> freezes after 2.5s
+        let mut pos_at_3s = 0.0;
+        for s in 650..950 {
+            let t = s as f64 * 0.02;
+            let p = pacer.update(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: true,
+                    vocal_prob: 0.10,
+                    vocal_energy: 0.0,
+                    onset_flux: 0.0,
+                },
+                0.02,
+            );
+            if s == 800 {
+                pos_at_3s = p;
+            }
+        }
+        let after_break = pacer.current_pos();
+        assert!(
+            (after_break - pos_at_3s).abs() < 0.05,
+            "Plain pacer must freeze after 2.5s audible break: at_3s={pos_at_3s:.2}, end={after_break:.2}"
+        );
+
+        // 4. 6s muted digital silence -> advances normally (mute bypass!)
+        for s in 950..1250 {
+            let t = s as f64 * 0.02;
+            pacer.update(
+                VocalFrame {
+                    media_t: t,
+                    is_audible_audio: false,
+                    vocal_prob: 0.0,
+                    vocal_energy: 0.0,
+                    onset_flux: 0.0,
+                },
+                0.02,
+            );
+        }
+        assert!(
+            pacer.current_pos() > after_break + 3.5,
+            "Plain pacer must bypass freezing when muted: before={after_break:.2}, after={:.2}",
+            pacer.current_pos()
+        );
+
+        // 5. Seek to 90s / 180s re-anchors proportionally near 50% of 150s span (= 75s)
+        pacer.reset_for_seek(90.0);
+        assert!((pacer.current_pos() - 75.0).abs() < 1.0);
     }
 }
