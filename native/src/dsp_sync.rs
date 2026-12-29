@@ -1,8 +1,6 @@
 //! 100% pure-Rust, zero-AI Audio DSP Singing Voice Detection, Live Alignment & Pacing Engine.
 //! Platform-independent (Win32-free) so every DSP component is deterministically unit-testable.
 
-#![allow(dead_code)]
-
 use crate::lrc::{LyricWordBubble, SyncedLine};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -127,22 +125,6 @@ impl VocalFrontEnd {
             smoothed_prob: 0.0,
             smoothed_energy: 0.0,
         }
-    }
-
-    pub fn reset(&mut self) {
-        self.mid_ring.fill(0.0);
-        self.side_ring.fill(0.0);
-        self.ring_pos = 0;
-        self.samples_since_hop = 0;
-        self.total_samples_pushed = 0;
-        self.prev_masked_mag.fill(0.0);
-        self.mod_ring.fill(0.0);
-        self.mod_pos = 0;
-        self.mod_filled = 0;
-        self.noise_floor_rms = self.silence_linear_rms;
-        self.peak_vocal_rms = 0.05;
-        self.smoothed_prob = 0.0;
-        self.smoothed_energy = 0.0;
     }
 
     pub fn push_stereo_interleaved(
@@ -626,10 +608,6 @@ impl LiveDspAligner {
             total_vocal_sec: 0.0,
             last_eval_media_t: -10.0,
         }
-    }
-
-    pub fn current_offset_sec(&self) -> f64 {
-        self.current_offset_sec
     }
 
     pub fn is_aligned(&self) -> bool {
@@ -1144,6 +1122,7 @@ impl PlainVocalPacer {
         }
     }
 
+    #[cfg(test)]
     pub fn current_pos(&self) -> f64 {
         self.pos
     }
@@ -1776,7 +1755,6 @@ pub struct SyllableWordLearner {
     syllables_per_line: Vec<Vec<usize>>,
     chorus_keys: Vec<Option<String>>,
     eligible: Vec<bool>,
-    eligible_line_count: usize,
     best_confidences: HashMap<usize, f32>,
     active_line_idx: Option<usize>,
     active_frames: Vec<(f64, VocalFrame)>,
@@ -1794,7 +1772,6 @@ impl SyllableWordLearner {
         let mut syllables_per_line = Vec::with_capacity(lines.len());
         let mut chorus_keys = Vec::with_capacity(lines.len());
         let mut eligible = Vec::with_capacity(lines.len());
-        let mut eligible_line_count = 0usize;
 
         for (i, line) in lines.iter().enumerate() {
             let words = words_per_line.get(i).map(Vec::as_slice).unwrap_or(&[]);
@@ -1808,9 +1785,6 @@ impl SyllableWordLearner {
                 && line.end_time > line.start_time + LEARNER_MIN_LINE_SPAN_SEC;
             let is_eligible = valid_span
                 && (LEARNER_MIN_WORDS..=LEARNER_MAX_WORDS).contains(&words.len());
-            if is_eligible {
-                eligible_line_count += 1;
-            }
             syllables_per_line.push(sylls);
             chorus_keys.push(normalized_chorus_key(&line.text));
             eligible.push(is_eligible);
@@ -1821,7 +1795,6 @@ impl SyllableWordLearner {
             syllables_per_line,
             chorus_keys,
             eligible,
-            eligible_line_count,
             best_confidences: already_learned
                 .iter()
                 .filter(|(_, &c)| c.is_finite())
@@ -1842,8 +1815,9 @@ impl SyllableWordLearner {
         self.prev_lyric_t = None;
     }
 
+    #[cfg(test)]
     pub fn eligible_line_count(&self) -> usize {
-        self.eligible_line_count
+        self.eligible.iter().filter(|&&e| e).count()
     }
 
     pub fn audible_sec(&self) -> f64 {
@@ -3281,5 +3255,209 @@ mod tests {
         }
         let upd2 = emitted2.expect("NaN already_learned entry must be sanitized away");
         assert!(upd2.timing.confidence.is_finite() && upd2.timing.confidence >= 0.62);
+    }
+
+    #[test]
+    fn test_milestone2_e2e_learn_propagate_cache_and_export_enhanced_lrc() {
+        let raw_lrc = "[00:10.00] Mình cùng đi qua bão giông\n\
+                       [00:14.20] Một đêm mưa rơi thật khẽ bên hiên nhà\n\
+                       [00:19.00] Mình cùng đi qua bão giông\n\
+                       [00:23.40] Chờ ánh nắng mai về\n";
+        assert!(
+            !crate::lrc::lrc_has_enhanced_word_tags(raw_lrc),
+            "Input standard line-level LRC must not contain enhanced word tags"
+        );
+
+        let mut synced = crate::lrc::parse_lrc_full(raw_lrc, 30.0);
+        assert_eq!(synced.lines.len(), 4);
+        let c1_start = synced.lines[0].start_time;
+        let c1_end = synced.lines[0].end_time;
+        let c1_span = c1_end - c1_start;
+        let c2_span = synced.lines[2].end_time - synced.lines[2].start_time;
+        assert!(
+            (0.75..=1.25).contains(&(c2_span / c1_span)),
+            "Chorus 2 span ({c2_span:.2}s) must be compatible with Chorus 1 span ({c1_span:.2}s)"
+        );
+
+        let words_per_line: Vec<Vec<String>> = synced
+            .lines
+            .iter()
+            .map(|l| {
+                synced.bubbles[l.word_start_idx..l.word_end_idx]
+                    .iter()
+                    .map(|b| b.text.clone())
+                    .collect()
+            })
+            .collect();
+        let initial_c1_starts: Vec<f64> = synced.bubbles
+            [synced.lines[0].word_start_idx..synced.lines[0].word_end_idx]
+            .iter()
+            .map(|b| b.start_time)
+            .collect();
+
+        let mut learner =
+            SyllableWordLearner::new(synced.lines.clone(), words_per_line, &HashMap::new());
+        let eligible_lines = learner.eligible_line_count();
+        assert_eq!(eligible_lines, 4);
+
+        // Non-uniform syllable onset bursts across Chorus 1
+        let onset_fracs = [0.04, 0.13, 0.26, 0.54, 0.72, 0.86];
+        let true_onsets: Vec<f64> = onset_fracs
+            .iter()
+            .map(|&f| c1_start + f * c1_span)
+            .collect();
+
+        let mut emitted: Option<LearnedLineUpdate> = None;
+        let t_start = c1_start - 0.5;
+        let t_end = c1_end + 0.5;
+        let total_steps = ((t_end - t_start) / 0.02).ceil() as usize;
+        for step in 0..=total_steps {
+            let t = t_start + step as f64 * 0.02;
+            let flux = true_onsets
+                .iter()
+                .map(|&on| {
+                    let dt = (t - on).abs();
+                    if dt <= 0.011 {
+                        0.92
+                    } else if dt <= 0.031 {
+                        0.30
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(0.01f32, f32::max);
+            let frame = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.84,
+                vocal_energy: 0.68,
+                onset_flux: flux,
+            };
+            if let Some(upd) = learner.push_frame(frame, t, false) {
+                emitted = Some(upd);
+            }
+        }
+
+        let update = emitted.expect("SyllableWordLearner must emit update for Chorus 1");
+        assert_eq!(update.line_idx, 0);
+        assert!(
+            update.timing.confidence >= 0.62,
+            "Expected confidence >= 0.62, got {:.3}",
+            update.timing.confidence
+        );
+        let chorus_key = update
+            .chorus_key
+            .clone()
+            .expect("Chorus 1 must produce a normalized chorus key");
+
+        // Propagate to Chorus 1 & Chorus 2 and verify global bubble monotonicity (>= 0.045s)
+        let updated =
+            propagate_learned_line_to_lyrics(&synced.lines, &mut synced.bubbles, &update);
+        assert_eq!(updated, vec![0, 2]);
+        for i in 1..synced.bubbles.len() {
+            assert!(
+                synced.bubbles[i].start_time >= synced.bubbles[i - 1].start_time + 0.045,
+                "Bubble {i} violated monotonicity: {} vs {}",
+                synced.bubbles[i].start_time,
+                synced.bubbles[i - 1].start_time
+            );
+        }
+
+        let learned_c1_starts: Vec<f64> = synced.bubbles
+            [synced.lines[0].word_start_idx..synced.lines[0].word_end_idx]
+            .iter()
+            .map(|b| b.start_time)
+            .collect();
+        let learned_c2_starts: Vec<f64> = synced.bubbles
+            [synced.lines[2].word_start_idx..synced.lines[2].word_end_idx]
+            .iter()
+            .map(|b| b.start_time)
+            .collect();
+        assert!(
+            learned_c1_starts
+                .iter()
+                .zip(initial_c1_starts.iter())
+                .any(|(a, b)| (a - b).abs() > 0.10),
+            "Learned timings should differ meaningfully from uniform line-level split"
+        );
+
+        // Exercise dsp_word_cache merge + save + load roundtrip in a temporary directory
+        let cache_key =
+            dsp_word_cache_key("e2e_vid", "artist|song", 30.0, "lrclib", raw_lrc);
+        let mut entry = DspWordCacheEntry::default();
+        let batch = vec![(
+            update.line_idx,
+            update.chorus_key.clone(),
+            update.timing.clone(),
+        )];
+        assert!(entry.merge_session(&batch, 25.0, eligible_lines));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "float_lyric_m2_e2e_cache_{}_{}",
+            std::process::id(),
+            crate::config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        save_dsp_word_cache_in(&temp_dir, &cache_key, &entry);
+        let loaded = load_dsp_word_cache_in(&temp_dir, &cache_key);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let loaded = loaded.expect("Saved dsp_word_cache entry must deserialize cleanly");
+        assert_eq!(loaded.version, entry.version);
+        assert_eq!(loaded.cached_at_unix, entry.cached_at_unix);
+        assert_eq!(loaded.complete, entry.complete);
+        assert_eq!(loaded.attempts, entry.attempts);
+        assert_eq!(loaded.eligible_lines, entry.eligible_lines);
+        assert_eq!(loaded.lines, entry.lines);
+        assert_eq!(loaded.chorus_templates, entry.chorus_templates);
+        assert_eq!(loaded.lines.get(&0), Some(&update.timing));
+        assert_eq!(loaded.chorus_templates.get(&chorus_key), Some(&update.timing));
+
+        // Export Enhanced LRC, verify tag presence, re-parse, and verify exact centisecond roundtrip
+        let exported = crate::lrc::export_warped_lrc(
+            &synced.lines,
+            &synced.bubbles,
+            &crate::clock::LyricTimeMap::default(),
+        );
+        assert!(
+            crate::lrc::lrc_has_enhanced_word_tags(&exported),
+            "Exported LRC must contain enhanced word tags:\n{exported}"
+        );
+
+        let reparsed = crate::lrc::parse_lrc_full(&exported, 30.0);
+        assert_eq!(reparsed.lines.len(), 4);
+        let reparsed_c1_starts: Vec<f64> = reparsed.bubbles
+            [reparsed.lines[0].word_start_idx..reparsed.lines[0].word_end_idx]
+            .iter()
+            .map(|b| b.start_time)
+            .collect();
+        let reparsed_c2_starts: Vec<f64> = reparsed.bubbles
+            [reparsed.lines[2].word_start_idx..reparsed.lines[2].word_end_idx]
+            .iter()
+            .map(|b| b.start_time)
+            .collect();
+
+        assert_eq!(reparsed_c1_starts.len(), learned_c1_starts.len());
+        for (i, (&got, &expected)) in reparsed_c1_starts
+            .iter()
+            .zip(learned_c1_starts.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - expected).abs() <= 0.015,
+                "Chorus 1 word {i} roundtrip mismatch: got {got:.3}s, expected {expected:.3}s"
+            );
+        }
+        assert_eq!(reparsed_c2_starts.len(), learned_c2_starts.len());
+        for (i, (&got, &expected)) in reparsed_c2_starts
+            .iter()
+            .zip(learned_c2_starts.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - expected).abs() <= 0.015,
+                "Chorus 2 word {i} roundtrip mismatch: got {got:.3}s, expected {expected:.3}s"
+            );
+        }
     }
 }

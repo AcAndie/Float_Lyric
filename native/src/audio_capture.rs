@@ -3,8 +3,6 @@
 //! Strict process isolation: ONLY `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`
 //! (Windows 10 Build >= 19041 / Windows 11) is used — NEVER falls back to global system loopback.
 
-#![allow(dead_code)]
-
 use crate::clock::{LyricTimeMap, TimeAnchor};
 use crate::dsp_sync::{
     DspLockUpdate, LearnedLineUpdate, LiveDspAligner, PauseGateEvent, PlainVocalPacer,
@@ -454,6 +452,8 @@ const _: () = assert!(
 pub(crate) struct PinnedLoopbackActivation {
     // Field order matters: `raw_pv` drops before `params` (and `RawBlobPropVariant` has no Drop).
     raw_pv: Box<RawBlobPropVariant>,
+    // Retained in non-test builds so `raw_pv.blob.p_blob_data` stays valid until `ActivationHandler` drops.
+    #[allow(dead_code)]
     params: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
 }
 
