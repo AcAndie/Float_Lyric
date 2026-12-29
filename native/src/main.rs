@@ -19,7 +19,9 @@ mod window;
 
 use bridge_http::{BridgeControlRequest, DiagnosticsResponse, ExtensionMediaPacket};
 use clock::{LyricTimeMap, MediaClock};
-use config::{is_autostart_enabled, load_config, prune_disk_cache, prune_resolve_cache};
+use config::{
+    is_autostart_enabled, load_config, prune_disk_cache, prune_dsp_word_cache, prune_resolve_cache,
+};
 use lyrics::LyricsFetcher;
 use providers::metadata::TrackContext;
 use providers::VersionKind;
@@ -243,10 +245,11 @@ fn main() -> windows::core::Result<()> {
             .recv()
             .expect("Failed to initialize background Tokio runtime");
 
-        // Background housekeeping: prune stale lrc_cache (>90d / >800 files) & resolve_cache (>30d / >600 files)
+        // Background housekeeping: prune stale lrc_cache (>90d / >800 files), resolve_cache (>30d / >600 files), & dsp_word_cache (>90d / >600 files)
         rt_handle.spawn_blocking(|| {
             prune_disk_cache(90, 800);
             prune_resolve_cache(30, 600);
+            prune_dsp_word_cache(90, 600);
         });
 
         let fetcher = Arc::new(LyricsFetcher::new());
@@ -422,6 +425,15 @@ fn main() -> windows::core::Result<()> {
             dsp_last_lock_kind: None,
             dsp_last_clock_sync: now,
             plain_upgraded_by_cc: false,
+            dsp_word_cache_key: String::new(),
+            dsp_word_cache_complete: false,
+            dsp_learned_from_cache: false,
+            dsp_applied_word_timings: false,
+            dsp_eligible_line_count: 0,
+            dsp_learned_confidences: std::collections::HashMap::new(),
+            dsp_session_learned_words: std::collections::HashMap::new(),
+            dsp_session_audible_sec: 0.0,
+            dsp_word_attempt_recorded: false,
             ext_rx,
             control_rx,
             diag_rx,

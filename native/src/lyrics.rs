@@ -885,6 +885,7 @@ impl LyricsFetcher {
             tokio::task::spawn_blocking(|| {
                 crate::config::prune_disk_cache(90, 800);
                 crate::config::prune_resolve_cache(30, 600);
+                crate::config::prune_dsp_word_cache(90, 600);
             });
         }
     }

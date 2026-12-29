@@ -1066,7 +1066,6 @@ pub fn has_lrc_timestamps(text: &str) -> bool {
 
 /// Returns true if the raw LRC text contains at least one valid Enhanced LRC `<mm:ss.xx>`
 /// word timestamp tag, ignoring literal `<` characters like `<3` or arbitrary `<text>`.
-#[allow(dead_code)] // Wired into dsp_word_cache eligibility in Tasks 3-5
 pub fn lrc_has_enhanced_word_tags(raw: &str) -> bool {
     raw.lines()
         .map(str::trim)

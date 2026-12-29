@@ -1176,6 +1176,7 @@ pub unsafe extern "system" fn wnd_proc(
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(app) = g.as_mut() {
                         app.flush_pending_config_save();
+                        app.flush_dsp_word_cache();
                         app.pacer.stop();
                         app.smtc_ctrl.stop();
                         app.audio_ctrl.shutdown();

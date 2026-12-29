@@ -15,17 +15,23 @@ use crate::bridge_http::{
     ExtensionMediaPacket, RemoteControlPatch, SyncPreviewLine,
 };
 use crate::clock::{AutoSyncSource, LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
-use crate::dsp_sync::{DspLockKind, PauseGateEvent};
 use crate::config::{
-    app_data_dir, cache_dir, is_autostart_enabled, normalize_hex_color, resolve_cache_dir,
-    save_config, set_autostart_enabled, AiConfig, AiProvider, AppConfig, DisplayMode, ThemeId,
+    app_data_dir, cache_dir, dsp_word_cache_dir, is_autostart_enabled, normalize_hex_color,
+    resolve_cache_dir, save_config, set_autostart_enabled, AiConfig, AiProvider, AppConfig,
+    DisplayMode, ThemeId,
+};
+use crate::dsp_sync::{
+    delete_dsp_word_cache_in, dsp_word_cache_key, load_dsp_word_cache_in, normalized_chorus_key,
+    propagate_learned_line_to_lyrics, save_dsp_word_cache_in, CachedLineWords, DspLockKind,
+    DspWordCacheEntry, PauseGateEvent, DSP_WORD_CACHE_MIN_AUDIBLE_SEC,
 };
 use crate::logger;
 use crate::lrc::{
-    compute_organic_flow_x, compute_word_emphasis, detect_lyric_format, export_warped_lrc,
-    get_launch_seed, parse_any_lyrics, parse_lrc_full, parse_youtube_captions_full,
-    split_line_into_words, stagger_flow_x, LyricFormat, LyricWordBubble, SyncedLine,
-    YoutubeCaptionCue, SHOWCASE_ENHANCED_LRC,
+    apply_line_relative_word_timings, compute_organic_flow_x, compute_word_emphasis,
+    detect_lyric_format, export_warped_lrc, get_launch_seed, lrc_has_enhanced_word_tags,
+    parse_any_lyrics, parse_lrc_full, parse_youtube_captions_full, split_line_into_words,
+    stagger_flow_x, LyricFormat, LyricWordBubble, SyncedLine, YoutubeCaptionCue,
+    SHOWCASE_ENHANCED_LRC,
 };
 use crate::lyrics::{
     clear_cached_entry_for_ctx, clear_manual_override_for, has_manual_override,
@@ -62,6 +68,7 @@ use crate::updater::{
 use crate::window::{
     compute_corner_pos, is_fullscreen_app_active, VsyncPacer, WakeSender, WindowAction,
 };
+use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, RwLock};
@@ -729,6 +736,15 @@ pub struct AppState {
     pub dsp_last_lock_kind: Option<DspLockKind>,
     pub dsp_last_clock_sync: Instant,
     pub plain_upgraded_by_cc: bool,
+    pub dsp_word_cache_key: String,
+    pub dsp_word_cache_complete: bool,
+    pub dsp_learned_from_cache: bool,
+    pub dsp_applied_word_timings: bool,
+    pub dsp_eligible_line_count: usize,
+    pub dsp_learned_confidences: HashMap<usize, f32>,
+    pub dsp_session_learned_words: HashMap<usize, (Option<String>, CachedLineWords)>,
+    pub dsp_session_audible_sec: f64,
+    pub dsp_word_attempt_recorded: bool,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
     pub diag_rx: UnboundedReceiver<tokio::sync::oneshot::Sender<DiagnosticsResponse>>,
@@ -842,6 +858,8 @@ impl AppState {
     /// (stop, SMTC change, video change, SPA identity upgrade, showcase enter, manual drop)
     /// so no stale metadata, candidate pool, or lookup state leaks across tracks.
     fn reset_track_lyric_state(&mut self, clear_ref_cc: bool) {
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
         self.resolved_title.clear();
         self.resolved_artist.clear();
         self.resolved_source.clear();
@@ -1044,6 +1062,141 @@ impl AppState {
         )
     }
 
+    pub(crate) fn active_candidate_can_learn_words(&self) -> bool {
+        let Some(cand) = self.candidate_pool.get(self.active_candidate_idx) else {
+            return false;
+        };
+        cand.format == LyricFormat::Lrc
+            && !cand.is_plain
+            && cand.provider != "override"
+            && !self.has_manual_override
+            && !lrc_has_enhanced_word_tags(&cand.raw_lrc)
+            && count_eligible_word_lines(&self.lines, &self.bubbles) > 0
+    }
+
+    fn current_candidate_dsp_word_cache_key(&self) -> Option<String> {
+        let cand = self.candidate_pool.get(self.active_candidate_idx)?;
+        Some(dsp_word_cache_key(
+            &self.last_ext_video_id,
+            &self.track_sig,
+            self.clock.duration,
+            &cand.provider,
+            &cand.raw_lrc,
+        ))
+    }
+
+    pub(crate) fn reset_dsp_word_cache_state(&mut self) {
+        self.dsp_word_cache_key.clear();
+        self.dsp_word_cache_complete = false;
+        self.dsp_learned_from_cache = false;
+        self.dsp_applied_word_timings = false;
+        self.dsp_eligible_line_count = 0;
+        self.dsp_learned_confidences.clear();
+        self.dsp_session_learned_words.clear();
+        self.dsp_session_audible_sec = 0.0;
+        self.dsp_word_attempt_recorded = false;
+    }
+
+    fn restore_active_candidate_lrc_bubbles(&mut self) {
+        let Some(cand) = self.candidate_pool.get(self.active_candidate_idx).cloned() else {
+            return;
+        };
+        let fmt = if cand.is_plain {
+            LyricFormat::Plain
+        } else {
+            cand.format
+        };
+        let dur_hint = if self.clock.duration > 5.0 {
+            self.clock.duration
+        } else {
+            cand.duration
+        };
+        let restored = parse_any_lyrics(&cand.raw_lrc, fmt, cand.secondary_lrc.as_deref(), dur_hint);
+        if !restored.bubbles.is_empty() {
+            self.bubbles = restored.bubbles;
+            self.lines = restored.lines;
+            self.renderer.clear_word_cache();
+        }
+    }
+
+    pub(crate) fn apply_dsp_word_cache_if_eligible(&mut self) {
+        if !self.cfg.auto_sync_with_audio
+            || !self.has_online_lyrics
+            || self.showcase_active
+            || self.is_live_wall_mode
+            || !self.active_candidate_can_learn_words()
+        {
+            return;
+        }
+        let Some(key) = self.current_candidate_dsp_word_cache_key() else {
+            return;
+        };
+        if key == self.dsp_word_cache_key {
+            return;
+        }
+        self.dsp_word_cache_key = key.clone();
+        self.dsp_word_cache_complete = false;
+        self.dsp_learned_from_cache = false;
+        self.dsp_applied_word_timings = false;
+        self.dsp_eligible_line_count = count_eligible_word_lines(&self.lines, &self.bubbles);
+        self.dsp_learned_confidences.clear();
+        self.dsp_session_learned_words.clear();
+        self.dsp_session_audible_sec = 0.0;
+        self.dsp_word_attempt_recorded = false;
+
+        if let Some(entry) = load_dsp_word_cache_in(&dsp_word_cache_dir(), &key) {
+            let (confs, applied) =
+                apply_dsp_word_cache_entry(&self.lines, &mut self.bubbles, &entry);
+            self.dsp_word_cache_complete = entry.complete;
+            self.dsp_learned_from_cache = !entry.lines.is_empty() && applied > 0;
+            self.dsp_applied_word_timings = applied > 0;
+            self.dsp_learned_confidences = confs;
+            if applied > 0 {
+                self.renderer.clear_word_cache();
+            }
+            logger::log_info(&format!(
+                "DSP word cache warm-start: applied={} cached_lines={} complete={}",
+                applied,
+                entry.lines.len(),
+                entry.complete
+            ));
+        }
+        self.update_dsp_status_badge();
+    }
+
+    pub fn flush_dsp_word_cache(&mut self) {
+        let dir = dsp_word_cache_dir();
+        let saved = flush_dsp_word_cache_in(
+            &dir,
+            &self.dsp_word_cache_key,
+            &mut self.dsp_word_cache_complete,
+            self.dsp_eligible_line_count,
+            &mut self.dsp_session_learned_words,
+            self.dsp_session_audible_sec,
+            &mut self.dsp_word_attempt_recorded,
+        );
+        if saved {
+            logger::log_info(&format!(
+                "DSP word cache flushed: key={} words={}/{} complete={}",
+                self.dsp_word_cache_key,
+                self.dsp_learned_confidences.len(),
+                self.dsp_eligible_line_count,
+                self.dsp_word_cache_complete
+            ));
+        }
+    }
+
+    fn delete_current_dsp_word_cache(&self) {
+        let key_opt = if !self.dsp_word_cache_key.is_empty() {
+            Some(self.dsp_word_cache_key.clone())
+        } else {
+            self.current_candidate_dsp_word_cache_key()
+        };
+        if let Some(key) = key_opt {
+            delete_dsp_word_cache_in(&dsp_word_cache_dir(), &key);
+        }
+    }
+
     pub fn reset_audio_dsp_session(&mut self) {
         self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
         self.dsp_session_time_map = None;
@@ -1080,6 +1233,8 @@ impl AppState {
             user_customized_map: self.current_time_map.is_user_customized(),
             auto_sync_source: self.current_time_map.effective_auto_sync_source(),
             is_plain: self.active_candidate_is_plain(),
+            can_learn_words: self.active_candidate_can_learn_words(),
+            word_cache_complete: self.dsp_word_cache_complete,
             ext_driving: self.ext_driving,
             cc_fetch_state: self.cc_fetch_state.as_str(),
             grace_elapsed_ms,
@@ -1089,40 +1244,24 @@ impl AppState {
     }
 
     pub(crate) fn update_dsp_status_badge(&mut self) {
-        if !dsp_can_own_status_badge(&self.sync_status_badge) {
-            return;
-        }
-        if self.active_candidate_is_plain()
-            && matches!(self.dsp_capture_state, AudioCaptureState::Listening { .. })
-        {
-            self.sync_status_badge = "🎧 DSP: hãm nhịp lời thuần".to_string();
-            return;
-        }
-        if let Some(kind) = self.dsp_last_lock_kind {
-            if kind == DspLockKind::Verified || self.current_offset_ms.abs() <= 140 {
-                self.sync_status_badge = "🎧 DSP: chuẩn nhịp".to_string();
-            } else {
-                let off_sec = self.current_offset_ms as f64 / 1000.0;
-                self.sync_status_badge = format!(
-                    "🎧 DSP: khóa {}{:.2}s",
-                    if off_sec >= 0.0 { "+" } else { "" },
-                    off_sec
-                );
-            }
-            return;
-        }
-        match self.dsp_capture_state {
-            AudioCaptureState::Listening { .. } => {
-                self.sync_status_badge = "🎧 DSP: đang lắng nghe...".to_string();
-            }
-            AudioCaptureState::StandbyNoTarget => {
-                self.sync_status_badge = "🎧 DSP: chờ tách tiến trình phát".to_string();
-            }
-            AudioCaptureState::StandbyUnsupportedOs | AudioCaptureState::Idle => {
-                if self.sync_status_badge.starts_with("🎧 DSP:") {
-                    self.sync_status_badge.clear();
-                }
-            }
+        let is_word_learn_only = self.current_time_map.effective_auto_sync_source()
+            == AutoSyncSource::YoutubeCc
+            && !self.dsp_active_session_key.is_empty();
+        if let Some(next_badge) = compute_dsp_status_badge(
+            &self.sync_status_badge,
+            self.cfg.auto_sync_with_audio,
+            self.active_candidate_is_plain(),
+            &self.dsp_capture_state,
+            self.dsp_last_lock_kind,
+            self.current_offset_ms,
+            is_word_learn_only,
+            self.dsp_learned_confidences.len(),
+            self.dsp_eligible_line_count,
+            self.dsp_word_cache_complete,
+            self.dsp_applied_word_timings,
+            self.dsp_learned_from_cache,
+        ) {
+            self.sync_status_badge = next_badge;
         }
     }
 
@@ -1149,21 +1288,26 @@ impl AppState {
                     || self.dsp_plain_pos.is_some()
                     || self.dsp_pause_hold_sec.is_some()
                 {
+                    self.flush_dsp_word_cache();
                     self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
                     self.dsp_capture_state = AudioCaptureState::Idle;
                     self.dsp_active_session_key.clear();
                     self.dsp_pause_hold_sec = None;
                     self.dsp_plain_pos = None;
-                    if self.sync_status_badge.starts_with("🎧 DSP:") {
-                        self.sync_status_badge.clear();
-                    }
+                    self.update_dsp_status_badge();
+                } else if self.cfg.auto_sync_with_audio
+                    && self.dsp_word_cache_complete
+                    && self.dsp_applied_word_timings
+                {
+                    self.update_dsp_status_badge();
                 }
             }
             DspRunDecision::DeferForCcGrace => {
                 if !self.dsp_active_session_key.is_empty()
                     || self.dsp_capture_state != AudioCaptureState::Idle
                 {
+                    self.flush_dsp_word_cache();
                     self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
                     self.dsp_capture_state = AudioCaptureState::Idle;
@@ -1175,37 +1319,75 @@ impl AppState {
                 }
             }
             DspRunDecision::Run {
-                role_plain,
+                mode,
                 start_in_mid_mode,
             } => {
                 if self.dsp_grace_timer_armed {
                     self.dsp_grace_timer_armed = false;
                     actions.push(WindowAction::SetDspGraceTimer(false));
                 }
-                let session_key = format!(
-                    "{}|{}|{}|{}|{}|{}",
-                    self.track_sig,
-                    self.last_ext_video_id,
-                    self.active_candidate_idx,
-                    role_plain,
-                    self.ext_driving,
-                    self.current_smtc_app_id
-                );
+                let session_key = if mode == DspSessionMode::WordLearnOnly {
+                    format!(
+                        "{}|{}|{}|{:?}|{:?}|{}|{}|{:.3}|{}|{}",
+                        self.track_sig,
+                        self.last_ext_video_id,
+                        self.active_candidate_idx,
+                        mode,
+                        self.current_time_map.effective_auto_sync_source(),
+                        self.current_offset_ms,
+                        self.current_time_map.anchors.len(),
+                        self.current_time_map.lyric_rate,
+                        self.ext_driving,
+                        self.current_smtc_app_id
+                    )
+                } else {
+                    format!(
+                        "{}|{}|{}|{:?}|{}|{}",
+                        self.track_sig,
+                        self.last_ext_video_id,
+                        self.active_candidate_idx,
+                        mode,
+                        self.ext_driving,
+                        self.current_smtc_app_id
+                    )
+                };
                 if session_key != self.dsp_active_session_key {
                     self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
                     self.dsp_active_session_key = session_key;
                     self.dsp_pause_hold_sec = None;
                     self.dsp_plain_pos = None;
                     self.dsp_last_clock_sync = now;
+                    let learns_words = matches!(
+                        mode,
+                        DspSessionMode::LiveAlignAndLearn | DspSessionMode::WordLearnOnly
+                    );
+                    let (words_per_line, learned_confidences) = if learns_words {
+                        if self.dsp_word_cache_key.is_empty() {
+                            if let Some(key) = self.current_candidate_dsp_word_cache_key() {
+                                self.dsp_word_cache_key = key;
+                                self.dsp_word_cache_complete = false;
+                                self.dsp_learned_from_cache = false;
+                                self.dsp_applied_word_timings = false;
+                                self.dsp_learned_confidences.clear();
+                                self.dsp_session_learned_words.clear();
+                                self.dsp_session_audible_sec = 0.0;
+                                self.dsp_word_attempt_recorded = false;
+                            }
+                        }
+                        self.dsp_eligible_line_count =
+                            count_eligible_word_lines(&self.lines, &self.bubbles);
+                        (
+                            build_words_per_line(&self.lines, &self.bubbles),
+                            self.dsp_learned_confidences.clone(),
+                        )
+                    } else {
+                        (Vec::new(), HashMap::new())
+                    };
                     let sess = DspTrackSession {
                         track_gen: self.dsp_track_gen,
                         smtc_app_id: self.current_smtc_app_id.clone(),
                         ext_driving: self.ext_driving,
-                        mode: if role_plain {
-                            DspSessionMode::PlainPace
-                        } else {
-                            DspSessionMode::LiveAlignOnly
-                        },
+                        mode,
                         duration_sec: self.clock.duration,
                         initial_offset_sec: self.current_time_map.offset_ms as f64 / 1000.0,
                         lyric_rate: self.current_time_map.lyric_rate,
@@ -1214,8 +1396,8 @@ impl AppState {
                         media_anchor_sec: self.clock.current_time(),
                         playback_rate: self.clock.playback_rate(),
                         lines: self.lines.clone(),
-                        words_per_line: Vec::new(),
-                        learned_confidences: std::collections::HashMap::new(),
+                        words_per_line,
+                        learned_confidences,
                     };
                     self.audio_ctrl.start_session(sess);
                     self.update_dsp_status_badge();
@@ -1229,6 +1411,9 @@ impl AppState {
         if enabled == self.cfg.auto_sync_with_audio {
             return Vec::new();
         }
+        if !enabled {
+            self.flush_dsp_word_cache();
+        }
         self.cfg.auto_sync_with_audio = enabled;
         save_config(&self.cfg);
         if !enabled {
@@ -1240,6 +1425,12 @@ impl AppState {
                 self.current_offset_ms = 0;
                 self.persist_current_time_map();
             }
+            if self.dsp_applied_word_timings {
+                self.restore_active_candidate_lrc_bubbles();
+            }
+            self.reset_dsp_word_cache_state();
+        } else {
+            self.apply_dsp_word_cache_if_eligible();
         }
         let actions = self.refresh_audio_dsp_state();
         self.ensure_pacer();
@@ -1278,11 +1469,14 @@ impl AppState {
             AudioCaptureState::StandbyUnsupportedOs => "StandbyUnsupportedOs".to_string(),
         };
         format!(
-            "enabled={} | state={} | source={:?} | lock={:?}",
+            "enabled={} | state={} | source={:?} | lock={:?} | words={}/{} | cache_complete={}",
             self.cfg.auto_sync_with_audio,
             state_str,
             self.current_time_map.effective_auto_sync_source(),
-            self.dsp_last_lock_kind
+            self.dsp_last_lock_kind,
+            self.dsp_learned_confidences.len(),
+            self.dsp_eligible_line_count,
+            self.dsp_word_cache_complete
         )
     }
 
@@ -1403,6 +1597,11 @@ impl AppState {
             self.current_time_map.lyric_rate = 1.0;
             self.current_time_map.offset_ms = 0;
             self.current_offset_ms = 0;
+            self.delete_current_dsp_word_cache();
+            if self.dsp_applied_word_timings {
+                self.restore_active_candidate_lrc_bubbles();
+            }
+            self.reset_dsp_word_cache_state();
         }
         self.current_time_map.set_auto_synced(AutoSyncSource::None);
         self.reset_audio_dsp_session();
@@ -1431,6 +1630,8 @@ impl AppState {
             return;
         }
         let dur = self.clock.duration;
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
         save_manual_override_for(&self.last_ext_video_id, &self.track_sig, dur, &warped_lrc);
         self.candidate_pool.clear();
         self.candidate_cc_scores.clear();
@@ -1813,6 +2014,8 @@ impl AppState {
         if synced.bubbles.is_empty() {
             return false;
         }
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
         self.active_candidate_idx = idx;
         self.pending_fallback_cc = None;
         self.ext_has_captions = false;
@@ -1828,6 +2031,7 @@ impl AppState {
         self.renderer.clear_word_cache();
         self.source_badge = format_display_badge(&m, self.has_manual_override, forced_cc_aligned);
         self.status_hint.clear();
+        self.apply_dsp_word_cache_if_eligible();
         true
     }
 
@@ -2504,6 +2708,236 @@ fn should_apply_update_check_result(stage: &UpdateStage) -> bool {
 }
 
 const DSP_CC_GRACE_MS: u64 = 2_500;
+const DSP_LEARNER_MIN_WORDS: usize = 2;
+const DSP_LEARNER_MAX_WORDS: usize = 32;
+const DSP_LEARNER_MIN_LINE_SPAN_SEC: f64 = 0.15;
+
+pub(crate) fn build_words_per_line(
+    lines: &[SyncedLine],
+    bubbles: &[LyricWordBubble],
+) -> Vec<Vec<String>> {
+    lines
+        .iter()
+        .map(|line| {
+            if line.word_end_idx > line.word_start_idx && line.word_end_idx <= bubbles.len() {
+                bubbles[line.word_start_idx..line.word_end_idx]
+                    .iter()
+                    .map(|b| b.text.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn count_eligible_word_lines(
+    lines: &[SyncedLine],
+    bubbles: &[LyricWordBubble],
+) -> usize {
+    lines
+        .iter()
+        .filter(|line| {
+            let wc = if line.word_end_idx > line.word_start_idx && line.word_end_idx <= bubbles.len()
+            {
+                line.word_end_idx - line.word_start_idx
+            } else {
+                0
+            };
+            line.start_time.is_finite()
+                && line.end_time.is_finite()
+                && line.end_time > line.start_time + DSP_LEARNER_MIN_LINE_SPAN_SEC
+                && (DSP_LEARNER_MIN_WORDS..=DSP_LEARNER_MAX_WORDS).contains(&wc)
+        })
+        .count()
+}
+
+pub(crate) fn apply_dsp_word_cache_entry(
+    lines: &[SyncedLine],
+    bubbles: &mut [LyricWordBubble],
+    entry: &DspWordCacheEntry,
+) -> (HashMap<usize, f32>, usize) {
+    let mut learned_confidences = HashMap::new();
+    let mut applied_count = 0usize;
+
+    for (&line_idx, cached) in &entry.lines {
+        if cached.confidence.is_finite()
+            && apply_line_relative_word_timings(lines, bubbles, line_idx, &cached.words)
+        {
+            learned_confidences.insert(line_idx, cached.confidence);
+            applied_count += 1;
+        }
+    }
+
+    if !entry.chorus_templates.is_empty() {
+        for (line_idx, target) in lines.iter().enumerate() {
+            if learned_confidences.contains_key(&line_idx) {
+                continue;
+            }
+            let wc = if target.word_end_idx > target.word_start_idx
+                && target.word_end_idx <= bubbles.len()
+            {
+                target.word_end_idx - target.word_start_idx
+            } else {
+                0
+            };
+            if !(DSP_LEARNER_MIN_WORDS..=DSP_LEARNER_MAX_WORDS).contains(&wc) {
+                continue;
+            }
+            let target_span = target.end_time - target.start_time;
+            if !target_span.is_finite() || target_span <= DSP_LEARNER_MIN_LINE_SPAN_SEC {
+                continue;
+            }
+            let Some(key) = normalized_chorus_key(&target.text) else {
+                continue;
+            };
+            let Some(tpl) = entry.chorus_templates.get(&key) else {
+                continue;
+            };
+            if tpl.words.len() != wc {
+                continue;
+            }
+            let Some(src_span) = tpl
+                .words
+                .last()
+                .map(|&(_, e)| e as f64 / 1000.0)
+                .filter(|&s| s.is_finite() && s > DSP_LEARNER_MIN_LINE_SPAN_SEC)
+            else {
+                continue;
+            };
+            let ratio = target_span / src_span;
+            if !(0.75..=1.25).contains(&ratio) {
+                continue;
+            }
+            let scaled: Vec<(u32, u32)> = tpl
+                .words
+                .iter()
+                .map(|&(rs, re)| {
+                    let s = ((rs as f64) * ratio).round().max(0.0) as u32;
+                    let e = ((re as f64) * ratio).round().max(s as f64) as u32;
+                    (s, e)
+                })
+                .collect();
+            if apply_line_relative_word_timings(lines, bubbles, line_idx, &scaled) {
+                applied_count += 1;
+            }
+        }
+    }
+
+    (learned_confidences, applied_count)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flush_dsp_word_cache_in(
+    dir: &std::path::Path,
+    key: &str,
+    complete: &mut bool,
+    eligible_lines: usize,
+    session_learned: &mut HashMap<usize, (Option<String>, CachedLineWords)>,
+    session_audible_sec: f64,
+    attempt_recorded: &mut bool,
+) -> bool {
+    if key.is_empty() || *complete || eligible_lines == 0 {
+        return false;
+    }
+    let count_attempt =
+        session_audible_sec >= DSP_WORD_CACHE_MIN_AUDIBLE_SEC && !*attempt_recorded;
+    if session_learned.is_empty() && !count_attempt {
+        return false;
+    }
+    let mut entry = load_dsp_word_cache_in(dir, key).unwrap_or_default();
+    let batch: Vec<(usize, Option<String>, CachedLineWords)> = session_learned
+        .iter()
+        .map(|(&idx, (ck, cw))| (idx, ck.clone(), cw.clone()))
+        .collect();
+    let effective_audible = if count_attempt {
+        session_audible_sec
+    } else {
+        0.0
+    };
+    let should_save = entry.merge_session(&batch, effective_audible, eligible_lines);
+    if count_attempt {
+        *attempt_recorded = true;
+    }
+    *complete = entry.complete;
+    if should_save || *complete {
+        session_learned.clear();
+    }
+    if should_save {
+        save_dsp_word_cache_in(dir, key, &entry);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_dsp_status_badge(
+    current_badge: &str,
+    auto_sync_with_audio: bool,
+    is_plain: bool,
+    capture_state: &AudioCaptureState,
+    last_lock_kind: Option<DspLockKind>,
+    current_offset_ms: i32,
+    is_word_learn_only: bool,
+    learned_count: usize,
+    eligible_count: usize,
+    word_cache_complete: bool,
+    applied_word_timings: bool,
+    learned_from_cache: bool,
+) -> Option<String> {
+    if !dsp_can_own_status_badge(current_badge) {
+        return None;
+    }
+    let is_listening = matches!(capture_state, AudioCaptureState::Listening { .. });
+    if is_plain && is_listening {
+        return Some("🎧 DSP: hãm nhịp lời thuần".to_string());
+    }
+    if is_listening
+        && eligible_count > 0
+        && !word_cache_complete
+        && (is_word_learn_only || learned_count > 0)
+    {
+        return Some(format!(
+            "🎧 DSP: học từng từ ({learned_count}/{eligible_count} câu)"
+        ));
+    }
+    if let Some(kind) = last_lock_kind {
+        if is_listening {
+            return if kind == DspLockKind::Verified || current_offset_ms.abs() <= 140 {
+                Some("🎧 DSP: chuẩn nhịp".to_string())
+            } else {
+                let off_sec = current_offset_ms as f64 / 1000.0;
+                Some(format!(
+                    "🎧 DSP: khóa {}{:.2}s",
+                    if off_sec >= 0.0 { "+" } else { "" },
+                    off_sec
+                ))
+            };
+        }
+    }
+    if is_listening {
+        return Some("🎧 DSP: đang lắng nghe...".to_string());
+    }
+    match capture_state {
+        AudioCaptureState::StandbyNoTarget => {
+            Some("🎧 DSP: chờ tách tiến trình phát".to_string())
+        }
+        AudioCaptureState::StandbyUnsupportedOs | AudioCaptureState::Idle => {
+            if auto_sync_with_audio
+                && applied_word_timings
+                && (word_cache_complete || learned_from_cache)
+            {
+                Some("🎧 DSP: từng từ (cache)".to_string())
+            } else if current_badge.starts_with("🎧 DSP:") {
+                Some(String::new())
+            } else {
+                None
+            }
+        }
+        AudioCaptureState::Listening { .. } => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DspRunInput<'a> {
@@ -2523,6 +2957,8 @@ pub(crate) struct DspRunInput<'a> {
     pub user_customized_map: bool,
     pub auto_sync_source: AutoSyncSource,
     pub is_plain: bool,
+    pub can_learn_words: bool,
+    pub word_cache_complete: bool,
     pub ext_driving: bool,
     pub cc_fetch_state: &'a str,
     pub grace_elapsed_ms: u64,
@@ -2532,7 +2968,7 @@ pub(crate) struct DspRunInput<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DspRunDecision {
     Run {
-        role_plain: bool,
+        mode: DspSessionMode,
         start_in_mid_mode: bool,
     },
     DeferForCcGrace,
@@ -2557,12 +2993,7 @@ pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecisi
         return DspRunDecision::Stop;
     }
 
-    // Confirmed YouTube CC alignment always owns live timing (both Play #1 and Play #2)
-    if inp.auto_sync_source == AutoSyncSource::YoutubeCc {
-        return DspRunDecision::Stop;
-    }
-
-    // YouTube CC startup grace window (2.5s): avoid WASAPI churn on videos that already have CC
+    // YouTube CC startup grace window (2.5s): avoid WASAPI churn and let YT CC settle first
     if inp.ext_driving
         && inp.auto_sync_with_cc
         && inp.cc_fetch_state.is_empty()
@@ -2571,17 +3002,34 @@ pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecisi
         return DspRunDecision::DeferForCcGrace;
     }
 
+    // Confirmed YouTube CC alignment always owns live timing; run WordLearnOnly iff eligible & incomplete
+    if inp.auto_sync_source == AutoSyncSource::YoutubeCc {
+        return if !inp.is_plain && inp.can_learn_words && !inp.word_cache_complete {
+            DspRunDecision::Run {
+                mode: DspSessionMode::WordLearnOnly,
+                start_in_mid_mode: true,
+            }
+        } else {
+            DspRunDecision::Stop
+        };
+    }
+
     if inp.is_plain {
         return DspRunDecision::Run {
-            role_plain: true,
+            mode: DspSessionMode::PlainPace,
             start_in_mid_mode: false,
         };
     }
 
+    let mode = if inp.can_learn_words && !inp.word_cache_complete {
+        DspSessionMode::LiveAlignAndLearn
+    } else {
+        DspSessionMode::LiveAlignOnly
+    };
     let start_in_mid_mode =
         inp.auto_sync_source == AutoSyncSource::AudioDsp || inp.media_pos_sec > 5.0;
     DspRunDecision::Run {
-        role_plain: false,
+        mode,
         start_in_mid_mode,
     }
 }
@@ -3068,6 +3516,8 @@ mod tests {
             user_customized_map: false,
             auto_sync_source: crate::clock::AutoSyncSource::None,
             is_plain: false,
+            can_learn_words: false,
+            word_cache_complete: false,
             ext_driving: false,
             cc_fetch_state: "",
             grace_elapsed_ms: 0,
@@ -3076,7 +3526,7 @@ mod tests {
         assert_eq!(
             evaluate_audio_dsp_decision(&base),
             DspRunDecision::Run {
-                role_plain: false,
+                mode: DspSessionMode::LiveAlignOnly,
                 start_in_mid_mode: false
             }
         );
@@ -3134,6 +3584,8 @@ mod tests {
             user_customized_map: false,
             auto_sync_source: crate::clock::AutoSyncSource::None,
             is_plain: false,
+            can_learn_words: false,
+            word_cache_complete: false,
             ext_driving: true,
             cc_fetch_state: "",
             grace_elapsed_ms: 1000,
@@ -3146,21 +3598,21 @@ mod tests {
         assert_eq!(
             evaluate_audio_dsp_decision(&DspRunInput { grace_elapsed_ms: 2600, ..yt_pending }),
             DspRunDecision::Run {
-                role_plain: false,
+                mode: DspSessionMode::LiveAlignOnly,
                 start_in_mid_mode: false
             }
         );
         assert_eq!(
             evaluate_audio_dsp_decision(&DspRunInput { cc_fetch_state: "none", ..yt_pending }),
             DspRunDecision::Run {
-                role_plain: false,
+                mode: DspSessionMode::LiveAlignOnly,
                 start_in_mid_mode: false
             }
         );
         assert_eq!(
             evaluate_audio_dsp_decision(&DspRunInput { cc_fetch_state: "pot_gated", ..yt_pending }),
             DspRunDecision::Run {
-                role_plain: false,
+                mode: DspSessionMode::LiveAlignOnly,
                 start_in_mid_mode: false
             }
         );
@@ -3183,7 +3635,7 @@ mod tests {
                 ..yt_pending
             }),
             DspRunDecision::Run {
-                role_plain: false,
+                mode: DspSessionMode::LiveAlignOnly,
                 start_in_mid_mode: true
             }
         );
@@ -3300,5 +3752,394 @@ mod tests {
         assert!(!dsp_can_own_status_badge("🎯 Tự căn YT CC (+1.20s · 18 câu)"));
         assert!(!dsp_can_own_status_badge("✓ Khớp chuẩn YT CC (24 câu)"));
         assert!(!dsp_can_own_status_badge("⚠ Bật nút CC trên YouTube 1s để tự căn giờ"));
+    }
+
+    #[test]
+    fn test_should_run_audio_dsp_runs_word_learn_only_under_yt_cc_until_cache_complete() {
+        let base = DspRunInput {
+            auto_sync_with_audio: true,
+            auto_sync_with_cc: true,
+            is_playing: true,
+            playback_stopped: false,
+            visible: true,
+            fullscreen_hidden: false,
+            showcase_active: false,
+            is_live_wall_mode: false,
+            has_online_lyrics: true,
+            ext_has_captions: false,
+            is_tts: false,
+            has_lines: true,
+            has_manual_override: false,
+            user_customized_map: false,
+            auto_sync_source: AutoSyncSource::YoutubeCc,
+            is_plain: false,
+            can_learn_words: true,
+            word_cache_complete: false,
+            ext_driving: true,
+            cc_fetch_state: "ok",
+            grace_elapsed_ms: 0,
+            media_pos_sec: 1.0,
+        };
+
+        // Role 3: synced line-level LRC under YT CC runs WordLearnOnly until cache complete
+        assert_eq!(
+            evaluate_audio_dsp_decision(&base),
+            DspRunDecision::Run {
+                mode: DspSessionMode::WordLearnOnly,
+                start_in_mid_mode: true,
+            }
+        );
+
+        // Once cache is complete -> Stop (0% CPU)
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                word_cache_complete: true,
+                ..base
+            }),
+            DspRunDecision::Stop
+        );
+
+        // Native word-level format (TTML/YRC/KRC/Enhanced LRC) under YT CC -> Stop (0% CPU)
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                can_learn_words: false,
+                ..base
+            }),
+            DspRunDecision::Stop
+        );
+
+        // Grace window check runs BEFORE Role 1/2/3 when cc_fetch_state is still empty
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                cc_fetch_state: "",
+                grace_elapsed_ms: 500,
+                ..base
+            }),
+            DspRunDecision::DeferForCcGrace
+        );
+
+        // Without YT CC: incomplete cache -> LiveAlignAndLearn; complete cache -> LiveAlignOnly
+        let no_cc = DspRunInput {
+            auto_sync_source: AutoSyncSource::None,
+            ext_driving: false,
+            cc_fetch_state: "",
+            ..base
+        };
+        assert_eq!(
+            evaluate_audio_dsp_decision(&no_cc),
+            DspRunDecision::Run {
+                mode: DspSessionMode::LiveAlignAndLearn,
+                start_in_mid_mode: false,
+            }
+        );
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                word_cache_complete: true,
+                ..no_cc
+            }),
+            DspRunDecision::Run {
+                mode: DspSessionMode::LiveAlignOnly,
+                start_in_mid_mode: false,
+            }
+        );
+
+        // Plain lyrics stay on PlainPace even if can_learn_words were somehow true
+        assert_eq!(
+            evaluate_audio_dsp_decision(&DspRunInput {
+                is_plain: true,
+                ..no_cc
+            }),
+            DspRunDecision::Run {
+                mode: DspSessionMode::PlainPace,
+                start_in_mid_mode: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_dsp_word_cache_flush_guards_noop_and_prevents_double_count_attempts() {
+        let dir = std::env::temp_dir().join(format!(
+            "float_lyric_state_flush_test_{}_{}",
+            std::process::id(),
+            crate::config::now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = "test_track_key_01";
+        let mut complete = false;
+        let mut attempt_recorded = false;
+        let mut learned: HashMap<usize, (Option<String>, CachedLineWords)> = HashMap::new();
+
+        // 1. Brief < 20s skip with 0 lines -> NO disk write
+        assert!(!flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            12.0,
+            &mut attempt_recorded
+        ));
+        assert!(!dir.join(format!("{key}.json")).exists());
+        assert!(!attempt_recorded);
+
+        // 2. Brief < 20s with 2 lines (< 6 min and < 35%) -> NO disk write, keeps buffered lines
+        learned.insert(
+            0,
+            (
+                Some("hello world again".into()),
+                CachedLineWords {
+                    confidence: 0.78,
+                    words: vec![(0, 400), (400, 900), (900, 1400)],
+                },
+            ),
+        );
+        learned.insert(
+            1,
+            (
+                None,
+                CachedLineWords {
+                    confidence: 0.80,
+                    words: vec![(0, 500), (500, 1100)],
+                },
+            ),
+        );
+        assert!(!flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            15.0,
+            &mut attempt_recorded
+        ));
+        assert!(!dir.join(format!("{key}.json")).exists());
+        assert_eq!(learned.len(), 2, "Sub-threshold buffer must be retained");
+
+        // 3. Crossing 20s audible -> saves once, increments attempts to 1, clears buffer
+        assert!(flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            24.0,
+            &mut attempt_recorded
+        ));
+        assert!(attempt_recorded);
+        assert!(learned.is_empty());
+        let saved = load_dsp_word_cache_in(&dir, key).expect("entry saved");
+        assert_eq!(saved.attempts, 1);
+        assert_eq!(saved.lines.len(), 2);
+
+        // 4. Subsequent flush on pause/exit with no new lines -> NO-OP, attempts stays 1
+        assert!(!flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            28.0,
+            &mut attempt_recorded
+        ));
+        let saved2 = load_dsp_word_cache_in(&dir, key).expect("entry still present");
+        assert_eq!(saved2.attempts, 1, "Repeated flushes must NEVER double-count attempts");
+
+        // 5. Subsequent flush with 1 new line -> updates disk, attempts STILL 1
+        learned.insert(
+            2,
+            (
+                None,
+                CachedLineWords {
+                    confidence: 0.85,
+                    words: vec![(0, 350), (350, 900)],
+                },
+            ),
+        );
+        assert!(flush_dsp_word_cache_in(
+            &dir,
+            key,
+            &mut complete,
+            20,
+            &mut learned,
+            35.0,
+            &mut attempt_recorded
+        ));
+        let saved3 = load_dsp_word_cache_in(&dir, key).expect("entry updated");
+        assert_eq!(saved3.attempts, 1);
+        assert_eq!(saved3.lines.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_dsp_word_cache_entry_warm_starts_exact_and_chorus_templates() {
+        let raw = "[00:01.00] shine bright like diamonds\n\
+                   [00:03.00] walking through the rain\n\
+                   [00:07.00] shine bright like diamonds\n\
+                   [00:09.00] shine bright like diamonds\n\
+                   [00:14.00] ending line here\n";
+        let mut synced = parse_lrc_full(raw, 20.0);
+        assert_eq!(synced.lines.len(), 5);
+        // Line 0 span = 2.0s; line 2 span = 2.0s (ratio 1.0, valid); line 3 span = 5.0s (ratio 2.5, rejected)
+        let words_per_line = build_words_per_line(&synced.lines, &synced.bubbles);
+        assert_eq!(words_per_line[0].len(), 4);
+        assert_eq!(count_eligible_word_lines(&synced.lines, &synced.bubbles), 5);
+
+        let orig_line3_w1_start = synced.bubbles[synced.lines[3].word_start_idx + 1].start_time;
+
+        let mut entry = DspWordCacheEntry::default();
+        let line0_words = vec![(0, 300), (300, 750), (750, 1200), (1200, 2000)];
+        entry.lines.insert(
+            0,
+            CachedLineWords {
+                confidence: 0.88,
+                words: line0_words.clone(),
+            },
+        );
+        entry.chorus_templates.insert(
+            normalized_chorus_key(&synced.lines[0].text).unwrap(),
+            CachedLineWords {
+                confidence: 0.88,
+                words: line0_words,
+            },
+        );
+
+        let (confs, applied) =
+            apply_dsp_word_cache_entry(&synced.lines, &mut synced.bubbles, &entry);
+        assert_eq!(applied, 2, "line 0 (exact) + line 2 (chorus scaled); line 3 outside ±25%");
+        assert_eq!(confs.len(), 1);
+        assert_eq!(confs.get(&0).copied(), Some(0.88));
+        assert!(!confs.contains_key(&2), "chorus fallback must stay learnable");
+        let line2_ratio = (synced.lines[2].end_time - synced.lines[2].start_time) / 2.0;
+        let expected_line2_w1 = synced.lines[2].start_time + 0.30 * line2_ratio;
+        assert!((synced.bubbles[synced.lines[0].word_start_idx + 1].start_time - 1.30).abs() < 0.01);
+        assert!(
+            (synced.bubbles[synced.lines[2].word_start_idx + 1].start_time - expected_line2_w1)
+                .abs()
+                < 0.01
+        );
+        assert!(
+            (synced.bubbles[synced.lines[3].word_start_idx + 1].start_time - orig_line3_w1_start)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn test_compute_dsp_status_badge_learning_cache_and_yt_cc_protection() {
+        let listening = AudioCaptureState::Listening {
+            app_label: "Chrome".into(),
+        };
+        // YT CC badge must never be overwritten
+        assert_eq!(
+            compute_dsp_status_badge(
+                "🎯 Tự căn YT CC (+1.20s · 18 câu)",
+                true,
+                false,
+                &listening,
+                None,
+                0,
+                true,
+                3,
+                20,
+                false,
+                true,
+                false
+            ),
+            None
+        );
+
+        // WordLearnOnly shows progress
+        assert_eq!(
+            compute_dsp_status_badge(
+                "",
+                true,
+                false,
+                &listening,
+                None,
+                0,
+                true,
+                3,
+                20,
+                false,
+                true,
+                false
+            ),
+            Some("🎧 DSP: học từng từ (3/20 câu)".to_string())
+        );
+
+        // LiveAlignAndLearn shows lock badge before first learned line, then switches to progress
+        assert_eq!(
+            compute_dsp_status_badge(
+                "",
+                true,
+                false,
+                &listening,
+                Some(DspLockKind::Verified),
+                0,
+                false,
+                0,
+                20,
+                false,
+                false,
+                false
+            ),
+            Some("🎧 DSP: chuẩn nhịp".to_string())
+        );
+        assert_eq!(
+            compute_dsp_status_badge(
+                "🎧 DSP: chuẩn nhịp",
+                true,
+                false,
+                &listening,
+                Some(DspLockKind::Verified),
+                0,
+                false,
+                2,
+                20,
+                false,
+                true,
+                false
+            ),
+            Some("🎧 DSP: học từng từ (2/20 câu)".to_string())
+        );
+
+        // Complete cache while Idle (0% CPU) keeps cache badge
+        assert_eq!(
+            compute_dsp_status_badge(
+                "",
+                true,
+                false,
+                &AudioCaptureState::Idle,
+                None,
+                0,
+                false,
+                16,
+                20,
+                true,
+                true,
+                true
+            ),
+            Some("🎧 DSP: từng từ (cache)".to_string())
+        );
+
+        // Toggled off clears DSP badge
+        assert_eq!(
+            compute_dsp_status_badge(
+                "🎧 DSP: từng từ (cache)",
+                false,
+                false,
+                &AudioCaptureState::Idle,
+                None,
+                0,
+                false,
+                0,
+                0,
+                false,
+                false,
+                false
+            ),
+            Some(String::new())
+        );
     }
 }

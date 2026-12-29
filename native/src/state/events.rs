@@ -111,7 +111,69 @@ impl AppState {
                         self.dsp_plain_pos = Some(lyric_sec);
                     }
                 }
-                DspSyncEvent::LineWordsLearned { .. } | DspSyncEvent::AudibleProgress { .. } => {}
+                DspSyncEvent::LineWordsLearned {
+                    track_gen,
+                    update,
+                    audible_sec,
+                } => {
+                    if !should_accept_dsp_event(
+                        self.cfg.auto_sync_with_audio,
+                        has_active,
+                        self.dsp_track_gen,
+                        track_gen,
+                    ) || self.dsp_word_cache_complete
+                        || self.dsp_word_cache_key.is_empty()
+                        || !self.active_candidate_can_learn_words()
+                    {
+                        continue;
+                    }
+                    if audible_sec.is_finite() && audible_sec > self.dsp_session_audible_sec {
+                        self.dsp_session_audible_sec = audible_sec;
+                    }
+                    if !update.timing.confidence.is_finite() || update.timing.words.is_empty() {
+                        continue;
+                    }
+                    let updated_lines =
+                        propagate_learned_line_to_lyrics(&self.lines, &mut self.bubbles, &update);
+                    if !updated_lines.is_empty() {
+                        self.dsp_applied_word_timings = true;
+                        self.renderer.clear_word_cache();
+                        let should_update_conf = self
+                            .dsp_learned_confidences
+                            .get(&update.line_idx)
+                            .is_none_or(|&prev| update.timing.confidence > prev);
+                        if should_update_conf {
+                            self.dsp_learned_confidences
+                                .insert(update.line_idx, update.timing.confidence);
+                        }
+                        let should_buffer = self
+                            .dsp_session_learned_words
+                            .get(&update.line_idx)
+                            .is_none_or(|(_, prev)| update.timing.confidence > prev.confidence);
+                        if should_buffer {
+                            self.dsp_session_learned_words.insert(
+                                update.line_idx,
+                                (update.chorus_key.clone(), update.timing.clone()),
+                            );
+                        }
+                        self.update_dsp_status_badge();
+                    }
+                }
+                DspSyncEvent::AudibleProgress {
+                    track_gen,
+                    audible_sec,
+                } => {
+                    if should_accept_dsp_event(
+                        self.cfg.auto_sync_with_audio,
+                        has_active,
+                        self.dsp_track_gen,
+                        track_gen,
+                    ) && audible_sec.is_finite()
+                        && audible_sec > self.dsp_session_audible_sec
+                    {
+                        self.dsp_session_audible_sec = audible_sec;
+                    }
+                }
             }
         }
 
@@ -245,6 +307,8 @@ impl AppState {
                     || synced.lines.len() >= self.lines.len();
 
                 if should_adopt && !synced.bubbles.is_empty() {
+                    self.flush_dsp_word_cache();
+                    self.reset_dsp_word_cache_state();
                     let pool = if outcome.candidates.is_empty() {
                         vec![m.clone()]
                     } else {
@@ -278,6 +342,8 @@ impl AppState {
 
                     // Run immediate CC verification / forced alignment (if CC already arrived) or cross-provider calibration!
                     self.reconcile_lyrics_and_cc(false);
+                    // Warm-start passive DSP word cache (no-op if Step A in reconcile switched candidates & already warm-started)
+                    self.apply_dsp_word_cache_if_eligible();
 
                     // Only fall back to heuristic duration-ratio tempo estimate if CC didn't already align the track!
                     if m.is_reference_fallback

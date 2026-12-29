@@ -399,6 +399,8 @@ impl AppState {
                     }
                     let ov_key = self.current_query_override_key();
                     ctx.manual_override = self.cfg.get_track_query_override(&ov_key);
+                    self.delete_current_dsp_word_cache();
+                    self.reset_dsp_word_cache_state();
                     clear_cached_entry_for_ctx(&ctx, dur, self.cfg.provider_config());
                     self.ext_has_captions = false;
                     self.has_online_lyrics = false;
@@ -428,8 +430,14 @@ impl AppState {
                 }
             }
             CMD_CLEAR_CACHE => {
+                if self.dsp_applied_word_timings {
+                    self.restore_active_candidate_lrc_bubbles();
+                }
+                self.reset_dsp_word_cache_state();
+                self.reset_audio_dsp_session();
+                self.update_dsp_status_badge();
                 self.rt.spawn_blocking(|| {
-                    for dir in [cache_dir(), resolve_cache_dir()] {
+                    for dir in [cache_dir(), resolve_cache_dir(), dsp_word_cache_dir()] {
                         if let Ok(entries) = fs::read_dir(dir) {
                             for e in entries.flatten() {
                                 let _ = fs::remove_file(e.path());

@@ -559,7 +559,6 @@ pub fn resolve_cache_dir() -> PathBuf {
     dir
 }
 
-#[allow(dead_code)] // Wired into dsp_word_cache lifecycle in Tasks 4-5
 pub fn dsp_word_cache_dir() -> PathBuf {
     let dir = app_data_dir().join("dsp_word_cache");
     let _ = fs::create_dir_all(&dir);
@@ -816,7 +815,6 @@ pub fn prune_resolve_cache(max_age_days: u64, max_files: usize) {
 }
 
 /// Prunes old `dsp_word_cache` entries (passive DSP-learned word timings) to prevent unbounded growth.
-#[allow(dead_code)] // Wired into cache pruning in Task 5
 pub fn prune_dsp_word_cache(max_age_days: u64, max_files: usize) {
     prune_dir_entries(dsp_word_cache_dir(), max_age_days, max_files);
 }
