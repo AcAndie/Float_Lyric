@@ -250,6 +250,9 @@ pub struct AppConfig {
     pub enable_kugou: bool,
     /// Automatically verify & align lyric timestamps using YouTube CC / Auto-ASR & multi-source consensus
     pub auto_sync_with_cc: bool,
+    /// Automatically align lyric timing & vocal pacing using isolated Windows Process-Tree Loopback DSP
+    #[serde(default = "default_true")]
+    pub auto_sync_with_audio: bool,
     /// Silently check GitHub Releases 4 seconds after startup (user can disable for offline/privacy)
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -311,6 +314,7 @@ impl Default for AppConfig {
             enable_qqmusic: true,
             enable_kugou: true,
             auto_sync_with_cc: true,
+            auto_sync_with_audio: true,
             auto_check_updates: true,
             theme: ThemeId::AuroraClassic,
             custom_accent_color: None,
@@ -1010,5 +1014,14 @@ mod tests {
         cfg.set_track_time_map("artist|legacy", 200.0, &LyricTimeMap::default());
         assert_eq!(cfg.get_track_time_map("artist|legacy", 200.0).offset_ms, 0);
         assert!(cfg.track_offsets.is_empty());
+    }
+
+    #[test]
+    fn test_config_auto_sync_with_audio_defaults_true_for_legacy_json() {
+        assert!(AppConfig::default().auto_sync_with_audio);
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.auto_sync_with_audio);
+        let off: AppConfig = serde_json::from_str(r#"{"auto_sync_with_audio":false}"#).unwrap();
+        assert!(!off.auto_sync_with_audio);
     }
 }

@@ -11,6 +11,16 @@ fn default_lyric_rate() -> f64 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSyncSource {
+    #[default]
+    None,
+    YoutubeCc,
+    CrossProvider,
+    AudioDsp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimeAnchor {
@@ -33,10 +43,13 @@ pub struct LyricTimeMap {
     pub offset_ms: i32,
     #[serde(default)]
     pub anchors: Vec<TimeAnchor>,
-    /// True when produced by automatic alignment (YT CC / Cross-Provider);
+    /// True when produced by automatic alignment (YT CC / Cross-Provider / Audio DSP);
     /// user manual adjustments clear this flag so Auto-Sync never overwrites manual tweaks.
     #[serde(default)]
     pub auto_synced: bool,
+    /// Provenance of an automatic alignment so YT CC and Audio DSP toggles never clobber each other.
+    #[serde(default)]
+    pub auto_sync_source: AutoSyncSource,
 }
 
 impl Default for LyricTimeMap {
@@ -46,6 +59,7 @@ impl Default for LyricTimeMap {
             offset_ms: 0,
             anchors: Vec::new(),
             auto_synced: false,
+            auto_sync_source: AutoSyncSource::None,
         }
     }
 }
@@ -69,14 +83,70 @@ impl LyricTimeMap {
         !self.auto_synced && !self.is_identity()
     }
 
+    /// Returns the effective automatic-alignment source, migrating legacy persisted entries
+    /// (`auto_synced == true` with missing `auto_sync_source`) as `AutoSyncSource::YoutubeCc`.
+    #[allow(dead_code)]
+    pub fn effective_auto_sync_source(&self) -> AutoSyncSource {
+        if !self.auto_synced {
+            AutoSyncSource::None
+        } else if self.auto_sync_source == AutoSyncSource::None {
+            AutoSyncSource::YoutubeCc
+        } else {
+            self.auto_sync_source
+        }
+    }
+
+    pub fn set_auto_synced(&mut self, source: AutoSyncSource) {
+        self.auto_synced = source != AutoSyncSource::None;
+        self.auto_sync_source = source;
+    }
+
     pub fn set_offset_ms(&mut self, ms: i32) {
         self.offset_ms = ms.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
         self.auto_synced = false;
+        self.auto_sync_source = AutoSyncSource::None;
     }
 
     pub fn set_lyric_rate(&mut self, rate: f64) {
         self.lyric_rate = Self::sanitize_lyric_rate(rate);
         self.auto_synced = false;
+        self.auto_sync_source = AutoSyncSource::None;
+    }
+
+    /// Inserts a session-only paired pre-drop and post-drop anchor so an audible instrumental / DJ drop
+    /// holds cleanly without shifting earlier lines or clearing existing offset/auto-sync provenance.
+    #[allow(dead_code)]
+    pub fn add_session_drop_anchor_pair(
+        &mut self,
+        drop_start_media: f64,
+        drop_end_media: f64,
+        hold_lyric_sec: f64,
+    ) {
+        if !drop_start_media.is_finite()
+            || !drop_end_media.is_finite()
+            || !hold_lyric_sec.is_finite()
+            || drop_start_media < 0.0
+            || drop_end_media <= drop_start_media + 0.5
+        {
+            return;
+        }
+        let offset_sec = (self.offset_ms as f64) / 1000.0;
+        let anchor_lyric = (hold_lyric_sec - offset_sec).max(0.0);
+        self.anchors.retain(|a| {
+            a.media_sec < drop_start_media - 0.5 || a.media_sec > drop_end_media + 0.5
+        });
+        self.anchors.push(TimeAnchor {
+            media_sec: drop_start_media,
+            lyric_sec: anchor_lyric,
+        });
+        self.anchors.push(TimeAnchor {
+            media_sec: drop_end_media,
+            lyric_sec: anchor_lyric,
+        });
+        self.anchors.sort_by(|a, b| a.media_sec.total_cmp(&b.media_sec));
+        while self.anchors.len() > MAX_ANCHORS {
+            self.anchors.remove(0);
+        }
     }
 
     /// Estimates `lyric_rate` for Speed Up / Slowed / Nightcore uploads when the original
@@ -144,6 +214,7 @@ impl LyricTimeMap {
         // Reset raw offset when user explicitly anchors so the tapped line lands dead-on immediately
         self.offset_ms = 0;
         self.auto_synced = false;
+        self.auto_sync_source = AutoSyncSource::None;
 
         // Auto-calibrate `lyric_rate` from the closest neighbor >= 6s away (check left then right!)
         let idx = self
@@ -212,7 +283,7 @@ impl LyricTimeMap {
             if (0.62..=1.65).contains(&seg_slope) {
                 // Smooth linear tempo warp between two anchors
                 a0.lyric_sec + (media_sec - a0.media_sec) * seg_slope + offset_sec
-            } else if dl > 0.0 && seg_slope < 0.62 {
+            } else if dl >= 0.0 && seg_slope < 0.62 {
                 // Inserted DJ drop / instrumental break: sing at natural `rate`, hold before `a1` during drop!
                 let natural = a0.lyric_sec + (media_sec - a0.media_sec) * rate;
                 natural.min((a1.lyric_sec - 0.08).max(a0.lyric_sec)) + offset_sec
@@ -644,5 +715,39 @@ mod tests {
         // Advertised 0.55..1.85x auto tempo estimation bounds
         assert_eq!(LyricTimeMap::estimate_linear_tempo_rate(200.0, 125.0), Some(1.60));
         assert_eq!(LyricTimeMap::estimate_linear_tempo_rate(200.0, 310.0), Some(0.65));
+    }
+
+    #[test]
+    fn test_auto_sync_source_provenance_and_legacy_migration() {
+        let legacy_json = r#"{"lyricRate":1.0,"offsetMs":1500,"anchors":[],"autoSynced":true}"#;
+        let legacy: LyricTimeMap = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.effective_auto_sync_source(), AutoSyncSource::YoutubeCc);
+
+        let mut dsp_map = LyricTimeMap {
+            offset_ms: -2200,
+            ..Default::default()
+        };
+        dsp_map.set_auto_synced(AutoSyncSource::AudioDsp);
+        assert_eq!(dsp_map.effective_auto_sync_source(), AutoSyncSource::AudioDsp);
+        assert!(!dsp_map.is_user_customized());
+
+        // Manual edit clears both auto_synced and auto_sync_source
+        dsp_map.set_offset_ms(-1000);
+        assert!(!dsp_map.auto_synced);
+        assert_eq!(dsp_map.effective_auto_sync_source(), AutoSyncSource::None);
+        assert!(dsp_map.is_user_customized());
+    }
+
+    #[test]
+    fn test_session_drop_anchor_pair_preserves_pre_drop_and_locks_post_drop() {
+        let mut tm = LyricTimeMap::default();
+        tm.set_auto_synced(AutoSyncSource::AudioDsp);
+        // 10s audible DJ drop from media 40s..50s while lyric holds at 40s
+        tm.add_session_drop_anchor_pair(40.0, 50.0, 40.0);
+        assert!((tm.media_to_lyric(20.0) - 20.0).abs() < 0.05);
+        assert!((tm.media_to_lyric(45.0) - 40.0).abs() < 0.15);
+        assert!((tm.media_to_lyric(50.0) - 40.0).abs() < 0.05);
+        assert!((tm.media_to_lyric(60.0) - 50.0).abs() < 0.05);
+        assert_eq!(tm.effective_auto_sync_source(), AutoSyncSource::AudioDsp);
     }
 }

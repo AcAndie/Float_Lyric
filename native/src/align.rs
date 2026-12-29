@@ -8,7 +8,7 @@
 //!    piecewise break detection for MV intros, mid-video skits, DJ drops, Speed Up / Slowed edits).
 //! 5. YouTube CC <-> Plain Lyrics forced alignment (`align_plain_to_cc`) turning unsynced plain text into synced lyrics!
 
-use crate::clock::{LyricTimeMap, TimeAnchor, MAX_OFFSET_MS, MIN_OFFSET_MS};
+use crate::clock::{AutoSyncSource, LyricTimeMap, TimeAnchor, MAX_OFFSET_MS, MIN_OFFSET_MS};
 use crate::lrc::{
     clean_display_line, finalize_synced_lyrics, is_cjk_char, parse_any_lyrics, push_line_bubbles,
     split_line_into_words, LyricWordBubble, SyncedLine, SyncedLyrics, YoutubeCaptionCue,
@@ -1395,7 +1395,7 @@ pub fn align_synced_to_cc_prepared(
             )
         }
     };
-    time_map.auto_synced = true;
+    time_map.set_auto_synced(AutoSyncSource::YoutubeCc);
 
     if residuals.is_empty() {
         return None;
@@ -1761,10 +1761,8 @@ pub fn align_plain_to_cc_prepared(
 
     let overlap_ratio = (anchors.len() as f64 / distinctive as f64).clamp(0.0, 1.0);
     let cc_tag = if is_asr { "YT ASR" } else { "YT CC" };
-    let time_map = LyricTimeMap {
-        auto_synced: true,
-        ..Default::default()
-    };
+    let mut time_map = LyricTimeMap::default();
+    time_map.set_auto_synced(AutoSyncSource::YoutubeCc);
 
     let res = AlignmentResult {
         time_map,
@@ -1997,11 +1995,11 @@ pub fn calibrate_timing_across_providers(
             let med_delta = weighted_median(&mut vals);
             let off_ms = (med_delta * 1000.0).round() as i32;
             if off_ms.abs() >= 500 && off_ms.abs() <= MAX_OFFSET_MS {
-                let tm = LyricTimeMap {
+                let mut tm = LyricTimeMap {
                     offset_ms: off_ms,
-                    auto_synced: true,
                     ..Default::default()
                 };
+                tm.set_auto_synced(AutoSyncSource::CrossProvider);
                 let pairs = best_cluster.iter().map(|(_, p, _)| *p).max().unwrap_or(5);
                 let mad = best_cluster.iter().map(|(_, _, m)| *m).fold(0.0, f64::max);
                 return Some(AlignmentResult {
@@ -2034,11 +2032,11 @@ pub fn calibrate_timing_across_providers(
             {
                 let off_ms = (delta * 1000.0).round() as i32;
                 if off_ms.abs() >= 500 && off_ms.abs() <= MAX_OFFSET_MS {
-                    let tm = LyricTimeMap {
+                    let mut tm = LyricTimeMap {
                         offset_ms: off_ms,
-                        auto_synced: true,
                         ..Default::default()
                     };
+                    tm.set_auto_synced(AutoSyncSource::CrossProvider);
                     return Some(AlignmentResult {
                         time_map: tm,
                         mode: SyncMethod::CrossProviderMedian,
