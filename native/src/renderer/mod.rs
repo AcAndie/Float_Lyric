@@ -76,6 +76,8 @@ pub struct RenderSnapshot<'a> {
     /// Smooth 0.16..1.0 dim factor when cursor hovers over a locked click-through overlay
     pub hover_dim_alpha: f32,
     pub hover_dim_target: f32,
+    /// Smoothed 0.0..1.0 live vocal energy from Audio DSP (0.0 when DSP inactive or FX disabled)
+    pub vocal_energy: f32,
     pub cfg: &'a AppConfig,
 }
 

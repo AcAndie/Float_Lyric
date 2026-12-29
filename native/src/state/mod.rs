@@ -2056,6 +2056,7 @@ impl AppState {
             paused_fade_target,
             hover_dim_alpha: self.hover_dim_alpha,
             hover_dim_target,
+            vocal_energy: 0.0,
             cfg: &self.cfg,
         };
 

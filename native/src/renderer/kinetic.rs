@@ -112,6 +112,20 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
+pub(crate) fn apply_vocal_energy_modulation(
+    base_orb_scale: f32,
+    base_word_scale: f32,
+    vocal_energy: f32,
+    fx_enabled: bool,
+) -> (f32, f32) {
+    let e = if fx_enabled && vocal_energy.is_finite() {
+        vocal_energy.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (base_orb_scale * (1.0 + 0.22 * e), base_word_scale * (1.0 + 0.07 * e))
+}
+
 impl KineticState {
     pub fn new(init_x: f32, init_y: f32) -> Self {
         Self {
@@ -1231,7 +1245,14 @@ impl KineticState {
                 let in_flight = self.slide_progress < ORB_ENTRY_THRESHOLD;
                 let base_r = if in_flight { 19.0 } else { 23.0 };
                 let flare_r = prepared.active_impact_flash * (14.0 + em_boost * 10.0);
-                let halo_r = (base_r + flare_r) * fx_scale * pulse;
+                let raw_halo_r = (base_r + flare_r) * fx_scale * pulse;
+                let (halo_r, _) =
+                    apply_vocal_energy_modulation(raw_halo_r, 1.0, snap.vocal_energy, cfg.fx_enabled);
+                let voice_e = if cfg.fx_enabled && snap.vocal_energy.is_finite() {
+                    snap.vocal_energy.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
 
                 if let Some(rad_brush) = orb_brush {
                     rad_brush.SetCenter(D2D_POINT_2F {
@@ -1240,7 +1261,7 @@ impl KineticState {
                     });
                     rad_brush.SetRadiusX(halo_r);
                     rad_brush.SetRadiusY(halo_r);
-                    let halo_op = (0.78 + prepared.active_impact_flash * 0.22).min(1.0);
+                    let halo_op = (0.78 + prepared.active_impact_flash * 0.22 + voice_e * 0.14).min(1.0);
                     rad_brush.SetOpacity(master_alpha * halo_op);
                     ctx.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -1291,10 +1312,15 @@ impl KineticState {
                 continue;
             }
 
+            let draw_scale = if pos.is_active {
+                apply_vocal_energy_modulation(1.0, pos.scale, snap.vocal_energy, cfg.fx_enabled).1
+            } else {
+                pos.scale
+            };
             let mat = word_transform(
                 cached.left + cached.width * 0.5,
                 cached.top + cached.height * 0.5,
-                pos.scale,
+                draw_scale,
                 pos.rot_deg,
                 pos.x,
                 pos.y,
@@ -1642,6 +1668,7 @@ mod tests {
             paused_fade_target: 1.0,
             hover_dim_alpha: 1.0,
             hover_dim_target: 1.0,
+            vocal_energy: 0.0,
             cfg: &cfg,
         };
         for _ in 0..40 {
@@ -1715,6 +1742,7 @@ mod tests {
             paused_fade_target: 1.0,
             hover_dim_alpha: 1.0,
             hover_dim_target: 1.0,
+            vocal_energy: 0.0,
             cfg: &cfg,
         };
 
@@ -1746,5 +1774,19 @@ mod tests {
         let _ = ks.prepare(&snap_seek, &mut cache, 390.0, 0.0, 235.0, 1.0, 0.016);
         assert!(ks.trail.is_empty(), "Timeline seek left stale orb trail!");
         assert!(ks.ripples.is_empty(), "Timeline seek left stale ripples!");
+    }
+
+    #[test]
+    fn test_vocal_energy_modulation_respects_fx_flag_and_bounds() {
+        assert_eq!(apply_vocal_energy_modulation(20.0, 1.0, 1.0, false), (20.0, 1.0));
+        let (orb, word) = apply_vocal_energy_modulation(20.0, 1.0, 1.0, true);
+        assert!((orb - 24.4).abs() < 1e-4, "Expected orb * 1.22 = 24.4, got {orb}");
+        assert!((word - 1.07).abs() < 1e-4, "Expected word * 1.07 = 1.07, got {word}");
+
+        let (orb_nan, word_nan) = apply_vocal_energy_modulation(20.0, 1.0, f32::NAN, true);
+        assert_eq!((orb_nan, word_nan), (20.0, 1.0));
+        let (orb_hi, word_hi) = apply_vocal_energy_modulation(20.0, 1.0, 5.0, true);
+        assert!((orb_hi - 24.4).abs() < 1e-4);
+        assert!((word_hi - 1.07).abs() < 1e-4);
     }
 }
