@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "111",
   "name": "Float Lyric — Điều khiển App, YouTube CC & Đọc Trang",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Gửi phụ đề YouTube CC, điều khiển trực tiếp thông số Float Lyric Windows (bù trễ, màu sắc, kiểu hiển thị...) và hỗ trợ Đọc truyện/báo TTS.",
   "icons": {
     "32": "icons/icon32.png",
