@@ -83,6 +83,7 @@ pub struct VocalFrontEnd {
     fft_mid: Vec<(f32, f32)>,
     fft_side: Vec<(f32, f32)>,
     prev_masked_mag: Vec<f32>,
+    cur_log_mag: Vec<f32>,
     yin_buf: Vec<f32>,
     mod_ring: [f32; MOD_WINDOW_FRAMES],
     mod_pos: usize,
@@ -116,6 +117,7 @@ impl VocalFrontEnd {
             fft_mid: vec![(0.0, 0.0); DSP_FRAME_SIZE],
             fft_side: vec![(0.0, 0.0); DSP_FRAME_SIZE],
             prev_masked_mag: vec![0.0; DSP_FRAME_SIZE / 2 + 1],
+            cur_log_mag: vec![0.0; DSP_FRAME_SIZE / 2 + 1],
             yin_buf: vec![0.0; YIN_BUF_LEN],
             mod_ring: [0.0; MOD_WINDOW_FRAMES],
             mod_pos: 0,
@@ -225,7 +227,10 @@ impl VocalFrontEnd {
         let mut core_masked_power = 0.0f32;
         let mut core_log_sum = 0.0f32;
         let mut core_bins = 0usize;
-        let mut onset_flux = 0.0f32;
+        let mut core_lo = half_n;
+        let mut core_hi = 0usize;
+        self.cur_log_mag.fill(0.0);
+        let mag_scale = 10.0 / (DSP_FRAME_SIZE as f32 * 0.02);
 
         for k in 1..=half_n {
             let freq = k as f32 * bin_hz;
@@ -250,19 +255,36 @@ impl VocalFrontEnd {
                     core_masked_power += masked_pow;
                     core_log_sum += (masked_pow + 1e-12).ln();
                     core_bins += 1;
-
-                    let diff = masked_mag - self.prev_masked_mag[k];
-                    if diff > 0.0 {
-                        onset_flux += diff;
+                    if k < core_lo {
+                        core_lo = k;
                     }
-                    self.prev_masked_mag[k] = masked_mag;
-                } else {
-                    self.prev_masked_mag[k] = 0.0;
+                    if k > core_hi {
+                        core_hi = k;
+                    }
+                    self.cur_log_mag[k] = (1.0 + masked_mag * mag_scale).ln();
                 }
-            } else {
-                self.prev_masked_mag[k] = 0.0;
             }
         }
+
+        // Log-compressed 3-bin SuperFlux (Böck & Widmer): suppresses ±1-bin vocal vibrato
+        // ripples while balancing upper-formant syllable attacks against low-mid percussion.
+        let mut onset_flux = 0.0f32;
+        if core_bins > 0 && core_lo <= core_hi {
+            for k in core_lo..=core_hi {
+                let prev_lo = self.prev_masked_mag[k.saturating_sub(1)];
+                let prev_mid = self.prev_masked_mag[k];
+                let prev_hi = if k < half_n {
+                    self.prev_masked_mag[k + 1]
+                } else {
+                    0.0
+                };
+                let diff = self.cur_log_mag[k] - prev_lo.max(prev_mid).max(prev_hi);
+                if diff > 0.0 {
+                    onset_flux += diff;
+                }
+            }
+        }
+        std::mem::swap(&mut self.prev_masked_mag, &mut self.cur_log_mag);
 
         // 1. Center vocal band energy ratio & adaptive loudness normalization
         let raw_ratio = (core_masked_power / (total_power + 1e-9)).clamp(0.0, 1.0);
@@ -325,8 +347,12 @@ impl VocalFrontEnd {
         self.smoothed_energy = (self.smoothed_energy + en_alpha * (raw_energy - self.smoothed_energy))
             .clamp(0.0, 1.0);
 
-        // Normalize onset_flux into a clean sample-rate/frame-size invariant scale
-        let norm_flux = (onset_flux / (DSP_FRAME_SIZE as f32 * 0.25)).max(0.0);
+        // Normalize SuperFlux into a clean sample-rate/frame-size invariant scale
+        let norm_flux = if core_bins > 0 {
+            (onset_flux / (core_bins as f32)).max(0.0)
+        } else {
+            0.0
+        };
 
         VocalFrame {
             media_t,
@@ -1469,14 +1495,16 @@ const LEARNER_MAX_WORDS: usize = 32;
 const LEARNER_PAD_SEC: f64 = 0.10;
 const LEARNER_ENTRY_GRACE_SEC: f64 = 0.25;
 const LEARNER_MIN_LINE_SPAN_SEC: f64 = 0.15;
+const LEARNER_MAX_ACTIVE_FRAMES: usize = 1024;
+const LEARNER_PRE_RING_LEN: usize = 12;
 const LEARNER_MIN_MEAN_VOCAL_PROB: f32 = 0.40;
 const LEARNER_PEAK_MIN_VOCAL_PROB: f32 = 0.30;
 const LEARNER_PEAK_MAD_MULT: f32 = 1.25;
-const LEARNER_PEAK_MIN_FLUX: f32 = 0.015;
+const LEARNER_PEAK_MIN_FLUX: f32 = 0.014;
 const LEARNER_PEAK_NMS_HOPS: usize = 5; // 90ms @ 50 Hz (keep peaks separated by >= 5 hops)
-const LEARNER_DP_WINDOW_SEC: f64 = 0.90;
-const LEARNER_DP_FALLBACK_PENALTY: f64 = 0.45;
-const LEARNER_DP_FLUX_BONUS: f64 = 0.28;
+// Half of the 2048-sample Hann window (21.3ms @ 48 kHz) plus ~15ms syllable-attack rise to flux peak.
+const LEARNER_ONSET_LATENCY_SEC: f64 = 0.036;
+const LEARNER_WORD0_LATE_MAX_SEC: f64 = 0.06;
 const LEARNER_DP_MAX_WORD_GAP_SEC: f64 = 2.6;
 const LEARNER_MIN_CONFIDENCE: f32 = 0.62;
 const CHORUS_PROPAGATE_SPAN_RATIO_MIN: f64 = 0.75;
@@ -1520,11 +1548,13 @@ fn pick_onset_peaks(frames: &[(f64, VocalFrame)]) -> Vec<OnsetPeak> {
     if frames.len() < 3 {
         return Vec::new();
     }
+    // Weight spectral onset flux by vocal probability so low-vocal drum/snare transients
+    // are attenuated while true sung syllable attacks stand out cleanly.
     let fluxes: Vec<f32> = frames
         .iter()
         .map(|(_, f)| {
-            if f.onset_flux.is_finite() {
-                f.onset_flux.max(0.0)
+            if f.onset_flux.is_finite() && f.vocal_prob.is_finite() {
+                f.onset_flux.max(0.0) * f.vocal_prob.clamp(0.0, 1.0)
             } else {
                 0.0
             }
@@ -1549,7 +1579,7 @@ fn pick_onset_peaks(frames: &[(f64, VocalFrame)]) -> Vec<OnsetPeak> {
         {
             raw_peaks.push(OnsetPeak {
                 frame_idx: i,
-                lyric_t: frames[i].0,
+                lyric_t: (frames[i].0 - LEARNER_ONSET_LATENCY_SEC).max(0.0),
                 flux: fx,
             });
         }
@@ -1579,36 +1609,122 @@ fn pick_onset_peaks(frames: &[(f64, VocalFrame)]) -> Vec<OnsetPeak> {
     kept
 }
 
+/// Trims unmistakable post-line silence/dead-air inside `[line_start, default_end]` without ever
+/// extending past `default_end` into melodic guitar/sax fills (Bolero/Ballad).
+fn detect_vocal_active_end(
+    frames: &[(f64, VocalFrame)],
+    line_start: f64,
+    default_end: f64,
+    total_syll: usize,
+) -> f64 {
+    let in_line: Vec<(f64, VocalFrame)> = frames
+        .iter()
+        .copied()
+        .filter(|&(t, _)| t >= line_start && t <= default_end)
+        .collect();
+    if in_line.len() < 12 {
+        return default_end;
+    }
+
+    let mut e_vals: Vec<f32> = in_line
+        .iter()
+        .map(|(_, f)| {
+            if f.vocal_energy.is_finite() {
+                f.vocal_energy.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    e_vals.sort_by(|a, b| a.total_cmp(b));
+    let p90_idx = ((e_vals.len() - 1) as f64 * 0.90).round() as usize;
+    let peak_e = e_vals[p90_idx];
+    if peak_e < 0.02 {
+        return default_end;
+    }
+
+    let min_span = (0.14 * total_syll.max(2) as f64)
+        .max(0.55)
+        .min((default_end - line_start).max(0.55));
+
+    // Scan backward from `default_end`: trim ONLY if the tail has >= 0.55s of unmistakable
+    // non-vocal quiet (`vocal_prob < 0.28` AND `vocal_energy < 0.14 * peak_e`).
+    let mut quiet_tail_frames = 0usize;
+    let mut last_vocal_t = default_end;
+    for &(t, f) in in_line.iter().rev() {
+        let vp = f.vocal_prob.clamp(0.0, 1.0);
+        let ve = if f.vocal_energy.is_finite() {
+            f.vocal_energy.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if vp < 0.28 && ve < (0.14 * peak_e).max(0.02) {
+            quiet_tail_frames += 1;
+        } else {
+            last_vocal_t = t;
+            break;
+        }
+    }
+    if quiet_tail_frames >= 28 {
+        (last_vocal_t + 0.16).clamp(line_start + min_span, default_end)
+    } else {
+        default_end
+    }
+}
+
 fn align_line_words_dp(
     line_start: f64,
     line_end: f64,
     sylls: &[usize],
+    word_weights: &[f64],
+    word_has_pause: &[bool],
     peaks: &[OnsetPeak],
     mean_vocal_prob: f32,
 ) -> Option<CachedLineWords> {
     let m = sylls.len();
     let line_span = line_end - line_start;
     if !(LEARNER_MIN_WORDS..=LEARNER_MAX_WORDS).contains(&m)
+        || word_weights.len() != m
+        || word_has_pause.len() != m
         || !line_span.is_finite()
         || line_span <= LEARNER_MIN_LINE_SPAN_SEC
     {
         return None;
     }
 
-    let total_syll: f64 = sylls.iter().map(|&s| s.max(1) as f64).sum();
+    let total_w: f64 = word_weights.iter().map(|&w| w.max(0.5)).sum();
     let mut exp_t = Vec::with_capacity(m);
     let mut acc = 0.0f64;
-    for &s in sylls {
-        exp_t.push(line_start + (acc / total_syll) * line_span);
-        acc += s.max(1) as f64;
+    for &w in word_weights {
+        exp_t.push(line_start + (acc / total_w) * line_span);
+        acc += w.max(0.5);
     }
+    let avg_step = (line_span / m as f64).clamp(0.14, 0.80);
 
     let max_flux = peaks.iter().map(|p| p.flux).fold(0.0f32, f32::max);
     let mut cands_per_word: Vec<Vec<DpCandidate>> = Vec::with_capacity(m);
-    for &et in &exp_t {
+    for (i, &et) in exp_t.iter().enumerate() {
+        let local_step = if i + 1 < m {
+            (exp_t[i + 1] - et).clamp(0.14, 0.85)
+        } else {
+            (line_end - et).clamp(0.14, 0.85)
+        };
+        let win_sec = if i == 0 {
+            LEARNER_WORD0_LATE_MAX_SEC
+        } else {
+            // Allow wider search when preceding word had a comma/pause or on slow phrases,
+            // while keeping rapid rap/pop syllables tight enough to avoid stealing neighbors.
+            let mult = if word_has_pause[i - 1] { 1.65 } else { 1.15 };
+            (local_step * mult).clamp(0.22, 0.90)
+        };
         let mut cands = Vec::new();
         for p in peaks {
-            if (p.lyric_t - et).abs() <= LEARNER_DP_WINDOW_SEC {
+            let in_window = if i == 0 {
+                p.lyric_t >= line_start - 0.04 && p.lyric_t <= line_start + LEARNER_WORD0_LATE_MAX_SEC
+            } else {
+                p.lyric_t <= line_end - 0.02 && (p.lyric_t - et).abs() <= win_sec
+            };
+            if in_window {
                 let norm_flux = if max_flux > 0.0 {
                     (p.flux / max_flux).clamp(0.0, 1.0) as f64
                 } else {
@@ -1621,7 +1737,6 @@ fn align_line_words_dp(
                 });
             }
         }
-        // Fallback slot guarantees a candidate exists even when no peak falls in window.
         cands.push(DpCandidate {
             lyric_t: et,
             is_peak: false,
@@ -1630,19 +1745,25 @@ fn align_line_words_dp(
         cands_per_word.push(cands);
     }
 
+    // Scale position residual by local word step (not total line span!) so an unstressed word
+    // in a fast 14-word rap line never steals the next stressed word's onset peak.
     let node_cost = |i: usize, c: DpCandidate| -> f64 {
-        let resid = (c.lyric_t - exp_t[i]).abs() / line_span;
+        let local_step = if i + 1 < m {
+            (exp_t[i + 1] - exp_t[i]).clamp(0.14, 0.85)
+        } else {
+            avg_step
+        };
+        let resid = ((c.lyric_t - exp_t[i]).abs() / local_step).min(3.0);
         let fallback = if c.is_peak {
             0.0
+        } else if i == 0 {
+            0.03
         } else {
-            LEARNER_DP_FALLBACK_PENALTY
+            0.14
         };
-        let bonus = if c.is_peak {
-            LEARNER_DP_FLUX_BONUS * c.norm_flux
-        } else {
-            0.0
-        };
-        0.9 * resid + fallback - bonus
+        let bonus = if c.is_peak { 0.34 * c.norm_flux } else { 0.0 };
+        let pos_w = if i == 0 { 0.58 } else { 0.44 };
+        pos_w * resid + fallback - bonus
     };
 
     let mut dp: Vec<Vec<f64>> = Vec::with_capacity(m);
@@ -1660,9 +1781,14 @@ fn align_line_words_dp(
         let min_gap = (0.08 * sylls[i - 1].max(1) as f64).max(0.07);
         let max_gap = if i + 1 == m {
             f64::INFINITY
+        } else if word_has_pause[i - 1] {
+            3.2
         } else {
             LEARNER_DP_MAX_WORD_GAP_SEC
         };
+        let exp_gap = (exp_t[i] - exp_t[i - 1]).max(0.08);
+        let prev_has_pause = word_has_pause[i - 1];
+
         let mut cur_dp = vec![f64::INFINITY; cands_per_word[i].len()];
         let mut cur_back = vec![0usize; cands_per_word[i].len()];
 
@@ -1675,9 +1801,18 @@ fn align_line_words_dp(
                     continue;
                 }
                 let gap = cc.lyric_t - pc.lyric_t;
-                if gap >= min_gap && gap <= max_gap && prev_cost < best_prev_cost {
-                    best_prev_cost = prev_cost;
-                    best_pi = pi;
+                if gap >= min_gap && gap <= max_gap {
+                    let dur_ratio_err = (gap / exp_gap).ln().abs().min(1.6);
+                    let dur_w = if prev_has_pause && gap > exp_gap {
+                        0.08
+                    } else {
+                        0.36
+                    };
+                    let trans_cost = prev_cost + dur_w * dur_ratio_err;
+                    if trans_cost < best_prev_cost {
+                        best_prev_cost = trans_cost;
+                        best_pi = pi;
+                    }
                 }
             }
             if best_prev_cost.is_finite() {
@@ -1753,11 +1888,14 @@ fn align_line_words_dp(
 pub struct SyllableWordLearner {
     lines: Vec<SyncedLine>,
     syllables_per_line: Vec<Vec<usize>>,
+    word_weights_per_line: Vec<Vec<f64>>,
+    word_pauses_per_line: Vec<Vec<bool>>,
     chorus_keys: Vec<Option<String>>,
     eligible: Vec<bool>,
     best_confidences: HashMap<usize, f32>,
     active_line_idx: Option<usize>,
     active_frames: Vec<(f64, VocalFrame)>,
+    pre_ring: VecDeque<(f64, VocalFrame)>,
     prev_media_t: Option<f64>,
     prev_lyric_t: Option<f64>,
     audible_sec: f64,
@@ -1770,6 +1908,8 @@ impl SyllableWordLearner {
         already_learned: &HashMap<usize, f32>,
     ) -> Self {
         let mut syllables_per_line = Vec::with_capacity(lines.len());
+        let mut word_weights_per_line = Vec::with_capacity(lines.len());
+        let mut word_pauses_per_line = Vec::with_capacity(lines.len());
         let mut chorus_keys = Vec::with_capacity(lines.len());
         let mut eligible = Vec::with_capacity(lines.len());
 
@@ -1780,12 +1920,35 @@ impl SyllableWordLearner {
                 .iter()
                 .map(|w| estimate_word_syllables(w, line_is_vn))
                 .collect();
+            let pauses: Vec<bool> = words
+                .iter()
+                .map(|w| {
+                    w.ends_with([',', ';', ':', '.', '!', '?', '—', '–', '…', '，', '。'])
+                })
+                .collect();
+            // Blend syllable count with character length + punctuation pause bonus so short
+            // English function words ("I", "a", "to") don't crowd multi-syllable content words,
+            // while Vietnamese monosyllables retain balanced rhythmic spacing.
+            let weights: Vec<f64> = words
+                .iter()
+                .zip(sylls.iter().zip(pauses.iter()))
+                .map(|(w, (&s, &p))| {
+                    let pause_bonus = if p { 2.2 } else { 0.0 };
+                    let char_w = (w.chars().count() as f64 * 0.85 + 1.5 + pause_bonus).max(2.2);
+                    let syll_w = (s.max(1) as f64 * 2.4 + 1.0 + pause_bonus).max(2.2);
+                    0.5 * char_w + 0.5 * syll_w
+                })
+                .collect();
+
             let valid_span = line.start_time.is_finite()
                 && line.end_time.is_finite()
                 && line.end_time > line.start_time + LEARNER_MIN_LINE_SPAN_SEC;
             let is_eligible = valid_span
                 && (LEARNER_MIN_WORDS..=LEARNER_MAX_WORDS).contains(&words.len());
+
             syllables_per_line.push(sylls);
+            word_weights_per_line.push(weights);
+            word_pauses_per_line.push(pauses);
             chorus_keys.push(normalized_chorus_key(&line.text));
             eligible.push(is_eligible);
         }
@@ -1793,6 +1956,8 @@ impl SyllableWordLearner {
         Self {
             lines,
             syllables_per_line,
+            word_weights_per_line,
+            word_pauses_per_line,
             chorus_keys,
             eligible,
             best_confidences: already_learned
@@ -1802,6 +1967,7 @@ impl SyllableWordLearner {
                 .collect(),
             active_line_idx: None,
             active_frames: Vec::with_capacity(256),
+            pre_ring: VecDeque::with_capacity(LEARNER_PRE_RING_LEN + 2),
             prev_media_t: None,
             prev_lyric_t: None,
             audible_sec: 0.0,
@@ -1811,6 +1977,7 @@ impl SyllableWordLearner {
     pub fn reset_active_line(&mut self) {
         self.active_line_idx = None;
         self.active_frames.clear();
+        self.pre_ring.clear();
         self.prev_media_t = None;
         self.prev_lyric_t = None;
     }
@@ -1822,6 +1989,42 @@ impl SyllableWordLearner {
 
     pub fn audible_sec(&self) -> f64 {
         self.audible_sec
+    }
+
+    fn try_arm_line(&mut self, start_from: usize, mapped_lyric_t: f64) {
+        let first = if start_from < self.lines.len() {
+            start_from
+        } else {
+            return;
+        };
+        for idx in first..self.lines.len() {
+            let line = &self.lines[idx];
+            if line.start_time - LEARNER_PAD_SEC > mapped_lyric_t {
+                break;
+            }
+            if !self.eligible[idx] {
+                continue;
+            }
+            if self
+                .best_confidences
+                .get(&idx)
+                .is_some_and(|&prev| prev + DSP_WORD_CACHE_UPGRADE_MARGIN > 1.0 + 1e-5)
+            {
+                continue;
+            }
+            let entry_lo = line.start_time - LEARNER_PAD_SEC;
+            let entry_hi = (line.start_time + LEARNER_ENTRY_GRACE_SEC).min(line.end_time);
+            if mapped_lyric_t >= entry_lo && mapped_lyric_t <= entry_hi {
+                self.active_line_idx = Some(idx);
+                self.active_frames.clear();
+                for &(pt, pf) in &self.pre_ring {
+                    if pt >= entry_lo && pt <= mapped_lyric_t {
+                        self.active_frames.push((pt, pf));
+                    }
+                }
+                break;
+            }
+        }
     }
 
     pub fn push_frame(
@@ -1857,6 +2060,7 @@ impl SyllableWordLearner {
         if jumped {
             self.active_line_idx = None;
             self.active_frames.clear();
+            self.pre_ring.clear();
         }
         self.prev_media_t = Some(frame.media_t);
         self.prev_lyric_t = Some(mapped_lyric_t);
@@ -1864,8 +2068,14 @@ impl SyllableWordLearner {
         if !frame.is_audible_audio || pause_gate_holding {
             self.active_line_idx = None;
             self.active_frames.clear();
+            self.pre_ring.clear();
             return None;
         }
+
+        if self.pre_ring.len() >= LEARNER_PRE_RING_LEN {
+            self.pre_ring.pop_front();
+        }
+        self.pre_ring.push_back((mapped_lyric_t, frame));
 
         if let Some(idx) = self.active_line_idx {
             let line_start = self.lines[idx].start_time;
@@ -1875,13 +2085,17 @@ impl SyllableWordLearner {
                 self.active_frames.clear();
                 return None;
             }
-            if mapped_lyric_t <= line_end + LEARNER_PAD_SEC + 0.025 {
+            if mapped_lyric_t <= line_end + LEARNER_PAD_SEC + 0.025
+                && self.active_frames.len() < LEARNER_MAX_ACTIVE_FRAMES
+            {
                 self.active_frames.push((mapped_lyric_t, frame));
             }
             if mapped_lyric_t >= line_end + LEARNER_PAD_SEC {
                 let frames = std::mem::take(&mut self.active_frames);
                 self.active_line_idx = None;
-                return self.finalize_line(idx, &frames);
+                let res = self.finalize_line(idx, &frames);
+                self.try_arm_line(idx + 1, mapped_lyric_t);
+                return res;
             }
             return None;
         }
@@ -1890,30 +2104,7 @@ impl SyllableWordLearner {
         let first = self
             .lines
             .partition_point(|l| l.end_time + LEARNER_PAD_SEC < mapped_lyric_t);
-        for idx in first..self.lines.len() {
-            let line = &self.lines[idx];
-            if line.start_time - LEARNER_PAD_SEC > mapped_lyric_t {
-                break;
-            }
-            if !self.eligible[idx] {
-                continue;
-            }
-            if self
-                .best_confidences
-                .get(&idx)
-                .is_some_and(|&prev| prev + DSP_WORD_CACHE_UPGRADE_MARGIN > 1.0 + 1e-5)
-            {
-                continue;
-            }
-            let entry_lo = line.start_time - LEARNER_PAD_SEC;
-            let entry_hi = (line.start_time + LEARNER_ENTRY_GRACE_SEC).min(line.end_time);
-            if mapped_lyric_t >= entry_lo && mapped_lyric_t <= entry_hi {
-                self.active_line_idx = Some(idx);
-                self.active_frames.clear();
-                self.active_frames.push((mapped_lyric_t, frame));
-                break;
-            }
-        }
+        self.try_arm_line(first, mapped_lyric_t);
 
         None
     }
@@ -1924,17 +2115,24 @@ impl SyllableWordLearner {
         frames: &[(f64, VocalFrame)],
     ) -> Option<LearnedLineUpdate> {
         let line = &self.lines[line_idx];
-        let line_span = line.end_time - line.start_time;
-        let min_frames = (line_span * 25.0).max(3.0) as usize;
-        if frames.len() < min_frames {
+        let total_syll: usize = self.syllables_per_line[line_idx].iter().sum();
+        let eff_end = detect_vocal_active_end(frames, line.start_time, line.end_time, total_syll);
+        let eff_span = eff_end - line.start_time;
+        let active_slice: Vec<(f64, VocalFrame)> = frames
+            .iter()
+            .copied()
+            .filter(|&(t, _)| t >= line.start_time - 0.04 && t <= eff_end + 0.04)
+            .collect();
+        let min_frames = (eff_span * 25.0).max(3.0) as usize;
+        if active_slice.len() < min_frames {
             return None;
         }
 
-        let mean_vocal_prob = frames
+        let mean_vocal_prob = active_slice
             .iter()
             .map(|(_, f)| f.vocal_prob.clamp(0.0, 1.0))
             .sum::<f32>()
-            / (frames.len() as f32);
+            / (active_slice.len() as f32);
         if !mean_vocal_prob.is_finite()
             || mean_vocal_prob
                 .partial_cmp(&LEARNER_MIN_MEAN_VOCAL_PROB)
@@ -1943,11 +2141,13 @@ impl SyllableWordLearner {
             return None;
         }
 
-        let peaks = pick_onset_peaks(frames);
+        let peaks = pick_onset_peaks(&active_slice);
         let timing = align_line_words_dp(
             line.start_time,
-            line.end_time,
+            eff_end,
             &self.syllables_per_line[line_idx],
+            &self.word_weights_per_line[line_idx],
+            &self.word_pauses_per_line[line_idx],
             &peaks,
             mean_vocal_prob,
         )?;
@@ -3459,5 +3659,146 @@ mod tests {
                 "Chorus 2 word {i} roundtrip mismatch: got {got:.3}s, expected {expected:.3}s"
             );
         }
+    }
+
+    #[test]
+    fn test_vocal_frontend_superflux_suppresses_vibrato_ripple_on_sustained_tone() {
+        let sr = 48_000u32;
+        let mut fe = VocalFrontEnd::new(sr);
+        let total_samples = (sr as f64 * 1.15) as usize;
+        let mut stereo = Vec::with_capacity(total_samples * 2);
+        let mut phase = 0.0f64;
+
+        for n in 0..total_samples {
+            let t = n as f64 / sr as f64;
+            let sample = if t < 0.80 {
+                // Sustained vibrato vocal note (320 Hz +/- 5 Hz @ 5.5 Hz) after 40ms fade-in
+                let env = (t / 0.04).min(1.0) * 0.28;
+                let freq = 320.0 + 5.0 * (2.0 * std::f64::consts::PI * 5.5 * t).sin();
+                phase += 2.0 * std::f64::consts::PI * freq / sr as f64;
+                let sig = phase.sin() + 0.65 * (2.0 * phase).sin() + 0.45 * (3.0 * phase).sin();
+                (env * sig) as f32
+            } else if t < 0.84 {
+                // Brief 40ms inter-syllable dip
+                0.01f32
+            } else {
+                // Crisp new syllable onset at 0.84s with bright upper formants
+                let dt = t - 0.84;
+                let env = (dt / 0.015).min(1.0) * 0.34;
+                let w = 2.0 * std::f64::consts::PI * 440.0 * dt;
+                let sig = w.sin()
+                    + 0.75 * (2.0 * w).sin()
+                    + 0.65 * (3.0 * w).sin()
+                    + 0.50 * (5.0 * w).sin();
+                (env * sig) as f32
+            };
+            stereo.push(sample);
+            stereo.push(sample);
+        }
+
+        let mut frames = Vec::new();
+        fe.push_stereo_interleaved(&stereo, total_samples as f64 / sr as f64, &mut frames);
+
+        let vibrato_max = frames
+            .iter()
+            .filter(|f| f.media_t >= 0.25 && f.media_t <= 0.76)
+            .map(|f| f.onset_flux)
+            .fold(0.0f32, f32::max);
+        let attack_max = frames
+            .iter()
+            .filter(|f| f.media_t >= 0.84 && f.media_t <= 0.96)
+            .map(|f| f.onset_flux)
+            .fold(0.0f32, f32::max);
+
+        assert!(
+            vibrato_max < 0.12,
+            "3-bin SuperFlux should suppress vibrato ripples on sustained note, got max={vibrato_max:.4}"
+        );
+        assert!(
+            attack_max > vibrato_max * 2.5 && attack_max > 0.15,
+            "New syllable attack must stand out clearly above vibrato floor (attack={attack_max:.4}, vibrato={vibrato_max:.4})"
+        );
+    }
+
+    #[test]
+    fn test_syllable_word_learner_back_to_back_lines_preserve_pre_ring_and_anchor_word0() {
+        let lines = vec![
+            SyncedLine {
+                start_time: 10.0,
+                end_time: 12.0,
+                text: "One two three four".to_string(),
+                secondary: None,
+                word_start_idx: 0,
+                word_end_idx: 4,
+            },
+            SyncedLine {
+                start_time: 12.0,
+                end_time: 14.0,
+                text: "Five six seven eight".to_string(),
+                secondary: None,
+                word_start_idx: 4,
+                word_end_idx: 8,
+            },
+        ];
+        let words_per_line = vec![
+            vec!["One", "two", "three", "four"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            vec!["Five", "six", "seven", "eight"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ];
+        let mut learner = SyllableWordLearner::new(lines, words_per_line, &HashMap::new());
+
+        // Line 0 intentionally has a late false burst at 10.18s (beyond word[0] 60ms clamp)
+        // while Line 1 starts immediately at 12.00s right as Line 0 finishes its +0.10s pad.
+        let onsets = [10.18, 10.58, 11.06, 11.54, 12.04, 12.52, 13.02, 13.52];
+        let mut updates = Vec::new();
+        for step in 0..=240 {
+            let t = 9.7 + step as f64 * 0.02;
+            let flux = onsets
+                .iter()
+                .map(|&on| {
+                    let dt = (t - on).abs();
+                    if dt <= 0.011 {
+                        0.92
+                    } else if dt <= 0.031 {
+                        0.25
+                    } else {
+                        0.0
+                    }
+                })
+                .fold(0.01f32, f32::max);
+            let frame = VocalFrame {
+                media_t: t,
+                is_audible_audio: true,
+                vocal_prob: 0.84,
+                vocal_energy: 0.65,
+                onset_flux: flux,
+            };
+            if let Some(upd) = learner.push_frame(frame, t, false) {
+                updates.push(upd);
+            }
+        }
+
+        assert_eq!(
+            updates.len(),
+            2,
+            "Both back-to-back lines must emit updates via pre_ring arming"
+        );
+        assert_eq!(updates[0].line_idx, 0);
+        assert_eq!(updates[1].line_idx, 1);
+        assert!(
+            updates[0].timing.words[0].0 <= 60,
+            "Line 0 word[0] must stay anchored within 60ms of line_start, got {}ms",
+            updates[0].timing.words[0].0
+        );
+        assert!(
+            updates[1].timing.words[0].0 <= 60,
+            "Line 1 word[0] must stay anchored within 60ms of line_start, got {}ms",
+            updates[1].timing.words[0].0
+        );
     }
 }
