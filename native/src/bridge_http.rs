@@ -883,7 +883,6 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                 let need_captions = !packet.is_stopped
                                     && !packet.is_ad
                                     && !packet.video_id.is_empty()
-                                    && !packet.video_id.starts_with("tts:")
                                     && !packet.video_id.starts_with("yttrk:")
                                     && packet.captions.as_ref().is_none_or(|c| c.is_empty())
                                     && cap_vid_clone

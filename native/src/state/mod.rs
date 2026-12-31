@@ -38,22 +38,12 @@ use crate::lyrics::{
     MatchOutcome, MatchedLyrics,
 };
 use crate::menu::{
-    MenuSnapshot, CMD_BG_0, CMD_BG_20, CMD_BG_40, CMD_CHECK_UPDATE, CMD_CLEAR_CACHE,
-    CMD_CLEAR_OVERRIDE, CMD_CORNER_BL, CMD_CORNER_BR, CMD_CORNER_TL, CMD_CORNER_TR,
-    CMD_OPEN_RELEASE, CMD_MODE_KARAOKE,
-    CMD_MODE_KINETIC, CMD_MODE_SCROLL, CMD_OFFSET_M100, CMD_OFFSET_M1000, CMD_OFFSET_M250,
-    CMD_OFFSET_M5000, CMD_OFFSET_P100, CMD_OFFSET_P1000, CMD_OFFSET_P250, CMD_OFFSET_P5000,
-    CMD_OFFSET_ZERO, CMD_OPEN_DATA_DIR, CMD_PROV_AMLL, CMD_PROV_KUGOU, CMD_PROV_LRCLIB,
-    CMD_PROV_NETEASE, CMD_PROV_QQMUSIC, CMD_QUIT, CMD_REFETCH_LYRICS, CMD_REMIX_CLEAR_ANCHORS,
-    CMD_REMIX_RATE_085, CMD_REMIX_RATE_100, CMD_REMIX_RATE_120, CMD_REMIX_RATE_125,
-    CMD_REMIX_SAVE_LRC, CMD_REMIX_TAP_SYNC, CMD_RESYNC_CC, CMD_SCALE_100, CMD_SCALE_115,
-    CMD_SCALE_130, CMD_SCALE_80, CMD_SCALE_90, CMD_SMTC_AUTO, CMD_SMTC_BLOCK_CURRENT,
-    CMD_SMTC_CLEAR_BLOCKED, CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX, CMD_SPEED_FAST, CMD_SPEED_NORM,
-    CMD_SPEED_SLOW, CMD_THEME_CLASSIC, CMD_THEME_TEAL, CMD_THEME_TWILIGHT, CMD_TOGGLE_AUTOHIDE,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_AUTO_CHECK_UPDATES, CMD_TOGGLE_AUTO_SYNC_AUDIO,
-    CMD_TOGGLE_AUTO_SYNC_CC, CMD_TOGGLE_EXCLUDE_CAPTURE,
-    CMD_TOGGLE_FULLSCREEN_HIDE, CMD_TOGGLE_FX, CMD_TOGGLE_HEADER, CMD_TOGGLE_HOVER_FADE,
-    CMD_TOGGLE_LOCK, CMD_TOGGLE_LOW_RAM, CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE, CMD_TOGGLE_TOPMOST,
+    MenuSnapshot, CMD_CHECK_UPDATE, CMD_CLEAR_OVERRIDE, CMD_CORNER_BL, CMD_CORNER_BR,
+    CMD_CORNER_TL, CMD_CORNER_TR, CMD_MODE_KARAOKE, CMD_MODE_KINETIC, CMD_MODE_SCROLL,
+    CMD_OFFSET_M100, CMD_OFFSET_M1000, CMD_OFFSET_P100, CMD_OFFSET_P1000, CMD_OFFSET_ZERO,
+    CMD_OPEN_DATA_DIR, CMD_OPEN_RELEASE, CMD_QUIT, CMD_REFETCH_LYRICS, CMD_REMIX_CLEAR_ANCHORS,
+    CMD_REMIX_TAP_SYNC, CMD_SMTC_AUTO, CMD_SMTC_BLOCK_CURRENT, CMD_SMTC_CLEAR_BLOCKED,
+    CMD_SMTC_PIN_BASE, CMD_SMTC_PIN_MAX, CMD_TOGGLE_LOCK, CMD_TOGGLE_PLAY, CMD_TOGGLE_SHOWCASE,
     CMD_TOGGLE_TRANSLATION, CMD_TOGGLE_VISIBLE,
 };
 use crate::providers::kugou::decrypt_kugou_krc_bytes;
@@ -81,12 +71,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
 const EXT_WATCHDOG_MS: u64 = 5200;
 
 /// Decides whether an incoming Windows SMTC snapshot should take ownership over an extension source.
-/// - Active playing extension (YouTube CC or active TTS) keeps priority while fresh.
-/// - Paused TTS or a paused YouTube tab NEVER blocks an actively playing music track from SMTC!
+/// - Active playing YouTube extension keeps priority while fresh.
+/// - A paused YouTube tab NEVER blocks a DIFFERENT actively playing music track from SMTC!
 fn should_smtc_preempt_extension(
     ext_is_fresh: bool,
     ext_is_playing: bool,
-    ext_is_tts: bool,
     ext_track_sig: &str,
     snap_is_playing: bool,
     snap_is_stopped: bool,
@@ -99,7 +88,7 @@ fn should_smtc_preempt_extension(
         return false;
     }
     if snap_is_playing && !snap_is_stopped {
-        return ext_is_tts || snap_track_sig != ext_track_sig;
+        return snap_track_sig != ext_track_sig;
     }
     false
 }
@@ -240,7 +229,7 @@ fn should_upgrade_ref_cc(
     incoming_is_asr: bool,
     incoming_len: usize,
 ) -> bool {
-    if incoming_len == 0 || video_id.is_empty() || video_id.starts_with("tts:") {
+    if incoming_len == 0 || video_id.is_empty() {
         return false;
     }
     match existing {
@@ -361,21 +350,12 @@ fn looks_like_music_video(pkt: &ExtensionMediaPacket, ctx: &TrackContext) -> boo
 }
 
 /// Decides how incoming YouTube captions should interact with online synced lyrics:
-/// - TTS -> always apply immediately
 /// - Music videos -> NEVER cancel/overwrite online synced lyrics!
 ///   * Background proactive ASR (`!cc_user_enabled`) -> keep hidden in `ref_cc` for auto-sync only (`Ignore`).
 ///   * Manual CC OR user-enabled CC (`cc_user_enabled`) -> buffer as fallback (`BufferAsFallback`) so
 ///     online lyrics ALWAYS win if found, and if no online lyrics exist, YouTube CC displays immediately!
 /// - Non-music spoken videos (talks/podcasts/tutorials) -> apply immediately in Tier 1 (both Manual CC & Auto-ASR).
-fn decide_cc_policy(
-    is_tts: bool,
-    cc_user_enabled: bool,
-    cc_is_asr: bool,
-    is_music: bool,
-) -> CcPolicyDecision {
-    if is_tts {
-        return CcPolicyDecision::ApplyImmediately;
-    }
+fn decide_cc_policy(cc_user_enabled: bool, cc_is_asr: bool, is_music: bool) -> CcPolicyDecision {
     if is_music {
         if cc_is_asr && !cc_user_enabled {
             CcPolicyDecision::Ignore
@@ -457,9 +437,6 @@ fn classify_ext_meta_upgrade(
     has_online_lyrics: bool,
     resolved_source: &str,
 ) -> ExtMetaUpgrade {
-    if pkt.video_id.starts_with("tts:") {
-        return ExtMetaUpgrade::None;
-    }
     if !pkt.title.trim().is_empty() && pkt.title.trim() != prev_title.trim() {
         return ExtMetaUpgrade::IdentityChanged;
     }
@@ -1079,7 +1056,6 @@ impl AppState {
             is_live_wall_mode: self.is_live_wall_mode,
             has_online_lyrics: self.has_online_lyrics,
             ext_has_captions: self.ext_has_captions,
-            is_tts: self.last_ext_video_id.starts_with("tts:"),
             has_lines: !self.lines.is_empty(),
             has_manual_override: self.has_manual_override,
             user_customized_map: self.current_time_map.is_user_customized(),
@@ -1480,8 +1456,7 @@ impl AppState {
     }
 
     pub fn save_warped_override(&mut self) {
-        let has_key = !self.track_sig.is_empty()
-            || (!self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:"));
+        let has_key = !self.track_sig.is_empty() || !self.last_ext_video_id.is_empty();
         if !has_key
             || self.showcase_active
             || self.is_live_wall_mode
@@ -1511,7 +1486,7 @@ impl AppState {
         self.has_manual_override = true;
         self.has_online_lyrics = false;
         self.is_reference_fallback = false;
-        if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
+        if !self.last_ext_video_id.is_empty() {
             self.set_active_caption_video(&self.last_ext_video_id);
         }
         self.source_badge = "LRC Remix Đã Lưu".to_string();
@@ -1580,7 +1555,7 @@ impl AppState {
     }
 
     fn current_query_override_key(&self) -> String {
-        if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
+        if !self.last_ext_video_id.is_empty() {
             format!("vid:{}", self.last_ext_video_id)
         } else {
             self.track_sig.clone()
@@ -1627,7 +1602,6 @@ impl AppState {
             || self.ext_has_captions
             || self.showcase_active
             || self.last_ext_video_id.is_empty()
-            || self.last_ext_video_id.starts_with("tts:")
         {
             return false;
         }
@@ -1641,7 +1615,6 @@ impl AppState {
                     &vid,
                     &fallback_cues,
                     fallback_lang.as_deref(),
-                    None,
                     false,
                 );
             }
@@ -1654,7 +1627,7 @@ impl AppState {
                 .filter(|r| r.video_id == vid && !r.cues.is_empty())
                 .map(|r| (r.cues.clone(), r.lang.clone(), r.is_asr))
             {
-                if self.apply_youtube_captions(&vid, &cues, lang.as_deref(), None, false) {
+                if self.apply_youtube_captions(&vid, &cues, lang.as_deref(), false) {
                     if is_asr {
                         self.source_badge = match lang.as_deref() {
                             Some(l) if !l.is_empty() => format!("YouTube CC (Auto · {l})"),
@@ -1674,7 +1647,6 @@ impl AppState {
         video_id: &str,
         cues: &[YoutubeCaptionCue],
         captions_lang: Option<&str>,
-        source_site: Option<&str>,
         cancel_online_lookup: bool,
     ) -> bool {
         if cues.is_empty() {
@@ -1689,17 +1661,11 @@ impl AppState {
         }
         self.is_live_wall_mode = false;
         self.ext_has_captions = true;
-        if !video_id.starts_with("tts:") {
-            self.set_active_caption_video(video_id);
-        }
+        self.set_active_caption_video(video_id);
         self.bubbles = parsed.bubbles;
         self.lines = parsed.lines;
         self.renderer.clear_word_cache();
         self.source_badge = match captions_lang {
-            Some("tts") => match source_site {
-                Some(site) if !site.is_empty() => format!("TTS · {site}"),
-                _ => "TTS Đọc Trang".to_string(),
-            },
             Some(lang) if !lang.is_empty() => format!("YouTube CC ({lang})"),
             _ => "YouTube CC".to_string(),
         };
@@ -1796,7 +1762,7 @@ impl AppState {
             self.paused_fade_alpha = 1.0;
             self.paused_since = Some(Instant::now());
         }
-        if !self.last_ext_video_id.is_empty() && !self.last_ext_video_id.starts_with("tts:") {
+        if !self.last_ext_video_id.is_empty() {
             self.set_active_caption_video(&self.last_ext_video_id);
         }
         self.bubbles = parsed.bubbles;
@@ -1870,7 +1836,6 @@ impl AppState {
         if self.showcase_active
             || self.is_live_wall_mode
             || self.has_manual_override
-            || self.last_ext_video_id.starts_with("tts:")
             || !self.has_online_lyrics
             || self.candidate_pool.is_empty()
         {
@@ -2171,15 +2136,14 @@ impl AppState {
         let now_sec = self.start_instant.elapsed().as_secs_f64();
 
         // Smart Extension Watchdog:
-        // If Chrome throttles a background YouTube tab or TTS stays paused past 5.2s while SMTC
-        // STILL shows Playing, hand off smoothly to SMTC instead of leaving lyrics blank/stuck!
+        // If Chrome throttles a background YouTube tab past 5.2s while SMTC STILL shows Playing,
+        // hand off smoothly to SMTC instead of leaving lyrics blank/stuck!
         if !self.showcase_active && self.ext_driving {
             let stale = self
                 .last_ext_update
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(EXT_WATCHDOG_MS));
             if stale {
                 let was_playing = self.clock.is_playing;
-                let was_tts = self.last_ext_video_id.starts_with("tts:");
                 let was_yt_tracklist = self.last_ext_video_id.starts_with("yttrk:");
                 self.ext_driving = false;
                 self.last_ext_update = None;
@@ -2194,8 +2158,7 @@ impl AppState {
                     let from_browser = is_browser_smtc_app(&smtc_snap.source_app_id);
                     let same_browser_tracklist =
                         was_yt_tracklist && !self.bubbles.is_empty() && from_browser;
-                    let same_browser_online_lyrics = !was_tts
-                        && self.has_online_lyrics
+                    let same_browser_online_lyrics = self.has_online_lyrics
                         && !self.bubbles.is_empty()
                         && from_browser
                         && (smtc_sig == self.track_sig
@@ -2211,7 +2174,7 @@ impl AppState {
                         self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
                     } else if same_browser_online_lyrics
-                        || (!was_tts && smtc_sig == self.track_sig && !self.bubbles.is_empty())
+                        || (smtc_sig == self.track_sig && !self.bubbles.is_empty())
                     {
                         // Same song still playing in throttled browser tab -> keep AI/ContentID lyrics & sync from SMTC!
                         self.browser_bg_protected = from_browser;
@@ -2723,7 +2686,6 @@ pub(crate) struct DspRunInput<'a> {
     pub is_live_wall_mode: bool,
     pub has_online_lyrics: bool,
     pub ext_has_captions: bool,
-    pub is_tts: bool,
     pub has_lines: bool,
     pub has_manual_override: bool,
     pub user_customized_map: bool,
@@ -2757,7 +2719,6 @@ pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecisi
         || inp.is_live_wall_mode
         || !inp.has_online_lyrics
         || inp.ext_has_captions
-        || inp.is_tts
         || !inp.has_lines
         || inp.has_manual_override
         || inp.user_customized_map
@@ -2942,33 +2903,22 @@ mod tests {
     }
 
     #[test]
-    fn test_smtc_preempts_paused_tts_but_respects_active_extension() {
-        // Active playing YouTube CC / TTS keeps priority over SMTC while fresh
+    fn test_smtc_preempts_paused_youtube_only_on_different_track() {
+        // Active playing YouTube extension keeps priority over SMTC while fresh
         assert!(!should_smtc_preempt_extension(
             true,
             true,
-            false,
             "imagine dragons|sharks",
             true,
             false,
             "imagine dragons|sharks"
         ));
+
+        // Paused YouTube tab does NOT yield to the SAME track
         assert!(!should_smtc_preempt_extension(
             true,
-            true,
-            true,
-            "royalroad|chapter 1",
-            true,
             false,
-            "imagine dragons|sharks"
-        ));
-
-        // Paused TTS MUST immediately yield to actively playing music from SMTC!
-        assert!(should_smtc_preempt_extension(
-            true,
-            false,
-            true,
-            "royalroad|chapter 1",
+            "imagine dragons|sharks",
             true,
             false,
             "imagine dragons|sharks"
@@ -2977,7 +2927,6 @@ mod tests {
         // Paused YouTube tab yields to a DIFFERENT actively playing SMTC track (e.g. Spotify)
         assert!(should_smtc_preempt_extension(
             true,
-            false,
             false,
             "youtube|paused song",
             true,
@@ -2989,7 +2938,6 @@ mod tests {
         assert!(should_smtc_preempt_extension(
             false,
             true,
-            false,
             "youtube|song",
             true,
             false,
@@ -2999,30 +2947,25 @@ mod tests {
 
     #[test]
     fn test_cc_policy_blocks_background_asr_and_buffers_manual_on_music() {
-        // TTS always applies immediately
-        assert_eq!(
-            decide_cc_policy(true, false, false, false),
-            CcPolicyDecision::ApplyImmediately
-        );
         // Music video: EVEN IF YouTube player had CC toggle left ON, buffer manual CC as fallback
-        // so real online/AI synced lyrics ALWAYS win!
+        // so real online synced lyrics ALWAYS win!
         assert_eq!(
-            decide_cc_policy(false, true, false, true),
+            decide_cc_policy(true, false, true),
             CcPolicyDecision::BufferAsFallback
         );
-        // Music video: user-enabled ASR buffers as fallback (never beats online lyrics, but works when user turns on CC!)
+        // Music video: user-enabled ASR buffers as fallback
         assert_eq!(
-            decide_cc_policy(false, true, true, true),
+            decide_cc_policy(true, true, true),
             CcPolicyDecision::BufferAsFallback
         );
         // Music video background proactive ASR (user did NOT turn on CC) -> hidden sync reference only (`Ignore`)
         assert_eq!(
-            decide_cc_policy(false, false, true, true),
+            decide_cc_policy(false, true, true),
             CcPolicyDecision::Ignore
         );
         // Non-music talk/tutorial -> apply immediately
         assert_eq!(
-            decide_cc_policy(false, false, false, false),
+            decide_cc_policy(false, false, false),
             CcPolicyDecision::ApplyImmediately
         );
         // Language mismatch check: French song must REJECT English YT CC fallback!
@@ -3171,7 +3114,7 @@ mod tests {
 
         // Non-music spoken video with Auto-ASR applies immediately in Tier 1
         assert_eq!(
-            decide_cc_policy(false, false, true, false),
+            decide_cc_policy(false, true, false),
             CcPolicyDecision::ApplyImmediately
         );
 
@@ -3224,7 +3167,6 @@ mod tests {
             is_live_wall_mode: false,
             has_online_lyrics: true,
             ext_has_captions: false,
-            is_tts: false,
             has_lines: true,
             has_manual_override: false,
             user_customized_map: false,
@@ -3292,7 +3234,6 @@ mod tests {
             is_live_wall_mode: false,
             has_online_lyrics: true,
             ext_has_captions: false,
-            is_tts: false,
             has_lines: true,
             has_manual_override: false,
             user_customized_map: false,
@@ -3481,7 +3422,6 @@ mod tests {
             is_live_wall_mode: false,
             has_online_lyrics: true,
             ext_has_captions: false,
-            is_tts: false,
             has_lines: true,
             has_manual_override: false,
             user_customized_map: false,

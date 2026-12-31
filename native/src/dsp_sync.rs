@@ -1353,7 +1353,7 @@ pub fn dsp_word_cache_key(
     raw_lrc: &str,
 ) -> String {
     let vid = video_id.trim();
-    let scope = if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
+    let scope = if !vid.is_empty() && !vid.starts_with("ytm:") {
         format!("vid:{vid}")
     } else {
         crate::providers::track_offset_key(track_sig, duration)
@@ -2926,12 +2926,10 @@ mod tests {
         let k2 = dsp_word_cache_key("abc123", "artist|song", 210.0, "netease", "[00:01.00] hello world");
         let k3 = dsp_word_cache_key("abc123", "artist|song", 210.0, "lrclib", "[00:01.00] hello there");
         let k_spotify = dsp_word_cache_key("", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
-        let k_tts = dsp_word_cache_key("tts:foo", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
         let k_ytm = dsp_word_cache_key("ytm:bar", "artist|song", 210.0, "lrclib", "[00:01.00] hello world");
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
         assert_ne!(k1, k_spotify);
-        assert_eq!(k_spotify, k_tts);
         assert_eq!(k_spotify, k_ytm);
 
         let batch10: Vec<(usize, Option<String>, CachedLineWords)> = (0..10)

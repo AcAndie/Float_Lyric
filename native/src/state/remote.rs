@@ -3,7 +3,6 @@ use super::*;
 impl AppState {
     pub fn build_diagnostics(&self) -> DiagnosticsResponse {
         let yt_url = if !self.last_ext_video_id.is_empty()
-            && !self.last_ext_video_id.starts_with("tts:")
             && !self.last_ext_video_id.starts_with("ytm:")
         {
             let clean = self
@@ -143,7 +142,12 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
 
         self.autostart_enabled = is_autostart_enabled();
         MenuSnapshot {
-            cfg: self.cfg.clone(),
+            locked: self.cfg.locked,
+            display_mode: self.cfg.display_mode,
+            show_translation: self.cfg.show_translation,
+            corner: self.cfg.corner.clone(),
+            smtc_pinned_app: self.cfg.smtc_pinned_app.clone(),
+            smtc_blocked_apps: self.cfg.smtc_blocked_apps.clone(),
             visible: self.visible,
             showcase_active: self.showcase_active,
             track_title: self.track_title.clone(),
@@ -154,7 +158,6 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             has_manual_override: self.has_manual_override,
             current_smtc_app_id: self.current_smtc_app_id.clone(),
             menu_smtc_apps: self.menu_smtc_apps.clone(),
-            // Keep retryable install item visible both when Available AND after a transient Error
             update_latest_version: if matches!(
                 self.update_status.stage,
                 UpdateStage::Available | UpdateStage::Error
@@ -175,10 +178,8 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             let next = self.lines.partition_point(|l| l.start_time <= eff_t);
             Some(next.saturating_sub(1))
         };
-        let is_tts = self.last_ext_video_id.starts_with("tts:");
         let sync_preview_lines = if !self.is_live_wall_mode
             && !self.showcase_active
-            && !is_tts
             && !self.lines.is_empty()
         {
             self.lines
@@ -195,7 +196,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             Vec::new()
         };
 
-        let candidate_choices: Vec<CandidateChoiceInfo> = if !self.showcase_active && !is_tts {
+        let candidate_choices: Vec<CandidateChoiceInfo> = if !self.showcase_active {
             self.candidate_pool
                 .iter()
                 .enumerate()
@@ -571,10 +572,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !trimmed_t.is_empty()
-                && !self.showcase_active
-                && !self.last_ext_video_id.starts_with("tts:")
-            {
+            if !trimmed_t.is_empty() && !self.showcase_active {
                 let key = self.current_query_override_key();
                 self.cfg
                     .set_track_query_override(&key, trimmed_t.clone(), trimmed_a.clone());
@@ -606,14 +604,12 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 "toggle_showcase" => actions.extend(self.toggle_showcase()),
                 "refetch_lyrics" => actions.extend(self.handle_menu_command(CMD_REFETCH_LYRICS)),
                 "clear_override" => actions.extend(self.handle_menu_command(CMD_CLEAR_OVERRIDE)),
-                "clear_cache" => actions.extend(self.handle_menu_command(CMD_CLEAR_CACHE)),
+                "clear_cache" => self.clear_all_caches(),
                 "open_data_dir" => actions.extend(self.handle_menu_command(CMD_OPEN_DATA_DIR)),
                 "tap_sync_first" => self.anchor_line_at_current_time(0),
                 "reset_time_map" => self.clear_time_anchors(true),
                 "save_warped_override" => self.save_warped_override(),
-                "resync_with_cc" => {
-                    actions.extend(self.handle_menu_command(CMD_RESYNC_CC));
-                }
+                "resync_with_cc" => self.resync_with_cc(),
                 "check_update" => self.trigger_update_check(true),
                 "open_release_page" => actions.extend(self.open_release_page()),
                 "clear_query_override" => {

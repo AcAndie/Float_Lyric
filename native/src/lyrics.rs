@@ -147,8 +147,7 @@ fn load_override_by_key_in(dir: &std::path::Path, key: &str, duration: f64) -> O
 }
 
 fn is_video_scoped_override_id(video_id: &str) -> bool {
-    let vid = video_id.trim();
-    !vid.is_empty() && !vid.starts_with("tts:")
+    !video_id.trim().is_empty()
 }
 
 fn load_manual_override_for_in(
@@ -272,7 +271,6 @@ fn scoped_cache_sig_for_ctx(ctx: &TrackContext, base_sig: &str) -> String {
     // with an aligned 2-minute (120s) bucket matching `ai_song` cache keys!
     let clean_vid = ctx.video_id.trim();
     if !clean_vid.is_empty()
-        && !clean_vid.starts_with("tts:")
         && !clean_vid.starts_with("ytm:")
         && (ctx.duration >= 600.0 || ctx.artist.trim().is_empty())
     {

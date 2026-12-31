@@ -309,7 +309,7 @@ impl AppConfig {
 
     pub fn get_track_time_map_for(&self, video_id: &str, sig: &str, duration: f64) -> LyricTimeMap {
         let vid = video_id.trim();
-        if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
+        if !vid.is_empty() && !vid.starts_with("ytm:") {
             let key = format!("vid:{vid}");
             if let Some(m) = self.track_time_maps.get(&key) {
                 return m.clone();
@@ -327,7 +327,7 @@ impl AppConfig {
         map: &LyricTimeMap,
     ) {
         let vid = video_id.trim();
-        if !vid.is_empty() && !vid.starts_with("tts:") && !vid.starts_with("ytm:") {
+        if !vid.is_empty() && !vid.starts_with("ytm:") {
             let key = format!("vid:{vid}");
             if map.is_identity() {
                 self.track_time_maps.remove(&key);

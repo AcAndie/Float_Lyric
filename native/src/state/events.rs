@@ -355,27 +355,20 @@ impl AppState {
         }
         for pkt in ext_packets {
             if self.showcase_active {
-                // Auto-exit Showcase cleanly whenever:
-                // 1) User starts TTS web reader, OR
-                // 2) User switches to a NEW YouTube song / starts playing music after entering Showcase while idle!
-                let is_fresh_tts = pkt.video_id.starts_with("tts:")
-                    && pkt.captions.as_ref().is_some_and(|c| !c.is_empty());
+                // Auto-exit Showcase cleanly whenever user switches to a NEW playing YouTube video
                 let is_new_real_play = !pkt.is_stopped
                     && !pkt.is_ad
                     && pkt.is_playing
                     && !pkt.video_id.is_empty()
-                    && !pkt.video_id.starts_with("tts:")
                     && (self.showcase_prev_video_id.is_empty()
                         || pkt.video_id != self.showcase_prev_video_id);
-                if is_fresh_tts || is_new_real_play {
+                if is_new_real_play {
                     self.showcase_active = false;
                     self.showcase_prev_video_id.clear();
                     self.showcase_prev_sig.clear();
                     self.last_ext_video_id.clear();
                     self.track_sig.clear();
-                    if is_new_real_play {
-                        self.show_toast("Đã tự tắt Chạy thử · Đang bắt nhạc thật");
-                    }
+                    self.show_toast("Đã tự tắt Chạy thử · Đang bắt nhạc thật");
                 } else {
                     continue;
                 }
@@ -469,24 +462,20 @@ impl AppState {
                 self.last_ext_video_id = pkt.video_id.clone();
                 self.set_active_caption_video("");
                 self.ext_has_captions = false;
-                self.ext_cc_user_enabled = !pkt.video_id.starts_with("tts:") && pkt.cc_user_enabled;
+                self.ext_cc_user_enabled = pkt.cc_user_enabled;
                 self.cc_fetch_state = pkt.cc_fetch_state.clone().unwrap_or_default();
                 self.last_live_caption.clear();
                 self.is_live_wall_mode = false;
                 self.track_title = pkt.title.clone();
                 self.track_artist = pkt.artist.clone();
                 self.track_sig = track_signature(&pkt.title, &pkt.artist);
-                self.current_version_kind = if pkt.video_id.starts_with("tts:") {
-                    VersionKind::Original
-                } else {
-                    classify_version_kind(&detect_version_tags(&format!(
-                        "{} {}",
-                        pkt.title, pkt.artist
-                    )))
-                };
+                self.current_version_kind = classify_version_kind(&detect_version_tags(&format!(
+                    "{} {}",
+                    pkt.title, pkt.artist
+                )));
                 self.has_manual_override =
                     has_manual_override_for(&pkt.video_id, &self.track_sig, pkt.duration);
-                if self.has_manual_override && !pkt.video_id.starts_with("tts:") {
+                if self.has_manual_override {
                     self.set_active_caption_video(&pkt.video_id);
                 }
                 self.current_time_map =
@@ -526,16 +515,12 @@ impl AppState {
                 let will_use_cc_immediately = !self.has_manual_override
                     && pkt.captions.as_ref().is_some_and(|c| !c.is_empty())
                     && decide_cc_policy(
-                        pkt.video_id.starts_with("tts:"),
                         pkt.cc_user_enabled,
                         pkt.cc_is_asr,
                         looks_like_music_video(&pkt, &ctx),
                     ) == CcPolicyDecision::ApplyImmediately;
 
-                if !pkt.video_id.starts_with("tts:")
-                    && (self.has_manual_override || !will_use_cc_immediately)
-                    && !pkt.title.is_empty()
-                {
+                if (self.has_manual_override || !will_use_cc_immediately) && !pkt.title.is_empty() {
                     self.trigger_async_lyrics_lookup(ctx, false);
                 }
             } else {
@@ -623,81 +608,63 @@ impl AppState {
                 }
             }
 
-            let is_tts_pkt = pkt.video_id.starts_with("tts:");
             let prev_cc_user = self.ext_cc_user_enabled;
-            if !is_tts_pkt {
-                self.ext_cc_user_enabled = pkt.cc_user_enabled;
-            }
+            self.ext_cc_user_enabled = pkt.cc_user_enabled;
 
             if !self.has_manual_override {
                 if let Some(ref cues) = pkt.captions {
                     if !cues.is_empty() {
-                        let is_tts = is_tts_pkt;
-                        // 1. ALWAYS store non-TTS YouTube CC (both Manual CC & Auto-ASR) as hidden timing/verification
+                        // 1. ALWAYS store YouTube CC (both Manual CC & Auto-ASR) as hidden timing/verification
                         //    reference — even if online lyrics already loaded first from disk cache!
-                        if !is_tts {
-                            let upgraded = should_upgrade_ref_cc(
-                                self.ref_cc.as_ref(),
-                                &pkt.video_id,
-                                pkt.cc_is_asr,
-                                cues.len(),
-                            );
-                            if upgraded {
-                                self.ref_cc = Some(ReferenceCc {
-                                    video_id: pkt.video_id.clone(),
-                                    cues: cues.clone(),
-                                    lang: pkt.captions_lang.clone(),
-                                    is_asr: pkt.cc_is_asr,
-                                });
-                                self.cc_fetch_state = "ok".to_string();
-                                self.set_active_caption_video(&pkt.video_id);
-                                self.last_auto_aligned_key.clear();
-                                // Clear prior ASR-derived candidate scores so Step A re-scores & auto-switches against upgraded Manual CC!
-                                self.candidate_cc_scores.clear();
-                                if self.has_online_lyrics {
-                                    self.reconcile_lyrics_and_cc(false);
-                                }
+                        let upgraded = should_upgrade_ref_cc(
+                            self.ref_cc.as_ref(),
+                            &pkt.video_id,
+                            pkt.cc_is_asr,
+                            cues.len(),
+                        );
+                        if upgraded {
+                            self.ref_cc = Some(ReferenceCc {
+                                video_id: pkt.video_id.clone(),
+                                cues: cues.clone(),
+                                lang: pkt.captions_lang.clone(),
+                                is_asr: pkt.cc_is_asr,
+                            });
+                            self.cc_fetch_state = "ok".to_string();
+                            self.set_active_caption_video(&pkt.video_id);
+                            self.last_auto_aligned_key.clear();
+                            self.candidate_cc_scores.clear();
+                            if self.has_online_lyrics {
+                                self.reconcile_lyrics_and_cc(false);
                             }
                         }
 
                         // 2. Display policy: online lyrics ALWAYS win if loaded; user-enabled CC (manual or ASR)
                         //    displays cleanly whenever no online lyrics were found!
                         let is_music = looks_like_music_video(&pkt, &self.current_track_ctx);
-                        let cc_suppressed = !is_tts
-                            && (self.has_online_lyrics
-                                || self.suppress_cc_for_video == pkt.video_id);
+                        let cc_suppressed = self.has_online_lyrics
+                            || self.suppress_cc_for_video == pkt.video_id;
                         if !cc_suppressed {
-                            let lang_ok = is_tts
-                                || pkt.cc_user_enabled
+                            let lang_ok = pkt.cc_user_enabled
                                 || cc_lang_matches_expected(
                                     pkt.captions_lang.as_deref(),
                                     &self.resolved_iso_lang,
                                 );
-                            match decide_cc_policy(
-                                is_tts,
-                                pkt.cc_user_enabled,
-                                pkt.cc_is_asr,
-                                is_music,
-                            ) {
+                            match decide_cc_policy(pkt.cc_user_enabled, pkt.cc_is_asr, is_music) {
                                 CcPolicyDecision::ApplyImmediately if lang_ok => {
                                     self.pending_fallback_cc = None;
                                     self.apply_youtube_captions(
                                         &pkt.video_id,
                                         cues,
                                         pkt.captions_lang.as_deref(),
-                                        pkt.source_site.as_deref(),
                                         true,
                                     );
                                 }
                                 CcPolicyDecision::BufferAsFallback if lang_ok => {
-                                    // Keep CC buffered while online lookup is still running so real synced lyrics win;
-                                    // if lookup already finished with no match, display YouTube CC immediately!
                                     if self.bubbles.is_empty() && !self.lookup_in_flight {
                                         if self.apply_youtube_captions(
                                             &pkt.video_id,
                                             cues,
                                             pkt.captions_lang.as_deref(),
-                                            pkt.source_site.as_deref(),
                                             false,
                                         ) && pkt.cc_is_asr
                                         {
@@ -720,9 +687,7 @@ impl AppState {
                 }
 
                 // 3. Live YouTube [CC] button toggle synchronization:
-                //    - Turning [CC] ON after online lookup failed immediately activates stored `ref_cc` (0ms)!
-                //    - Turning [CC] OFF while viewing YouTube CC fallback clears it back to honest status hint!
-                if !is_tts_pkt && !self.has_online_lyrics {
+                if !self.has_online_lyrics {
                     if pkt.cc_user_enabled
                         && !self.lookup_in_flight
                         && !self.ext_has_captions
@@ -881,7 +846,6 @@ impl AppState {
             let allow_smtc = should_smtc_preempt_extension(
                 ext_is_fresh,
                 self.clock.is_playing,
-                self.last_ext_video_id.starts_with("tts:"),
                 &self.track_sig,
                 snap.is_playing,
                 snap.is_stopped,
