@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Float Lyric — Điều khiển &amp; Đọc Trang</title>
+  <title>Float Lyric — Điều khiển App &amp; YouTube CC</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -12,7 +12,6 @@
     <defs>
       <symbol id="ic-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
       <symbol id="ic-palette" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5-4.5-8.6-10-8.6Z"/></symbol>
-      <symbol id="ic-book" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></symbol>
       <symbol id="ic-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></symbol>
       <symbol id="ic-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none"/></symbol>
       <symbol id="ic-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></symbol>
@@ -28,7 +27,6 @@
       <symbol id="ic-layers" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></symbol>
       <symbol id="ic-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
       <symbol id="ic-list" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></symbol>
-      <symbol id="ic-bot" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="3"/><path d="M12 8V4H9"/><circle cx="9" cy="14" r="1" fill="currentColor"/><circle cx="15" cy="14" r="1" fill="currentColor"/></symbol>
       <symbol id="ic-scroll" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="17" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/></symbol>
       <symbol id="ic-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/></symbol>
       <symbol id="ic-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/></symbol>
@@ -38,43 +36,34 @@
       <symbol id="ic-trash" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
       <symbol id="ic-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></symbol>
       <symbol id="ic-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
-      <symbol id="ic-prev" viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20" fill="currentColor" stroke="none"/><line x1="5" y1="19" x2="5" y2="5"/></symbol>
-      <symbol id="ic-next" viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"/><line x1="19" y1="5" x2="19" y2="19"/></symbol>
-      <symbol id="ic-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></symbol>
-      <symbol id="ic-fast-fwd" viewBox="0 0 24 24"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></symbol>
       <symbol id="ic-chevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></symbol>
     </defs>
   </svg>
 
-  <!-- ==================== PINNED HEADER & 4-TAB NAVIGATION ==================== -->
+  <!-- ==================== PINNED HEADER & 3-TAB NAVIGATION ==================== -->
   <header class="topbar-wrap">
     <div class="header">
       <div class="brand">
         <img src="icons/icon32.png" alt="Float Lyric" />
         <span class="brand-name">Float Lyric</span>
       </div>
-      <button id="bridgePill" class="pill" title="Bấm để kiểm tra lại kết nối hoặc mở điều khiển App">
+      <button id="bridgePill" class="pill" title="Bấm để kiểm tra lại kết nối với Float Lyric Desktop">
         <span class="dot"></span>
         <span id="bridgeText">Đang kiểm tra</span>
       </button>
     </div>
 
     <nav class="nav-tabs" role="tablist" aria-label="Điều hướng chính">
-      <button id="tabMusic" class="tab-btn active" role="tab" aria-selected="true" aria-controls="pageMusic" data-page="music">
+      <button id="tabMusic" class="tab-btn active" role="tab" aria-selected="true" tabindex="0" aria-controls="pageMusic" data-page="music">
         <svg class="ic ic-sm"><use href="#ic-music" /></svg>
         <span>Nhạc</span>
         <span id="tabMusicDot" class="tab-dot"></span>
       </button>
-      <button id="tabStyle" class="tab-btn" role="tab" aria-selected="false" aria-controls="pageStyle" data-page="style">
+      <button id="tabStyle" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="pageStyle" data-page="style">
         <svg class="ic ic-sm"><use href="#ic-palette" /></svg>
         <span>Giao diện</span>
       </button>
-      <button id="tabReader" class="tab-btn" role="tab" aria-selected="false" aria-controls="pageReader" data-page="reader">
-        <svg class="ic ic-sm"><use href="#ic-book" /></svg>
-        <span>Đọc trang</span>
-        <span id="tabReaderDot" class="tab-dot"></span>
-      </button>
-      <button id="tabSettings" class="tab-btn" role="tab" aria-selected="false" aria-controls="pageSettings" data-page="settings">
+      <button id="tabSettings" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="pageSettings" data-page="settings">
         <svg class="ic ic-sm"><use href="#ic-settings" /></svg>
         <span>Cài đặt</span>
         <span id="tabSettingsDot" class="tab-dot"></span>
@@ -84,7 +73,7 @@
 
   <!-- ==================== SCROLLABLE VIEWPORT ==================== -->
   <main class="content-scroll">
-    <!-- Auto-Update / Post-Update Extension Reload Banner -->
+    <!-- Lightweight GitHub Release Update Banner -->
     <div id="updateBanner" class="update-banner hidden">
       <div class="update-banner-head">
         <span id="updateBannerTitle">Có bản cập nhật mới</span>
@@ -92,19 +81,14 @@
       </div>
       <div id="updateBannerNotes" class="update-banner-notes hidden"></div>
       <div class="btn-row">
-        <button id="btnInstallUpdate" class="btn btn-sm btn-primary">
+        <button id="btnOpenRelease" class="btn btn-sm btn-primary">
           <svg class="ic ic-sm"><use href="#ic-download" /></svg>
-          <span id="btnInstallUpdateLabel">Cập nhật 1-click</span>
+          <span>Mở trang tải (GitHub)</span>
         </button>
-        <button id="btnReloadExt" class="btn btn-sm btn-primary hidden">
-          <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
-          <span>Nạp lại Extension</span>
-        </button>
-        <button id="btnOpenRelease" class="btn btn-sm btn-auto">Chi tiết</button>
       </div>
     </div>
 
-    <!-- Shared Desktop Offline View (shown on Nhạc / Giao diện / Cài đặt when App is closed) -->
+    <!-- Shared Desktop Offline View -->
     <div id="appOfflineView" class="offline-card hidden">
       <div class="offline-icon-wrap">
         <svg class="ic ic-lg"><use href="#ic-plug" /></svg>
@@ -134,7 +118,6 @@
         <div class="meta-stack">
           <div id="appMatchedInfo" class="matched-info"></div>
           <div id="appSyncStatus" class="sync-status-pill"></div>
-          <div id="appAiPlanBox" class="ai-plan-box"></div>
           <div id="appLyricHint" class="app-hint"></div>
         </div>
 
@@ -228,15 +211,8 @@
           <div class="acc-body">
             <div class="label-row" style="margin-bottom:7px;">
               <span id="ytTracklistHint">Bấm bài đang phát để tìm &amp; khớp lời ngay</span>
-              <div style="display:flex;gap:4px;flex-shrink:0;">
-                <button id="btnYtAiTracklist" class="btn btn-xs hidden" title="Nhờ AI tách danh sách bài + mốc giờ từ mô tả video dài">
-                  <svg class="ic ic-sm"><use href="#ic-bot" /></svg>
-                  <span id="btnYtAiTracklistLabel">AI tách list</span>
-                </button>
-                <button id="btnYtTracklistAuto" class="btn btn-xs hidden">Tự động</button>
-              </div>
+              <button id="btnYtTracklistAuto" class="btn btn-xs hidden">Tự động</button>
             </div>
-            <div id="ytTracklistError" class="error-msg" role="status" aria-live="polite" style="margin-top:0;margin-bottom:6px;"></div>
             <div id="ytTracklistList" class="sync-line-list"></div>
           </div>
         </details>
@@ -261,12 +237,12 @@
           </div>
         </details>
 
-        <!-- Fix Song Title / Manual Search & AI Trigger -->
+        <!-- Fix Song Title / Manual Search -->
         <details class="acc-item">
           <summary>
             <span class="acc-sum-left">
               <svg class="ic ic-sm"><use href="#ic-search" /></svg>
-              <span>Sửa tên bài / Tìm bằng AI</span>
+              <span>Sửa tên bài / Tìm thủ công</span>
             </span>
             <span class="acc-sum-right">
               <span id="fixTitleBadge" class="badge badge-accent hidden">Đã sửa tay</span>
@@ -284,10 +260,6 @@
               <button id="btnFixSearch" class="btn btn-sm btn-primary">
                 <svg class="ic ic-sm"><use href="#ic-search" /></svg>
                 <span>Tìm &amp; Lưu</span>
-              </button>
-              <button id="btnAiIdentify" class="btn btn-sm" title="Dùng AI phân tích tiêu đề + mô tả + keywords để chọn đúng tên gốc & nguồn lời">
-                <svg class="ic ic-sm"><use href="#ic-bot" /></svg>
-                <span id="btnAiIdentifyLabel">Dùng AI</span>
               </button>
               <button id="btnFixClear" class="btn btn-sm btn-danger btn-auto hidden" title="Khôi phục tên mặc định">Mặc định</button>
             </div>
@@ -453,93 +425,7 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 3: ĐỌC TRANG (WEB TTS READER) ==================== -->
-    <section id="pageReader" class="page" role="tabpanel" aria-labelledby="tabReader">
-      <!-- Reader Hero Status & Transport -->
-      <div class="card card-hero">
-        <div class="track-head">
-          <div class="track-meta">
-            <div id="statusTitle" class="track-title">Sẵn sàng đọc trang hiện tại</div>
-            <div id="statusSite" class="track-artist">Mở trang truyện hoặc báo rồi bấm Đọc</div>
-          </div>
-          <span id="statusProgress" class="badge badge-muted hidden"></span>
-        </div>
-
-        <div id="errorMsg" class="error-msg" role="status" aria-live="polite"></div>
-
-        <div class="btn-row" style="margin-top:10px;">
-          <button id="btnPlayPause" class="btn btn-primary">
-            <svg class="ic ic-sm"><use id="icReaderPlayUse" href="#ic-play" /></svg>
-            <span id="btnPlayPauseLabel">Đọc trang này</span>
-          </button>
-          <button id="btnNextChapter" class="btn btn-auto">
-            <svg class="ic ic-sm"><use href="#ic-fast-fwd" /></svg>
-            <span>Chương sau</span>
-          </button>
-        </div>
-
-        <div class="reader-transport">
-          <button id="btnPrev" class="btn btn-sm" disabled>
-            <svg class="ic ic-sm"><use href="#ic-prev" /></svg>
-            <span>Câu trước</span>
-          </button>
-          <button id="btnNext" class="btn btn-sm" disabled>
-            <svg class="ic ic-sm"><use href="#ic-next" /></svg>
-            <span>Câu sau</span>
-          </button>
-          <button id="btnStop" class="btn btn-sm btn-danger">
-            <svg class="ic ic-sm"><use href="#ic-stop" /></svg>
-            <span>Dừng</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Voice & Speed -->
-      <div class="card">
-        <div class="field">
-          <div class="label-row"><span>Giọng đọc (chrome.tts)</span></div>
-          <select id="voiceSelect">
-            <option value="">Tự động theo ngôn ngữ trang</option>
-          </select>
-          <div id="voiceWarn" class="voice-warn">
-            Chưa thấy giọng Tiếng Việt trên Windows. Cài miễn phí tại: Settings → Time &amp; language → Language → Tiếng Việt → Text-to-speech (hoặc dùng Edge để có giọng HoaiMy/NamMinh).
-          </div>
-        </div>
-
-        <div class="field">
-          <div class="label-row">
-            <span>Tốc độ đọc</span>
-            <strong id="rateLabel" class="val-readout">1.1x</strong>
-          </div>
-          <input id="rateRange" type="range" min="0.6" max="2.5" step="0.1" value="1.1" />
-        </div>
-      </div>
-
-      <!-- Reading Preferences -->
-      <div class="card">
-        <div class="toggle-list">
-          <label class="toggle-row">
-            <span class="toggle-label">Tô khung đoạn đang đọc trên web</span>
-            <span class="switch"><input id="chkHighlightPage" type="checkbox" checked /><span class="switch-track"></span></span>
-          </label>
-          <label class="toggle-row">
-            <span class="toggle-label">Mở Read Mode sạch (ẩn quảng cáo)</span>
-            <span class="switch"><input id="chkReadMode" type="checkbox" /><span class="switch-track"></span></span>
-          </label>
-          <label class="toggle-row">
-            <span class="toggle-label">Tự động đọc chương sau</span>
-            <span class="switch"><input id="chkAutoNext" type="checkbox" /><span class="switch-track"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="shortcut-bar">
-        <span class="shortcut-item"><kbd>Alt+Shift+R</kbd> đọc/tạm dừng</span>
-        <span class="shortcut-item">· Chuột phải đoạn chữ để đọc từ đó</span>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 4: CÀI ĐẶT APP, NGUỒN LỜI & AI ==================== -->
+    <!-- ==================== TAB 3: CÀI ĐẶT APP & NGUỒN LỜI ==================== -->
     <section id="pageSettings" class="page" role="tabpanel" aria-labelledby="tabSettings">
       <!-- Window & System Behavior -->
       <div class="card">
@@ -578,9 +464,8 @@
         </div>
       </div>
 
-      <!-- Collapsible Advanced Groups: Lyrics Sources & AI Config -->
+      <!-- Lyrics Providers & Maintenance -->
       <div class="acc-stack">
-        <!-- Lyrics Providers & Maintenance -->
         <details class="acc-item">
           <summary>
             <span class="acc-sum-left">
@@ -635,85 +520,6 @@
             </div>
           </div>
         </details>
-
-        <!-- Optional AI Song Identifier & Provider Router -->
-        <details class="acc-item">
-          <summary>
-            <span class="acc-sum-left">
-              <svg class="ic ic-sm"><use href="#ic-bot" /></svg>
-              <span>AI nhận diện bài &amp; chọn nguồn</span>
-            </span>
-            <span class="acc-sum-right">
-              <span id="aiStatusBadge" class="badge badge-muted">Đang tắt</span>
-              <svg class="acc-chevron ic"><use href="#ic-chevron" /></svg>
-            </span>
-          </summary>
-          <div class="acc-body">
-            <div class="field">
-              <div class="label-row"><span>Nhà cung cấp AI</span></div>
-              <select id="selAiPreset">
-                <option value="disabled">Tắt (Chỉ dùng Content ID + iTunes/Deezer)</option>
-                <option value="gemini">Google Gemini (Miễn phí · AI Studio)</option>
-                <option value="groq">Groq (Miễn phí · Siêu nhanh)</option>
-                <option value="openai">OpenAI (GPT-4o mini / GPT-4.1)</option>
-                <option value="deepseek">DeepSeek (Mạnh nhạc Hoa / Việt)</option>
-                <option value="openrouter">OpenRouter (Nhiều model · Có Free)</option>
-                <option value="ollama">Ollama (Chạy cục bộ · Không cần key)</option>
-                <option value="custom">Tùy chỉnh (OpenAI-compatible khác)</option>
-              </select>
-            </div>
-
-            <div id="aiKeyField" class="field hidden">
-              <div class="label-row">
-                <span>API Key</span>
-                <span id="aiKeyState" class="card-sub" style="color:var(--ok);"></span>
-              </div>
-              <input id="inpAiApiKey" class="text-input" type="password" autocomplete="off" placeholder="Dán API key vào đây" />
-            </div>
-
-            <div id="aiBaseUrlField" class="field hidden">
-              <div class="label-row"><span>Endpoint URL</span></div>
-              <input id="inpAiBaseUrl" class="text-input" type="text" placeholder="http://localhost:11434/v1" />
-            </div>
-
-            <div id="aiModelField" class="field hidden">
-              <div class="label-row"><span>Model AI</span></div>
-              <div class="inline-select-row">
-                <select id="selAiModel"></select>
-                <button id="btnLoadAiModels" class="btn btn-sm btn-auto" type="button" title="Tải danh sách model khả dụng thực tế từ nhà cung cấp / Ollama">
-                  <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
-                  <span>Tải</span>
-                </button>
-              </div>
-              <input id="inpAiModelCustom" class="text-input hidden" style="margin-top:6px;" type="text" placeholder="Nhập tên model tùy chỉnh..." />
-              <div id="aiModelsOk" class="ok-msg" role="status" aria-live="polite"></div>
-              <div id="aiModelsErr" class="error-msg" role="status" aria-live="polite"></div>
-            </div>
-
-            <div id="aiOptionsField" class="field hidden" style="padding-top:4px;border-top:1px solid rgba(148,163,184,0.10);">
-              <div class="toggle-list">
-                <label class="toggle-row">
-                  <span class="toggle-label">Tự hỏi AI khi chuyển bài<span class="toggle-sub">Chủ động cho YouTube &amp; SoundCloud (cache 30 ngày)</span></span>
-                  <span class="switch"><input id="chkAiAutoVerify" type="checkbox" checked /><span class="switch-track"></span></span>
-                </label>
-                <label class="toggle-row">
-                  <span class="toggle-label">Gửi ảnh bìa &amp; khung hình video (tùy chọn)<span class="toggle-sub">Tắt mặc định — bật để AI Vision đọc tên bài trên thumbnail/video</span></span>
-                  <span class="switch"><input id="chkAiSendImages" type="checkbox" /><span class="switch-track"></span></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="btn-row">
-              <button id="btnSaveAiSettings" class="btn btn-sm btn-primary">
-                <svg class="ic ic-sm"><use href="#ic-save" /></svg>
-                <span>Lưu cài đặt AI</span>
-              </button>
-            </div>
-            <div class="hint-note">
-              API key được mã hóa cục bộ bằng Windows DPAPI. Khi bật AI, app gửi tiêu đề/mô tả/chapters/đoạn CC đầu (chỉ chụp &amp; gửi ảnh bìa/khung hình video khi bạn bật tùy chọn Vision ở trên, cache 30 ngày).
-            </div>
-          </div>
-        </details>
       </div>
 
       <!-- Updates & Feedback -->
@@ -724,7 +530,7 @@
         </div>
         <div class="toggle-list" style="margin-bottom:8px;">
           <label class="toggle-row">
-            <span class="toggle-label">Tự kiểm tra cập nhật khi mở app<span class="toggle-sub">Kết nối GitHub Releases (có kiểm tra mã SHA-256)</span></span>
+            <span class="toggle-label">Tự kiểm tra cập nhật khi mở app<span class="toggle-sub">Kết nối GitHub Releases (không tự tải tệp)</span></span>
             <span class="switch"><input id="chkAppAutoCheckUpdates" type="checkbox" checked /><span class="switch-track"></span></span>
           </label>
         </div>
@@ -733,7 +539,7 @@
             <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
             <span id="btnCheckUpdateLabel">Kiểm tra cập nhật</span>
           </button>
-          <button id="btnCopyFeedback" class="btn btn-sm" title="Tự gom thông tin bài đang phát + trạng thái đồng bộ + log lỗi gần nhất (không chứa API key) để dán gửi góp ý">
+          <button id="btnCopyFeedback" class="btn btn-sm" title="Tự gom thông tin bài đang phát + trạng thái đồng bộ + log lỗi gần nhất để dán gửi góp ý">
             <svg class="ic ic-sm"><use href="#ic-bug" /></svg>
             <span>Copy báo lỗi</span>
           </button>

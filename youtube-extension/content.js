@@ -18,12 +18,6 @@
   let requestedPreferredCcLang = '';
   let sentCaptionsForVideo = '';
   let sentMetaKey = '';
-  let sentFrameForKey = '';
-  let bridgeAllowsVideoFrame = false;
-  let frameRetryForKey = '';
-  let frameRetryTimer = null;
-  let frameCanvas = null;
-  let lumaCanvas = null;
   let lastLiveCaption = '';
   let lastCcToggleOn = false;
   let lastSentKey = '';
@@ -50,15 +44,13 @@
     chapters: [],
     musicAttribution: null,
     musicAttributions: [],
-    thumbnailUrl: '',
   };
 
-  // Parsed description / chapter / Content ID / AI music tracklist for Nonstop / Mix / Album videos
+  // Parsed description / chapter / Content ID music tracklist for Nonstop / Mix / Album videos
   let tracklistVideoId = '';
   let tracklistInfo = {
     hasTimestamps: false,
     autoEnabled: false,
-    aiExtracted: false,
     parentVersionTag: '',
     tracks: [],
   };
@@ -317,8 +309,6 @@
     musicAttributions = [],
   ) {
     if (!videoId || videoId.startsWith('ytm:')) return;
-    // Never overwrite an AI-extracted tracklist for the same video
-    if (tracklistVideoId === videoId && tracklistInfo.aiExtracted) return;
 
     const descText = (description || '').trim() || readDescriptionFromDom();
     const maxDur = Number.isFinite(videoDur) && videoDur > 15 ? videoDur : 0;
@@ -347,15 +337,12 @@
           durationSec: Math.round(estDur),
           label: t.label,
           artist: '',
-          language: '',
-          providers: [],
         };
       });
       tracklistVideoId = videoId;
       tracklistInfo = {
         hasTimestamps: true,
         autoEnabled,
-        aiExtracted: false,
         parentVersionTag,
         tracks,
       };
@@ -368,7 +355,6 @@
       tracklistInfo = {
         hasTimestamps: false,
         autoEnabled: false,
-        aiExtracted: false,
         parentVersionTag,
         tracks: untimed.map((t, idx) => ({
           idx,
@@ -376,8 +362,6 @@
           durationSec: 240,
           label: t.label,
           artist: '',
-          language: '',
-          providers: [],
         })),
       };
       return;
@@ -389,7 +373,6 @@
       tracklistInfo = {
         hasTimestamps: false,
         autoEnabled: false,
-        aiExtracted: false,
         parentVersionTag,
         tracks: musicAttributions.map((m, idx) => ({
           idx,
@@ -397,8 +380,6 @@
           durationSec: 240,
           label: m.track || '',
           artist: m.artist || '',
-          language: '',
-          providers: [],
         })),
       };
       return;
@@ -409,7 +390,6 @@
       tracklistInfo = {
         hasTimestamps: false,
         autoEnabled: false,
-        aiExtracted: false,
         parentVersionTag,
         tracks: [],
       };
@@ -479,10 +459,6 @@
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
-    if (frameRetryTimer !== null) {
-      clearTimeout(frameRetryTimer);
-      frameRetryTimer = null;
-    }
     if (captionObserverTimer !== null) {
       clearTimeout(captionObserverTimer);
       captionObserverTimer = null;
@@ -516,12 +492,6 @@
     requestedPreferredCcLang = '';
     sentCaptionsForVideo = '';
     sentMetaKey = '';
-    sentFrameForKey = '';
-    frameRetryForKey = '';
-    if (frameRetryTimer !== null) {
-      clearTimeout(frameRetryTimer);
-      frameRetryTimer = null;
-    }
     lastLiveCaption = '';
     lastSentKey = '';
     pausedAtMs = 0;
@@ -631,7 +601,6 @@
         chapters: Array.isArray(ev.data.chapters) ? ev.data.chapters : [],
         musicAttribution: ev.data.musicAttribution || null,
         musicAttributions: Array.isArray(ev.data.musicAttributions) ? ev.data.musicAttributions : [],
-        thumbnailUrl: typeof ev.data.thumbnailUrl === 'string' ? ev.data.thumbnailUrl : '',
       };
       updateTracklistForVideo(
         currentId,
@@ -690,67 +659,6 @@
     return null;
   }
 
-  // Captures a lightweight 640x360 JPEG frame from `<video>` for Multimodal Vision AI OCR.
-  // Rejects pitch-black intro fade-in frames (unless `allowDark` is true) and gracefully handles DRM/EME videos.
-  function captureVideoFrameJpeg(video, allowDark = false) {
-    try {
-      if (!video || video.readyState < 2) return { ok: false, dark: true };
-      const vw = video.videoWidth || 0;
-      const vh = video.videoHeight || 0;
-      if (vw < 120 || vh < 80) return { ok: false, dark: true };
-
-      if (!allowDark) {
-        if (!lumaCanvas) {
-          lumaCanvas = document.createElement('canvas');
-          lumaCanvas.width = 32;
-          lumaCanvas.height = 18;
-        }
-        const lctx = lumaCanvas.getContext('2d', { willReadFrequently: true });
-        if (lctx) {
-          lctx.drawImage(video, 0, 0, 32, 18);
-          const data = lctx.getImageData(0, 0, 32, 18).data;
-          let sum = 0;
-          let sumSq = 0;
-          const count = data.length / 4;
-          for (let i = 0; i < data.length; i += 4) {
-            const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-            sum += y;
-            sumSq += y * y;
-          }
-          const mean = sum / count;
-          const variance = Math.max(0, sumSq / count - mean * mean);
-          if (mean < 14 || variance < 24) {
-            return { ok: false, dark: true };
-          }
-        }
-      }
-
-      const targetW = Math.min(640, vw);
-      const targetH = Math.max(90, Math.round(targetW * (vh / vw)));
-      if (!frameCanvas) {
-        frameCanvas = document.createElement('canvas');
-      }
-      if (frameCanvas.width !== targetW || frameCanvas.height !== targetH) {
-        frameCanvas.width = targetW;
-        frameCanvas.height = targetH;
-      }
-      const ctx = frameCanvas.getContext('2d');
-      if (!ctx) return { ok: false, dark: false };
-      ctx.drawImage(video, 0, 0, targetW, targetH);
-      const dataUrl = frameCanvas.toDataURL('image/jpeg', 0.72);
-      const b64 = dataUrl.startsWith('data:image/jpeg;base64,')
-        ? dataUrl.slice('data:image/jpeg;base64,'.length)
-        : '';
-      if (b64.length < 128 || b64.length > 185000) {
-        return { ok: false, dark: false };
-      }
-      return { ok: true, b64 };
-    } catch {
-      // SecurityError on EME/DRM-protected streams — fallback silently to YouTube Thumbnail only
-      return { ok: false, dark: false };
-    }
-  }
-
   function bindVideoEvents(video) {
     if (!video || video === boundVideoEl) return;
     unbindVideoEvents();
@@ -768,8 +676,7 @@
     video.addEventListener(
       'play',
       () => {
-        // After a pause (e.g. user read a story with TTS or restarted the desktop app),
-        // allow re-attaching cached captions once on resume.
+        // After a pause (e.g. desktop app restarted), allow re-attaching cached captions once on resume.
         if (pausedAtMs > 0 && Date.now() - pausedAtMs > 2000) {
           sentCaptionsForVideo = '';
           lastSentKey = '';
@@ -878,12 +785,6 @@
       requestedPreferredCcLang = '';
       sentCaptionsForVideo = '';
       sentMetaKey = '';
-      sentFrameForKey = '';
-      frameRetryForKey = '';
-      if (frameRetryTimer !== null) {
-        clearTimeout(frameRetryTimer);
-        frameRetryTimer = null;
-      }
       lastLiveCaption = '';
       manualTrackIdx = null;
       manualTrackAnchorSec = 0;
@@ -891,7 +792,6 @@
       tracklistInfo = {
         hasTimestamps: false,
         autoEnabled: false,
-        aiExtracted: false,
         parentVersionTag: '',
         tracks: [],
       };
@@ -907,7 +807,6 @@
           chapters: [],
           musicAttribution: null,
           musicAttributions: [],
-          thumbnailUrl: '',
         };
       }
       // Wait for verified MAIN-world VIDEO_META before parsing tracklists (prevents reading stale DOM description from previous video!)
@@ -939,20 +838,16 @@
     if (liveChanged) lastLiveCaption = liveText;
     if (!ccToggleOn) lastLiveCaption = '';
 
-    // Description / AI Tracklist mode activates when:
+    // Description / chapter / Content ID Tracklist mode activates when:
     // - User explicitly selected a song from the Popup Tracklist panel (`manualTrackIdx !== null`), OR
-    // - Auto-detected / AI-extracted music mix tracklist (`autoEnabled || aiExtracted`) — NEVER blocked by YT CC toggle!
+    // - Auto-detected music mix tracklist (`autoEnabled`) — NEVER blocked by YT CC toggle!
     const hasActiveUserCc = Boolean(
       ccToggleOn ||
         (Array.isArray(cachedCaptions) && cachedCaptions.length > 0 && cachedCcUserEnabled) ||
         liveText,
     );
     const activeTrackMatch =
-      !state.isAd &&
-      (manualTrackIdx !== null ||
-        tracklistInfo.autoEnabled ||
-        tracklistInfo.aiExtracted ||
-        !hasActiveUserCc)
+      !state.isAd && (manualTrackIdx !== null || tracklistInfo.autoEnabled || !hasActiveUserCc)
         ? findActiveTrackForTime(state.position)
         : null;
 
@@ -962,9 +857,6 @@
     let effectivePos = state.position;
     let effectiveDur = state.duration;
     let effectiveSite = state.sourceSite;
-    let effectivePrefLang = undefined;
-    let effectivePrefProviders = undefined;
-    let effectiveSearchKeywords = undefined;
     let useTracklistMode = false;
 
     if (activeTrackMatch) {
@@ -980,16 +872,7 @@
       }
       effectivePos = activeTrackMatch.relativePos;
       effectiveDur = activeTrackMatch.duration;
-      effectiveSite = tracklistInfo.aiExtracted
-        ? `AI List (${tr.idx + 1}/${tracklistInfo.tracks.length})`
-        : `List (${tr.idx + 1}/${tracklistInfo.tracks.length})`;
-      if (tr.language) effectivePrefLang = tr.language;
-      if (Array.isArray(tr.providers) && tr.providers.length > 0) {
-        effectivePrefProviders = tr.providers;
-      }
-      if (Array.isArray(tr.searchKeywords) && tr.searchKeywords.length > 0) {
-        effectiveSearchKeywords = tr.searchKeywords;
-      }
+      effectiveSite = `List (${tr.idx + 1}/${tracklistInfo.tracks.length})`;
     }
 
     const shouldAttachCaptions =
@@ -999,40 +882,10 @@
       cachedCaptions.length > 0 &&
       sentCaptionsForVideo !== state.videoId;
 
-    // Attach rich metadata (description, keywords, Content ID, category, thumbnail) ONLY ONCE per video/meta change
+    // Attach rich metadata (description, keywords, Content ID, category) ONLY ONCE per video/meta change
     const hasVerifiedMeta = verifiedMeta.videoId === state.videoId;
     const curMetaSig = `${effectiveVideoId}|${effectiveTitle}|${hasVerifiedMeta ? verifiedMeta.description.length : 0}|${hasVerifiedMeta && verifiedMeta.musicAttribution ? verifiedMeta.musicAttribution.track : ''}`;
     const shouldAttachMeta = !useTracklistMode && !state.isAd && curMetaSig !== sentMetaKey;
-
-    // Capture a single lightweight video frame ONLY when Desktop App explicitly enables Vision AI (`allowVideoFrame`)
-    let capturedFrameB64 = undefined;
-    if (bridgeAllowsVideoFrame && !state.isAd && sentFrameForKey !== effectiveVideoId) {
-      const vidEl = findMainVideo();
-      const cap = captureVideoFrameJpeg(vidEl, false);
-      if (cap.ok && cap.b64) {
-        capturedFrameB64 = cap.b64;
-        sentFrameForKey = effectiveVideoId;
-        if (frameRetryTimer !== null) {
-          clearTimeout(frameRetryTimer);
-          frameRetryTimer = null;
-        }
-      } else if (cap.dark && frameRetryForKey !== effectiveVideoId) {
-        frameRetryForKey = effectiveVideoId;
-        if (frameRetryTimer !== null) clearTimeout(frameRetryTimer);
-        frameRetryTimer = setTimeout(() => {
-          frameRetryTimer = null;
-          if (!contextDead && bridgeAllowsVideoFrame) pushUpdate(true);
-        }, 2600);
-      }
-    }
-
-    const effectiveThumbnailUrl =
-      (shouldAttachMeta || capturedFrameB64) && !state.isAd
-        ? (hasVerifiedMeta && verifiedMeta.thumbnailUrl) ||
-          (/^[a-zA-Z0-9_-]{11}$/.test(state.videoId)
-            ? `https://i.ytimg.com/vi/${state.videoId}/hqdefault.jpg`
-            : undefined)
-        : undefined;
 
     // Suppress redundant updates while paused or during an unchanged ad
     const stateKey = `${effectiveVideoId}|${effectiveTitle}|${state.isPlaying}|${state.isAd}|${ccToggleOn}|${state.playbackRate.toFixed(2)}|${Math.floor(effectivePos)}`;
@@ -1040,7 +893,6 @@
       !force &&
       !shouldAttachCaptions &&
       !shouldAttachMeta &&
-      !capturedFrameB64 &&
       !liveChanged &&
       !ccToggleChanged &&
       !state.isPlaying &&
@@ -1092,26 +944,10 @@
         shouldAttachMeta && hasVerifiedMeta && verifiedMeta.musicAttributions.length > 0
           ? verifiedMeta.musicAttributions.slice(0, 30)
           : undefined,
-      chapters:
-        shouldAttachMeta && hasVerifiedMeta && verifiedMeta.chapters.length > 0
-          ? verifiedMeta.chapters.slice(0, 40)
-          : undefined,
-      localTracklist:
-        shouldAttachMeta && tracklistInfo.tracks.length > 0
-          ? tracklistInfo.tracks.slice(0, 40).map((t) => ({
-              startSec: t.startSec,
-              label: t.artist ? `${t.label} - ${t.artist}` : t.label,
-            }))
-          : undefined,
       videoCategory:
         shouldAttachMeta && hasVerifiedMeta && verifiedMeta.category
           ? verifiedMeta.category
           : undefined,
-      preferredLanguage: effectivePrefLang,
-      preferredProviders: effectivePrefProviders,
-      searchKeywords: effectiveSearchKeywords,
-      thumbnailUrl: effectiveThumbnailUrl,
-      videoFrameJpeg: capturedFrameB64,
     };
 
     if (shouldAttachCaptions) {
@@ -1128,18 +964,9 @@
           // Desktop app closed or restarted -> re-send captions next time it connects
           sentCaptionsForVideo = '';
           lastSentKey = '';
-          bridgeAllowsVideoFrame = false;
           return;
         }
-        const nextAllowFrame = Boolean(resp && resp.allowVideoFrame);
-        const visionJustEnabled = nextAllowFrame && !bridgeAllowsVideoFrame;
-        bridgeAllowsVideoFrame = nextAllowFrame;
-        if (visionJustEnabled && !state.isAd && sentFrameForKey !== effectiveVideoId) {
-          setTimeout(() => {
-            if (!contextDead && bridgeAllowsVideoFrame) pushUpdate(true);
-          }, 80);
-        }
-        // If AI / desktop app identified the song's real language (e.g. "fr") and our cached CC is a
+        // If desktop app identified the song's real language (e.g. "fr") and our cached CC is a
         // wrong-language translation (e.g. "en"), drop the mismatched CC and request the original-language track!
         const prefLang =
           resp && typeof resp.preferredCcLang === 'string'
@@ -1226,72 +1053,12 @@
     }
   }
 
-  function buildCappedRawMeta(st, descNow, hasV) {
-    if (!st) return null;
-    const rawMeta = {
-      videoId: st.videoId,
-      title: String(st.title || '').slice(0, 240),
-      duration: st.duration,
-      currentPosition: st.position || 0,
-      description: String(descNow || '').slice(0, 12000),
-      keywords: hasV
-        ? verifiedMeta.keywords.slice(0, 25).map((k) => String(k || '').slice(0, 80))
-        : [],
-      chapters: hasV
-        ? verifiedMeta.chapters.slice(0, 40).map((c) => ({
-            startSec: c.startSec,
-            rawText: String(c.rawText || '').slice(0, 120),
-          }))
-        : [],
-      localTracklist: tracklistInfo.tracks.slice(0, 60).map((t) => ({
-        startSec: t.startSec,
-        label: (t.artist ? `${t.label} - ${t.artist}` : t.label || '').slice(0, 120),
-      })),
-      musicAttributions: hasV
-        ? verifiedMeta.musicAttributions.slice(0, 30).map((m) => ({
-            track: String(m.track || '').slice(0, 100),
-            artist: String(m.artist || '').slice(0, 100),
-            album: String(m.album || '').slice(0, 80),
-          }))
-        : [],
-    };
-    const MAX_JSON_CHARS = 38000;
-    if (JSON.stringify(rawMeta).length > MAX_JSON_CHARS) {
-      rawMeta.keywords = rawMeta.keywords.slice(0, 15);
-      rawMeta.chapters = rawMeta.chapters.slice(0, 30);
-      rawMeta.musicAttributions = rawMeta.musicAttributions.slice(0, 20);
-      rawMeta.localTracklist = rawMeta.localTracklist.slice(0, 40);
-    }
-    while (rawMeta.description.length > 1000 && JSON.stringify(rawMeta).length > MAX_JSON_CHARS) {
-      rawMeta.description = rawMeta.description.slice(0, Math.floor(rawMeta.description.length * 0.7));
-    }
-    return rawMeta;
-  }
-
   // Runtime messages from background.js / popup.js (Auto-Reconnect & Description Tracklist Picker)
   try {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (contextDead || !msg || !msg.type) return;
       if (msg.type === 'FL_YT_PING_ALIVE') {
         sendResponse({ ok: true, videoId: getVideoId() });
-        return false;
-      }
-      if (msg.type === 'FL_YT_CAPTURE_FRAME') {
-        if (!bridgeAllowsVideoFrame) {
-          sendResponse({ ok: false, videoFrameJpeg: '' });
-          return false;
-        }
-        const player =
-          (location.pathname.startsWith('/shorts/') && document.getElementById('shorts-player')) ||
-          document.getElementById('movie_player');
-        const isAd = Boolean(player && player.classList.contains('ad-showing'));
-        if (isAd) {
-          sendResponse({ ok: false, videoFrameJpeg: '' });
-          return false;
-        }
-        const vidEl = findMainVideo();
-        const cap = captureVideoFrameJpeg(vidEl, true);
-        sendResponse({ ok: Boolean(cap.ok), videoFrameJpeg: cap.ok ? cap.b64 : '' });
         return false;
       }
       if (msg.type === 'FL_YT_TOGGLE_PLAY') {
@@ -1338,7 +1105,6 @@
           );
         }
         const activeMatch = st ? findActiveTrackForTime(st.position) : null;
-        const descNow = (hasV ? verifiedMeta.description : '') || readDescriptionFromDom();
         sendResponse({
           ok: true,
           videoId: st?.videoId || '',
@@ -1346,72 +1112,11 @@
           duration: st?.duration || 0,
           hasTimestamps: tracklistInfo.hasTimestamps,
           autoEnabled: tracklistInfo.autoEnabled,
-          aiExtracted: tracklistInfo.aiExtracted,
           parentVersionTag: tracklistInfo.parentVersionTag,
           activeIdx: activeMatch ? activeMatch.track.idx : null,
           manualIdx: manualTrackIdx,
           tracks: tracklistInfo.tracks,
-          rawMeta: buildCappedRawMeta(st, descNow, hasV),
         });
-        return false;
-      }
-      if (msg.type === 'FL_YT_APPLY_AI_TRACKLIST') {
-        const st = readMediaState();
-        const items = Array.isArray(msg.tracks) ? msg.tracks : [];
-        if (st && items.length > 0) {
-          const maxDur = Number.isFinite(st.duration) && st.duration > 15 ? st.duration : 0;
-          const hasTimestamps = items.some(
-            (t) => typeof t.startSec === 'number' && Number.isFinite(t.startSec),
-          );
-          const toSortKey = (t) =>
-            typeof t.startSec === 'number' && Number.isFinite(t.startSec)
-              ? t.startSec
-              : Number.POSITIVE_INFINITY;
-          const sorted = hasTimestamps
-            ? items
-                .slice()
-                .sort((a, b) => toSortKey(a) - toSortKey(b))
-            : items;
-          const parentVersionTag = detectParentVersionTag(st.title);
-          const tracks = sorted.map((t, idx) => {
-            const startSec =
-              typeof t.startSec === 'number' && Number.isFinite(t.startSec)
-                ? Math.max(0, t.startSec)
-                : null;
-            const nextStart = sorted[idx + 1]?.startSec;
-            const estDur =
-              startSec !== null && typeof nextStart === 'number'
-                ? Math.max(15, nextStart - startSec)
-                : startSec !== null && maxDur > startSec
-                  ? Math.max(15, maxDur - startSec)
-                  : 240;
-            return {
-              idx,
-              startSec,
-              durationSec: Math.round(estDur),
-              label: t.title || '',
-              artist: t.artist || '',
-              searchKeywords: Array.isArray(t.searchKeywords) ? t.searchKeywords : [],
-              language: t.language || '',
-              providers: Array.isArray(t.providers) ? t.providers : [],
-            };
-          });
-          tracklistVideoId = st.videoId;
-          manualTrackIdx = null;
-          manualTrackAnchorSec = 0;
-          tracklistInfo = {
-            hasTimestamps,
-            autoEnabled: hasTimestamps && tracks.length >= 2,
-            aiExtracted: true,
-            parentVersionTag,
-            tracks,
-          };
-          lastSentKey = '';
-          pushUpdate(true, true);
-          sendResponse({ ok: true, count: tracks.length });
-          return false;
-        }
-        sendResponse({ ok: false });
         return false;
       }
       if (msg.type === 'FL_YT_SELECT_TRACK') {

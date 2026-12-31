@@ -1,47 +1,25 @@
 // Popup controller for Float Lyric:
-// 4-Tab Architecture: Music & Sync, Appearance, Web Story Reader (TTS), App Settings
+// 3-Tab Architecture: Music & Sync, Appearance, App Settings
 (function () {
   'use strict';
 
   const BRIDGE_BASE = 'http://127.0.0.1:18973';
   const PAGE_PREF_KEY = 'floatLyricPopupPage';
-  const PENDING_EXT_RELOAD_KEY = 'floatLyricPendingExtReload';
-  const VALID_PAGES = new Set(['music', 'style', 'reader', 'settings']);
+  const RELEASE_URL_FALLBACK = 'https://github.com/AcAndie/Float_Lyric/releases/latest';
+  const VALID_PAGES = new Set(['music', 'style', 'settings']);
 
-  // Header & 4-Tab Navigation
+  // Header & 3-Tab Navigation
   const bridgePill = document.getElementById('bridgePill');
   const bridgeText = document.getElementById('bridgeText');
   const contentScroll = document.querySelector('.content-scroll');
   const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
   const tabMusicDot = document.getElementById('tabMusicDot');
-  const tabReaderDot = document.getElementById('tabReaderDot');
   const tabSettingsDot = document.getElementById('tabSettingsDot');
   const pages = {
     music: document.getElementById('pageMusic'),
     style: document.getElementById('pageStyle'),
-    reader: document.getElementById('pageReader'),
     settings: document.getElementById('pageSettings'),
   };
-
-  // Reader (TTS) elements
-  const statusTitle = document.getElementById('statusTitle');
-  const statusSite = document.getElementById('statusSite');
-  const statusProgress = document.getElementById('statusProgress');
-  const errorMsg = document.getElementById('errorMsg');
-  const btnPlayPause = document.getElementById('btnPlayPause');
-  const btnPlayPauseLabel = document.getElementById('btnPlayPauseLabel');
-  const icReaderPlayUse = document.getElementById('icReaderPlayUse');
-  const btnNextChapter = document.getElementById('btnNextChapter');
-  const btnPrev = document.getElementById('btnPrev');
-  const btnNext = document.getElementById('btnNext');
-  const btnStop = document.getElementById('btnStop');
-  const voiceSelect = document.getElementById('voiceSelect');
-  const voiceWarn = document.getElementById('voiceWarn');
-  const rateRange = document.getElementById('rateRange');
-  const rateLabel = document.getElementById('rateLabel');
-  const chkHighlightPage = document.getElementById('chkHighlightPage');
-  const chkReadMode = document.getElementById('chkReadMode');
-  const chkAutoNext = document.getElementById('chkAutoNext');
 
   // Desktop App Controls elements
   const appOfflineView = document.getElementById('appOfflineView');
@@ -54,7 +32,6 @@
   const appSourceBadge = document.getElementById('appSourceBadge');
   const appMatchedInfo = document.getElementById('appMatchedInfo');
   const appSyncStatus = document.getElementById('appSyncStatus');
-  const appAiPlanBox = document.getElementById('appAiPlanBox');
   const appLyricHint = document.getElementById('appLyricHint');
   const candidateDetails = document.getElementById('candidateDetails');
   const candidateCountBadge = document.getElementById('candidateCountBadge');
@@ -71,13 +48,11 @@
   const btnAppShowcase = document.getElementById('btnAppShowcase');
   const btnAppShowcaseLabel = document.getElementById('btnAppShowcaseLabel');
 
-  // Fix Song Title / Manual Search & AI Trigger elements
+  // Fix Song Title / Manual Search elements
   const fixTitleBadge = document.getElementById('fixTitleBadge');
   const inpFixTitle = document.getElementById('inpFixTitle');
   const inpFixArtist = document.getElementById('inpFixArtist');
   const btnFixSearch = document.getElementById('btnFixSearch');
-  const btnAiIdentify = document.getElementById('btnAiIdentify');
-  const btnAiIdentifyLabel = document.getElementById('btnAiIdentifyLabel');
   const btnFixClear = document.getElementById('btnFixClear');
 
   const appOffsetValue = document.getElementById('appOffsetValue');
@@ -113,170 +88,10 @@
   const ytTracklistTitle = document.getElementById('ytTracklistTitle');
   const ytTracklistBadge = document.getElementById('ytTracklistBadge');
   const ytTracklistHint = document.getElementById('ytTracklistHint');
-  const btnYtAiTracklist = document.getElementById('btnYtAiTracklist');
-  const btnYtAiTracklistLabel = document.getElementById('btnYtAiTracklistLabel');
   const btnYtTracklistAuto = document.getElementById('btnYtTracklistAuto');
-  const ytTracklistError = document.getElementById('ytTracklistError');
   const ytTracklistList = document.getElementById('ytTracklistList');
 
-  // Optional AI settings elements
-  const aiStatusBadge = document.getElementById('aiStatusBadge');
-  const selAiPreset = document.getElementById('selAiPreset');
-  const aiKeyField = document.getElementById('aiKeyField');
-  const aiKeyState = document.getElementById('aiKeyState');
-  const inpAiApiKey = document.getElementById('inpAiApiKey');
-  const aiModelField = document.getElementById('aiModelField');
-  const selAiModel = document.getElementById('selAiModel');
-  const btnLoadAiModels = document.getElementById('btnLoadAiModels');
-  const btnLoadAiModelsLabel = btnLoadAiModels ? btnLoadAiModels.querySelector('span') : null;
-  const inpAiModelCustom = document.getElementById('inpAiModelCustom');
-  const aiModelsOk = document.getElementById('aiModelsOk');
-  const aiModelsErr = document.getElementById('aiModelsErr');
-  const aiBaseUrlField = document.getElementById('aiBaseUrlField');
-  const inpAiBaseUrl = document.getElementById('inpAiBaseUrl');
-  const aiOptionsField = document.getElementById('aiOptionsField');
-  const chkAiAutoVerify = document.getElementById('chkAiAutoVerify');
-  const chkAiSendImages = document.getElementById('chkAiSendImages');
-  const btnSaveAiSettings = document.getElementById('btnSaveAiSettings');
-
-  const AI_PRESETS = {
-    disabled: { provider: 'disabled', baseUrl: '', needsKey: false, showUrl: false, models: [] },
-    gemini: {
-      provider: 'gemini',
-      baseUrl: '',
-      needsKey: true,
-      showUrl: false,
-      models: [
-        { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Nhanh nhất · Khuyên dùng)' },
-        { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Thông minh · Cân bằng)' },
-        { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Ổn định)' },
-      ],
-    },
-    groq: {
-      provider: 'open_ai_compatible',
-      baseUrl: 'https://api.groq.com/openai/v1',
-      needsKey: true,
-      showUrl: false,
-      models: [
-        { id: 'meta-llama/llama-4-scout-17b-16e-instruct', label: 'Llama 4 Scout (Đọc ảnh Vision · Khuyên dùng)' },
-        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B (Chỉ đọc chữ · Chuẩn)' },
-        { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant (Siêu nhanh)' },
-        { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B (Mạnh tiếng Trung/Nhật/Việt)' },
-      ],
-    },
-    openai: {
-      provider: 'open_ai_compatible',
-      baseUrl: 'https://api.openai.com/v1',
-      needsKey: true,
-      showUrl: false,
-      models: [
-        { id: 'gpt-4o-mini', label: 'GPT-4o mini (Rẻ · Nhanh · Khuyên dùng)' },
-        { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini (Chuẩn xác cao)' },
-        { id: 'gpt-4.1-nano', label: 'GPT-4.1 nano (Siêu nhẹ)' },
-      ],
-    },
-    deepseek: {
-      provider: 'open_ai_compatible',
-      baseUrl: 'https://api.deepseek.com/v1',
-      needsKey: true,
-      showUrl: false,
-      models: [
-        { id: 'deepseek-chat', label: 'DeepSeek V3 Chat (Mạnh nhạc Hoa/Việt)' },
-      ],
-    },
-    openrouter: {
-      provider: 'open_ai_compatible',
-      baseUrl: 'https://openrouter.ai/api/v1',
-      needsKey: true,
-      showUrl: false,
-      models: [
-        { id: 'google/gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite' },
-        { id: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek V3 (Miễn phí)' },
-        { id: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B (Miễn phí)' },
-      ],
-    },
-    ollama: {
-      provider: 'open_ai_compatible',
-      baseUrl: 'http://localhost:11434/v1',
-      needsKey: false,
-      showUrl: true,
-      models: [
-        { id: 'gemma3:4b', label: 'Gemma 3 4B (Đọc ảnh Vision · Khuyên dùng)' },
-        { id: 'qwen2.5vl:7b', label: 'Qwen 2.5 VL 7B (Vision · Mạnh Việt/Trung)' },
-        { id: 'qwen2.5:7b', label: 'Qwen 2.5 7B (Chỉ đọc chữ · Việt/Trung)' },
-        { id: 'qwen2.5:3b', label: 'Qwen 2.5 3B (Nhẹ cho máy yếu)' },
-      ],
-    },
-    custom: {
-      provider: 'open_ai_compatible',
-      baseUrl: '',
-      needsKey: true,
-      showUrl: true,
-      models: [],
-    },
-  };
-
-  const PROVIDER_DISPLAY_NAMES = {
-    amll: 'AMLL',
-    lrclib: 'LRCLIB',
-    qqmusic: 'QQ Music',
-    netease: 'NetEase',
-    kugou: 'Kugou',
-    youtube_cc: 'YouTube CC',
-  };
-
-  function detectAiPresetFromState(provider, baseUrl) {
-    if (!provider || provider === 'disabled') return 'disabled';
-    if (provider === 'gemini') return 'gemini';
-    const low = (baseUrl || '').toLowerCase();
-    if (low.includes('groq.com')) return 'groq';
-    if (low.includes('deepseek.com')) return 'deepseek';
-    if (low.includes('openrouter.ai')) return 'openrouter';
-    if (low.includes('localhost') || low.includes('127.0.0.1')) return 'ollama';
-    if (!low || low.includes('api.openai.com')) return 'openai';
-    return 'custom';
-  }
-
-  function populateAiModelSelect(presetKey, selectedModel, liveModels = []) {
-    const preset = AI_PRESETS[presetKey] || AI_PRESETS.custom;
-    selAiModel.innerHTML = '';
-    const seen = new Set();
-    const addOpt = (id, label) => {
-      if (!id || seen.has(id)) return;
-      seen.add(id);
-      const opt = document.createElement('option');
-      opt.value = id;
-      opt.textContent = label || id;
-      selAiModel.appendChild(opt);
-    };
-
-    for (const m of preset.models) {
-      addOpt(m.id, m.label);
-    }
-    for (const liveId of liveModels) {
-      addOpt(liveId, `${liveId} (Khả dụng)`);
-    }
-    if (selectedModel && !seen.has(selectedModel)) {
-      addOpt(selectedModel, `${selectedModel} (Đang dùng)`);
-    }
-    const customOpt = document.createElement('option');
-    customOpt.value = '__custom__';
-    customOpt.textContent = '✏️ Tự nhập tên model khác...';
-    selAiModel.appendChild(customOpt);
-
-    if (selectedModel && seen.has(selectedModel)) {
-      selAiModel.value = selectedModel;
-      inpAiModelCustom.classList.add('hidden');
-    } else if (selAiModel.options.length > 1) {
-      selAiModel.selectedIndex = 0;
-      inpAiModelCustom.classList.add('hidden');
-    } else {
-      selAiModel.value = '__custom__';
-      inpAiModelCustom.value = selectedModel || '';
-      inpAiModelCustom.classList.remove('hidden');
-    }
-  }
-
+  // Appearance elements
   const appColorHex = document.getElementById('appColorHex');
   const appColorPicker = document.getElementById('appColorPicker');
   const customColorWrap = document.getElementById('customColorWrap');
@@ -314,14 +129,11 @@
   const btnAppClearCache = document.getElementById('btnAppClearCache');
   const btnAppOpenDir = document.getElementById('btnAppOpenDir');
 
-  // Auto-Updater & Tester Feedback elements
+  // Update Check & Tester Feedback elements
   const updateBanner = document.getElementById('updateBanner');
   const updateBannerTitle = document.getElementById('updateBannerTitle');
   const updateBannerTag = document.getElementById('updateBannerTag');
   const updateBannerNotes = document.getElementById('updateBannerNotes');
-  const btnInstallUpdate = document.getElementById('btnInstallUpdate');
-  const btnInstallUpdateLabel = document.getElementById('btnInstallUpdateLabel');
-  const btnReloadExt = document.getElementById('btnReloadExt');
   const btnOpenRelease = document.getElementById('btnOpenRelease');
   const appVersionMeta = document.getElementById('appVersionMeta');
   const chkAppAutoCheckUpdates = document.getElementById('chkAppAutoCheckUpdates');
@@ -331,7 +143,6 @@
   const updateInlineMsg = document.getElementById('updateInlineMsg');
   const feedbackInlineMsg = document.getElementById('feedbackInlineMsg');
 
-  let currentTtsState = null;
   let activeTab = null;
   let currentPage = 'music';
   let appConnected = false;
@@ -346,26 +157,39 @@
   let lastAutoOpenedRemixTrack = '';
   let lastRenderedYtTracklistKey = '';
   let lastAutoOpenedTracklistVideo = '';
-  let lastYtRawMeta = null;
-  let aiSettingsSyncedOnce = false;
   let lastPrefilledTrackTitle = '';
   let lastPrefilledResolvedKey = '';
   let userEditedFixFields = false;
-  let aiIdentifyPending = false;
-  let aiIdentifySent = false;
-  let aiIdentifyTimer = null;
-  let pendingExtReloadTarget = '';
 
   const EXT_VERSION = chrome.runtime.getManifest?.().version || '';
 
-  function presetMatchesSavedKey(presetKey) {
-    if (!appState?.aiHasApiKey) return false;
-    const savedPreset = detectAiPresetFromState(appState.aiProvider, appState.aiBaseUrl);
-    return presetKey === savedPreset;
+  function isAllowedReleaseUrl(url) {
+    if (typeof url !== 'string') return false;
+    try {
+      const u = new URL(url.trim());
+      return (
+        u.protocol === 'https:' &&
+        u.hostname.toLowerCase() === 'github.com' &&
+        /^\/AcAndie\/Float_Lyric\/releases(?:\/.*)?$/.test(u.pathname) &&
+        !u.username &&
+        !u.password
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function sendMsg(payload) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(payload, (resp) => {
+        void chrome.runtime.lastError;
+        resolve(resp);
+      });
+    });
   }
 
   // ================================================================
-  // 4-Tab Page Navigation
+  // 3-Tab Page Navigation + Keyboard ARIA Support
   // ================================================================
 
   function normalizePage(page) {
@@ -374,29 +198,28 @@
   }
 
   function syncVisiblePage() {
-    const isReader = currentPage === 'reader';
-    const showOffline = !isReader && !appConnected;
+    const showOffline = !appConnected;
 
     for (const btn of tabButtons) {
       const isMatch = btn.dataset.page === currentPage;
       btn.classList.toggle('active', isMatch);
       btn.setAttribute('aria-selected', String(isMatch));
+      btn.setAttribute('tabindex', isMatch ? '0' : '-1');
     }
 
     appOfflineView.classList.toggle('hidden', !showOffline);
 
     for (const [key, el] of Object.entries(pages)) {
       if (!el) continue;
-      const shouldShow = key === currentPage && (key === 'reader' || appConnected);
+      const shouldShow = key === currentPage && appConnected;
       el.classList.toggle('active', shouldShow);
     }
 
-    // Keep update banner hidden on offline or reader tab (unless post-update extension reload is pending)
-    if (updateBanner && !pendingExtReloadTarget) {
-      if (isReader || !appConnected) {
+    if (updateBanner) {
+      if (!appConnected) {
         updateBanner.classList.add('hidden');
       } else if (appState?.updateStatus) {
-        renderUpdateUi(appState.updateStatus, appState.appVersion || '');
+        renderUpdateUi(appState.updateStatus);
       }
     }
   }
@@ -414,27 +237,33 @@
       }
     }
 
-    if (currentPage !== 'reader') {
-      void fetchAppState();
-      if (currentPage === 'music') {
-        void refreshYtTracklist();
-      }
-      startAppPolling();
-    } else {
-      stopAppPolling();
+    void fetchAppState();
+    if (currentPage === 'music') {
+      void refreshYtTracklist();
     }
+    startAppPolling();
   }
 
-  for (const btn of tabButtons) {
+  for (let i = 0; i < tabButtons.length; i++) {
+    const btn = tabButtons[i];
     btn.addEventListener('click', () => setPage(btn.dataset.page, true));
+    btn.addEventListener('keydown', (ev) => {
+      let nextIdx = -1;
+      if (ev.key === 'ArrowRight') nextIdx = (i + 1) % tabButtons.length;
+      else if (ev.key === 'ArrowLeft') nextIdx = (i - 1 + tabButtons.length) % tabButtons.length;
+      else if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = tabButtons.length - 1;
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        const target = tabButtons[nextIdx];
+        setPage(target.dataset.page, true);
+        target.focus();
+      }
+    });
   }
 
   bridgePill.addEventListener('click', () => {
-    if (currentPage === 'reader') {
-      setPage('music', true);
-    } else {
-      void fetchAppState();
-    }
+    void fetchAppState();
   });
 
   // ================================================================
@@ -573,8 +402,10 @@
 
     const hasLines = Array.isArray(st.syncPreviewLines) && st.syncPreviewLines.length > 0;
     btnTapSyncFirst.disabled = !hasLines;
-    btnSaveWarpedLrc.disabled = !hasLines || (anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0);
-    btnResetTimeMap.disabled = anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0;
+    btnSaveWarpedLrc.disabled =
+      !hasLines || (anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0);
+    btnResetTimeMap.disabled =
+      anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0;
 
     renderRemixSyncLines(st, false);
   }
@@ -670,7 +501,8 @@
           const txt = document.createElement('span');
           txt.className = 'sync-line-txt';
           const labelTitle = c.title ? `${c.provider} · ${c.title}` : c.provider;
-          txt.textContent = c.consensusCount > 0 ? `${labelTitle} (${c.consensusCount + 1} nguồn)` : labelTitle;
+          txt.textContent =
+            c.consensusCount > 0 ? `${labelTitle} (${c.consensusCount + 1} nguồn)` : labelTitle;
           txt.title = `${c.provider} (${c.format}) — ${c.title}${c.artist ? ` - ${c.artist}` : ''}`;
           btn.appendChild(ts);
           btn.appendChild(txt);
@@ -694,73 +526,10 @@
       lastRenderedCandidateKey = '';
     }
 
-    // AI execution plan transparency box (OCR from image + keywords + platform order + Vietnamese reason)
-    const hasAiPlan =
-      !st.showcaseActive &&
-      (Boolean(st.aiOcrText) ||
-        Boolean(st.aiReason) ||
-        (st.resolvedSource && st.resolvedSource.startsWith('AI')) ||
-        (Array.isArray(st.resolvedKeywords) && st.resolvedKeywords.length > 0));
-    if (hasAiPlan) {
-      appAiPlanBox.innerHTML = '';
-      const appendRow = (lbl, val) => {
-        if (!val) return;
-        const row = document.createElement('div');
-        row.className = 'ai-plan-row';
-        const spanLbl = document.createElement('span');
-        spanLbl.className = 'ai-plan-lbl';
-        spanLbl.textContent = lbl;
-        row.appendChild(spanLbl);
-        row.appendChild(document.createTextNode(val));
-        appAiPlanBox.appendChild(row);
-      };
-      if (st.aiOcrText) {
-        appendRow('Đọc từ ảnh: ', st.aiOcrText);
-      }
-      if (Array.isArray(st.resolvedKeywords) && st.resolvedKeywords.length > 0) {
-        appendRow('Từ khóa AI: ', st.resolvedKeywords.join(' · '));
-      }
-      if (Array.isArray(st.resolvedProviders) && st.resolvedProviders.length > 0) {
-        const prettyProvs = st.resolvedProviders
-          .map((p) => PROVIDER_DISPLAY_NAMES[p] || p)
-          .join(' → ');
-        appendRow('Nền tảng: ', prettyProvs);
-      }
-      if (st.aiReason) {
-        appendRow('AI chọn vì: ', st.aiReason);
-      }
-      appAiPlanBox.style.display = appAiPlanBox.childNodes.length > 0 ? 'block' : 'none';
-    } else {
-      appAiPlanBox.style.display = 'none';
-    }
-
-    // Manual fix title box + AI trigger state
-    const aiEnabled = st.aiProvider && st.aiProvider !== 'disabled';
+    // Manual fix title box
     fixTitleBadge.classList.toggle('hidden', !st.hasQueryOverride);
     btnFixClear.classList.toggle('hidden', !st.hasQueryOverride);
-    const isTts = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
-    const aiRunningHint = Boolean(
-      st.statusHint &&
-        (st.statusHint.includes('AI đang nhận diện') || st.statusHint.includes('AI đang phân tích')),
-    );
-    if (
-      aiIdentifyPending &&
-      aiIdentifySent &&
-      !aiRunningHint &&
-      (st.matchedTitle || st.aiReason || st.statusHint)
-    ) {
-      aiIdentifyPending = false;
-      aiIdentifySent = false;
-      if (aiIdentifyTimer !== null) {
-        clearTimeout(aiIdentifyTimer);
-        aiIdentifyTimer = null;
-      }
-    }
-    const aiBusy = aiIdentifyPending || aiRunningHint;
-    btnFixSearch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTts;
-    btnAiIdentify.disabled =
-      aiBusy || !aiEnabled || !st.trackTitle || Boolean(st.showcaseActive) || isTts;
-    btnAiIdentifyLabel.textContent = aiBusy ? 'Đang phân tích...' : 'Dùng AI';
+    btnFixSearch.disabled = !st.trackTitle || Boolean(st.showcaseActive);
 
     if (st.trackTitle !== lastPrefilledTrackTitle) {
       lastPrefilledTrackTitle = st.trackTitle || '';
@@ -780,40 +549,6 @@
       inpFixArtist.value = st.resolvedArtist || '';
     }
 
-    // AI settings UI sync (avoid overwriting while user is editing!)
-    const detectedPreset = detectAiPresetFromState(st.aiProvider, st.aiBaseUrl);
-    const presetBadgeNames = {
-      disabled: 'Đang tắt',
-      gemini: st.aiHasApiKey ? 'Gemini' : 'Thiếu key',
-      groq: st.aiHasApiKey ? 'Groq' : 'Thiếu key',
-      openai: st.aiHasApiKey ? 'OpenAI' : 'Thiếu key',
-      deepseek: st.aiHasApiKey ? 'DeepSeek' : 'Thiếu key',
-      openrouter: st.aiHasApiKey ? 'OpenRouter' : 'Thiếu key',
-      ollama: 'Ollama',
-      custom: 'Tùy chỉnh',
-    };
-    const aiBadgeText = presetBadgeNames[detectedPreset] || 'Đang tắt';
-    aiStatusBadge.textContent = aiBadgeText;
-    aiStatusBadge.classList.remove('badge-muted', 'badge-accent', 'badge-warn');
-    if (detectedPreset === 'disabled') {
-      aiStatusBadge.classList.add('badge-muted');
-    } else if (aiBadgeText === 'Thiếu key') {
-      aiStatusBadge.classList.add('badge-warn');
-    } else {
-      aiStatusBadge.classList.add('badge-accent');
-    }
-    if (!aiSettingsSyncedOnce) {
-      aiSettingsSyncedOnce = true;
-      selAiPreset.value = detectedPreset;
-      inpAiBaseUrl.value = st.aiBaseUrl || AI_PRESETS[detectedPreset]?.baseUrl || '';
-      updateAiPresetUi(detectedPreset, Boolean(st.aiHasApiKey), st.aiModel || '');
-    } else {
-      const sameVendorKey = presetMatchesSavedKey(selAiPreset.value);
-      aiKeyState.textContent = sameVendorKey ? 'Đã lưu key' : '';
-    }
-    chkAiAutoVerify.checked = st.aiAutoVerify !== false;
-    chkAiSendImages.checked = Boolean(st.aiSendImages);
-
     if (!st.visible) {
       appLyricHint.textContent =
         'Khung lời đang bị ẩn — bấm "Đang ẩn" (hoặc Ctrl+Alt+H) để hiện lại.';
@@ -829,7 +564,7 @@
       appLyricHint.style.display = 'none';
     }
 
-    // Quick action dock buttons (icons + concise labels)
+    // Quick action dock buttons
     icLockUse.setAttribute('href', st.locked ? '#ic-lock' : '#ic-unlock');
     btnAppLockLabel.textContent = st.locked ? 'Đã khóa' : 'Mở khóa';
     btnAppLock.classList.toggle('is-active', Boolean(st.locked));
@@ -858,15 +593,10 @@
       renderOffsetUi(st.currentOffsetMs || 0);
     }
     renderRemixUi(st);
-    const isTtsSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('TTS'));
     const isCcSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('YouTube CC'));
     btnAppResyncCc.disabled =
-      !st.trackTitle ||
-      Boolean(st.showcaseActive) ||
-      isTtsSource ||
-      isCcSource ||
-      st.bubblesCount === 0;
-    btnAppRefetch.disabled = !st.trackTitle || Boolean(st.showcaseActive) || isTtsSource;
+      !st.trackTitle || Boolean(st.showcaseActive) || isCcSource || st.bubblesCount === 0;
+    btnAppRefetch.disabled = !st.trackTitle || Boolean(st.showcaseActive);
     btnAppClearOverride.classList.toggle('hidden', !st.hasManualOverride);
 
     // Color & mode
@@ -928,96 +658,32 @@
       provCountBadge.textContent = `${enabledCount}/5 nguồn`;
     }
 
-    // Auto-Updater & Version info
+    // Version & Update check status
     const curAppVer = st.appVersion || '';
     appVersionMeta.textContent = EXT_VERSION
       ? `App v${curAppVer} · Ext v${EXT_VERSION}`
       : `App v${curAppVer}`;
-    renderUpdateUi(st.updateStatus, curAppVer);
+    renderUpdateUi(st.updateStatus);
   }
 
-  function renderUpdateUi(up, curAppVer) {
+  function renderUpdateUi(up) {
     const stage = up?.stage || 'idle';
     const latest = up?.latestVersion || '';
     const notes = (up?.releaseNotes || '').trim();
-    const canSelf = up?.canSelfUpdate !== false;
-    const extUpdated = up?.extensionUpdated === true;
-    const hideBannerOnReader = currentPage === 'reader';
 
-    // Clear stale reload banner once Extension has actually reloaded to match the App version!
-    if (pendingExtReloadTarget && EXT_VERSION && curAppVer && EXT_VERSION === curAppVer) {
-      pendingExtReloadTarget = '';
-      chrome.storage.local.remove(PENDING_EXT_RELOAD_KEY).catch(() => {});
-    }
-
-    // Record reload target ONLY when the updater confirms `extensionUpdated === true`
-    if (
-      stage === 'ready_to_restart' &&
-      extUpdated &&
-      latest &&
-      latest !== EXT_VERSION &&
-      pendingExtReloadTarget !== latest
-    ) {
-      pendingExtReloadTarget = latest;
-      chrome.storage.local.set({ [PENDING_EXT_RELOAD_KEY]: latest }).catch(() => {});
-    }
-
-    // Offer 1-click Extension reload ONLY when extension files were actually updated AND versions still differ
-    const extNeedsReload =
-      Boolean(curAppVer) &&
-      (!EXT_VERSION || EXT_VERSION !== curAppVer) &&
-      ((extUpdated && stage !== 'available' && stage !== 'downloading' && stage !== 'ready_to_restart') ||
-        (Boolean(pendingExtReloadTarget) && curAppVer === pendingExtReloadTarget));
-
-    if (extNeedsReload) {
-      updateBanner.classList.remove('hidden');
+    if (stage === 'available') {
       tabSettingsDot.classList.add('live');
-      updateBannerTitle.textContent = `App đã cập nhật lên v${curAppVer}`;
-      updateBannerTag.textContent = 'Cần nạp lại Ext';
-      updateBannerNotes.textContent =
-        'Bấm "Nạp lại Extension" bên dưới để tải bản Extension mới nhất (không cần mở chrome://extensions).';
-      updateBannerNotes.classList.remove('hidden');
-      btnInstallUpdate.classList.add('hidden');
-      btnOpenRelease.classList.add('hidden');
-      btnReloadExt.classList.remove('hidden');
-      btnCheckUpdate.disabled = false;
-      updateInlineMsg.style.display = 'none';
-      return;
-    }
-
-    if (stage === 'error' && pendingExtReloadTarget) {
-      pendingExtReloadTarget = '';
-      chrome.storage.local.remove(PENDING_EXT_RELOAD_KEY).catch(() => {});
-    }
-
-    if (stage === 'available' || stage === 'downloading' || stage === 'ready_to_restart') {
-      tabSettingsDot.classList.add('live');
-      updateBanner.classList.toggle('hidden', hideBannerOnReader || !appConnected);
-      btnReloadExt.classList.add('hidden');
-      btnInstallUpdate.classList.remove('hidden');
-      btnOpenRelease.classList.remove('hidden');
+      updateBanner.classList.toggle('hidden', !appConnected);
+      updateBannerTitle.textContent = `Có bản Float Lyric mới v${latest}`;
       updateBannerTag.textContent = latest ? `v${latest}` : '';
-
-      if (stage === 'available') {
-        updateBannerTitle.textContent = `Có bản Float Lyric mới v${latest}`;
-        btnInstallUpdate.disabled = false;
-        btnInstallUpdateLabel.textContent = canSelf ? 'Cập nhật 1-click' : 'Tải trên GitHub';
-      } else if (stage === 'downloading') {
-        updateBannerTitle.textContent = `Đang tải & cài v${latest}...`;
-        btnInstallUpdate.disabled = true;
-        btnInstallUpdateLabel.textContent = 'Đang cập nhật...';
-      } else {
-        updateBannerTitle.textContent = `Đã cài v${latest} · Đang khởi động lại...`;
-        btnInstallUpdate.disabled = true;
-        btnInstallUpdateLabel.textContent = 'Đang khởi động lại...';
-      }
-
       if (notes) {
         updateBannerNotes.textContent = notes;
         updateBannerNotes.classList.remove('hidden');
       } else {
         updateBannerNotes.classList.add('hidden');
       }
+      btnCheckUpdate.disabled = false;
+      btnCheckUpdateLabel.textContent = 'Kiểm tra cập nhật';
       updateInlineMsg.style.display = 'none';
     } else {
       tabSettingsDot.classList.remove('live');
@@ -1045,7 +711,6 @@
       if (res.ok) {
         const data = await res.json();
         if (data && data.ok) {
-          // Ignore stale poll responses if the user started dragging a slider or queued a control patch in-flight
           if (myGen !== stateFetchGen || activeDragCount > 0 || controlInFlight > 0) {
             return true;
           }
@@ -1082,7 +747,6 @@
         }
         if (res.ok && data && data.ok) {
           appState = data;
-          // Only repaint controls once all queued rapid clicks settle so UI never flickers stale states
           if (controlInFlight <= 1) {
             renderAppState(data);
           }
@@ -1114,79 +778,36 @@
     return reqPromise;
   }
 
-  function updateAiPresetUi(presetKey, hasKey, preferredModel = '', liveModels = []) {
-    const preset = AI_PRESETS[presetKey] || AI_PRESETS.disabled;
-    const on = presetKey !== 'disabled';
-    aiKeyField.classList.toggle('hidden', !preset.needsKey);
-    aiModelField.classList.toggle('hidden', !on);
-    aiBaseUrlField.classList.toggle('hidden', !preset.showUrl);
-    aiOptionsField.classList.toggle('hidden', !on);
-    aiKeyState.textContent = hasKey ? 'Đã lưu key' : '';
-    inpAiApiKey.placeholder = hasKey
-      ? 'Đã lưu key (nhập mới để thay đổi)'
-      : presetKey === 'gemini'
-        ? 'Dán Google AI Studio API key'
-        : 'Dán API key vào đây';
-    if (preset.baseUrl && presetKey !== 'custom') {
-      if (presetKey !== 'ollama' || !inpAiBaseUrl.value.trim()) {
-        inpAiBaseUrl.value = preset.baseUrl;
-      }
-    }
-    if (on) {
-      populateAiModelSelect(presetKey, preferredModel, liveModels);
-    }
-    aiModelsOk.style.display = 'none';
-    aiModelsErr.style.display = 'none';
-  }
-
   function renderYtTracklist(info) {
-    lastYtRawMeta = info?.rawMeta || null;
     const count = Array.isArray(info?.tracks) ? info.tracks.length : 0;
-    const aiEnabled = Boolean(appState?.aiProvider && appState.aiProvider !== 'disabled');
-    const isLongVideo = Number(info?.duration || 0) >= 600;
-    const hasDescText = Boolean(info?.rawMeta?.description && info.rawMeta.description.length > 40);
-
-    if (!info || !info.ok || (count < 2 && !(isLongVideo && hasDescText && aiEnabled))) {
+    if (!info || !info.ok || count < 2) {
       ytTracklistDetails.classList.add('hidden');
       return;
     }
 
     ytTracklistDetails.classList.remove('hidden');
     const isManual = info.manualIdx !== null && info.manualIdx !== undefined;
-    ytTracklistTitle.textContent =
-      count >= 2
-        ? info.aiExtracted
-          ? `AI List nhạc (${count} bài)`
-          : `List nhạc mô tả (${count} bài)`
-        : 'Video dài — Tách List nhạc bằng AI';
+    ytTracklistTitle.textContent = `List nhạc mô tả (${count} bài)`;
     ytTracklistBadge.textContent = isManual
       ? 'Đang chọn tay'
-      : info.aiExtracted
-        ? 'AI đã tách'
-        : info.autoEnabled
-          ? 'Tự đổi theo mốc'
-          : count >= 2
-            ? info.hasTimestamps
-              ? 'Bấm để chọn'
-              : 'Không có mốc giờ'
-            : 'Chưa tách';
-    ytTracklistHint.textContent =
-      count < 2
-        ? 'Video dài chưa tách được list tự động · Bấm "AI tách list" để đọc mô tả'
+      : info.autoEnabled
+        ? 'Tự đổi theo mốc'
         : info.hasTimestamps
-          ? info.autoEnabled
-            ? 'Tự tìm lời từng bài theo mốc giờ · Bấm bài khác để đổi nhanh'
-            : 'Video có mốc chương · Bấm tên bài nếu muốn tìm lời theo bài đó'
-          : 'List không có mốc giờ · Bấm tên bài đúng lúc bắt đầu hát!';
+          ? 'Bấm để chọn'
+          : 'Không có mốc giờ';
+    ytTracklistHint.textContent = info.hasTimestamps
+      ? info.autoEnabled
+        ? 'Tự tìm lời từng bài theo mốc giờ · Bấm bài khác để đổi nhanh'
+        : 'Video có mốc chương · Bấm tên bài nếu muốn tìm lời theo bài đó'
+      : 'List không có mốc giờ · Bấm tên bài đúng lúc bắt đầu hát!';
     btnYtTracklistAuto.classList.toggle('hidden', !isManual);
-    btnYtAiTracklist.classList.toggle('hidden', !aiEnabled || !lastYtRawMeta);
 
     if (info.autoEnabled && info.videoId && info.videoId !== lastAutoOpenedTracklistVideo) {
       lastAutoOpenedTracklistVideo = info.videoId;
       ytTracklistDetails.open = true;
     }
 
-    const listKey = `${info.videoId || ''}|${count}|${info.hasTimestamps}|${Boolean(info.aiExtracted)}`;
+    const listKey = `${info.videoId || ''}|${count}|${info.hasTimestamps}`;
     if (listKey !== lastRenderedYtTracklistKey) {
       lastRenderedYtTracklistKey = listKey;
       ytTracklistList.innerHTML = '';
@@ -1232,7 +853,7 @@
   function startAppPolling() {
     stopAppPolling();
     appPollTimer = setInterval(() => {
-      if (currentPage !== 'reader' && activeDragCount === 0 && controlInFlight === 0) {
+      if (activeDragCount === 0 && controlInFlight === 0) {
         void fetchAppState();
         if (currentPage === 'music') {
           void refreshYtTracklist();
@@ -1314,7 +935,7 @@
     });
   }
 
-  // Bind Page 2 Controls
+  // Bind Controls
   btnRetryApp.addEventListener('click', () => {
     void fetchAppState();
   });
@@ -1335,8 +956,7 @@
 
   btnAppPlayPause.addEventListener('click', async () => {
     const src = String(appState?.sourceBadge || '');
-    const appPlayingYoutube =
-      !src || /youtube|list \(/i.test(src);
+    const appPlayingYoutube = !src || /youtube|list \(/i.test(src);
     if (
       !appState?.showcaseActive &&
       appPlayingYoutube &&
@@ -1438,42 +1058,7 @@
     }
   });
 
-  // AI 1-hour compilation tracklist extractor (`POST /ai-tracklist`)
-  btnYtAiTracklist.addEventListener('click', async () => {
-    if (!activeTab?.id || !lastYtRawMeta || btnYtAiTracklist.disabled) return;
-    btnYtAiTracklist.disabled = true;
-    btnYtAiTracklistLabel.textContent = 'Đang tách...';
-    ytTracklistError.style.display = 'none';
-    try {
-      const res = await fetch(`${BRIDGE_BASE}/ai-tracklist`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(lastYtRawMeta),
-      });
-      const data = await res.json();
-      if (!data?.ok || !Array.isArray(data.tracks) || data.tracks.length === 0) {
-        ytTracklistError.textContent =
-          data?.error || 'AI không tìm thấy danh sách bài hát trong mô tả video này.';
-        ytTracklistError.style.display = 'block';
-      } else {
-        await chrome.tabs.sendMessage(activeTab.id, {
-          type: 'FL_YT_APPLY_AI_TRACKLIST',
-          tracks: data.tracks,
-        });
-        lastRenderedYtTracklistKey = '';
-        await refreshYtTracklist();
-        setTimeout(() => void fetchAppState(), 350);
-      }
-    } catch {
-      ytTracklistError.textContent = 'Không kết nối được Float Lyric Desktop để gọi AI.';
-      ytTracklistError.style.display = 'block';
-    } finally {
-      btnYtAiTracklist.disabled = false;
-      btnYtAiTracklistLabel.textContent = 'AI tách list';
-    }
-  });
-
-  // Fix Song Title / Manual Search & AI Trigger
+  // Fix Song Title / Manual Search
   inpFixTitle.addEventListener('input', () => {
     userEditedFixFields = true;
   });
@@ -1498,189 +1083,12 @@
     userEditedFixFields = false;
     void sendAppControl({ action: 'clear_query_override' });
   });
-  btnAiIdentify.addEventListener('click', async () => {
-    if (btnAiIdentify.disabled) return;
-    aiIdentifyPending = true;
-    aiIdentifySent = false;
-    btnAiIdentify.disabled = true;
-    btnAiIdentifyLabel.textContent = 'Đang phân tích...';
-    if (aiIdentifyTimer !== null) clearTimeout(aiIdentifyTimer);
-    aiIdentifyTimer = setTimeout(() => {
-      aiIdentifyPending = false;
-      aiIdentifySent = false;
-      aiIdentifyTimer = null;
-      if (appState) renderAppState(appState);
-    }, 11000);
-    // Grab a fresh live video frame right now (especially useful on 1-hour mixes or after dark MV intros!)
-    let freshFrame = '';
-    if (
-      appState?.aiSendImages &&
-      activeTab?.id &&
-      activeTab?.url &&
-      /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url)
-    ) {
-      try {
-        const cap = await Promise.race([
-          chrome.tabs.sendMessage(activeTab.id, { type: 'FL_YT_CAPTURE_FRAME' }),
-          new Promise((resolve) => setTimeout(() => resolve(null), 300)),
-        ]);
-        if (cap?.ok && typeof cap.videoFrameJpeg === 'string') {
-          freshFrame = cap.videoFrameJpeg;
-        }
-      } catch {
-        // Ignore if content script not ready
-      }
-    }
-    const patch = { action: 'trigger_ai_identify' };
-    if (freshFrame) patch.videoFrameJpeg = freshFrame;
-    aiIdentifySent = true;
-    void sendAppControl(patch);
-  });
-
-  // Optional AI Settings panel (Preset + Model Dropdown + Live Model Loader)
-  selAiPreset.addEventListener('change', () => {
-    const key = selAiPreset.value;
-    const preset = AI_PRESETS[key] || AI_PRESETS.disabled;
-    if (key === 'custom') {
-      const curUrl = (inpAiBaseUrl.value || '').trim().toLowerCase();
-      const isPresetUrl = Object.values(AI_PRESETS).some(
-        (p) => p.baseUrl && curUrl === p.baseUrl.toLowerCase(),
-      );
-      if (isPresetUrl) {
-        inpAiBaseUrl.value = '';
-      }
-    } else if (preset.baseUrl) {
-      inpAiBaseUrl.value = preset.baseUrl;
-    }
-    inpAiApiKey.value = '';
-    updateAiPresetUi(key, presetMatchesSavedKey(key), '');
-  });
-
-  selAiModel.addEventListener('change', () => {
-    const isCustom = selAiModel.value === '__custom__';
-    inpAiModelCustom.classList.toggle('hidden', !isCustom);
-    if (isCustom) inpAiModelCustom.focus();
-  });
-
-  btnLoadAiModels.addEventListener('click', async () => {
-    const key = selAiPreset.value;
-    const preset = AI_PRESETS[key];
-    if (!preset || preset.provider === 'disabled' || btnLoadAiModels.disabled) return;
-    btnLoadAiModels.disabled = true;
-    if (btnLoadAiModelsLabel) btnLoadAiModelsLabel.textContent = '...';
-    aiModelsOk.style.display = 'none';
-    aiModelsErr.style.display = 'none';
-    try {
-      const baseUrl = preset.showUrl
-        ? (inpAiBaseUrl.value || '').trim() || preset.baseUrl
-        : preset.baseUrl;
-      const res = await fetch(`${BRIDGE_BASE}/ai-models`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: preset.provider,
-          apiKey: (inpAiApiKey.value || '').trim(),
-          baseUrl,
-        }),
-      });
-      const data = await res.json();
-      if (!data?.ok || !Array.isArray(data.models) || data.models.length === 0) {
-        aiModelsErr.textContent = data?.error || 'Không tìm thấy model khả dụng nào.';
-        aiModelsErr.style.display = 'block';
-      } else {
-        const curModel =
-          selAiModel.value === '__custom__' ? inpAiModelCustom.value.trim() : selAiModel.value;
-        populateAiModelSelect(key, curModel, data.models);
-        aiModelsOk.textContent = `✓ Đã tải ${data.models.length} model khả dụng!`;
-        aiModelsOk.style.display = 'block';
-      }
-    } catch {
-      aiModelsErr.textContent = 'Không kết nối được Float Lyric Desktop để tải model.';
-      aiModelsErr.style.display = 'block';
-    } finally {
-      btnLoadAiModels.disabled = false;
-      if (btnLoadAiModelsLabel) btnLoadAiModelsLabel.textContent = 'Tải';
-    }
-  });
-
-  btnSaveAiSettings.addEventListener('click', async () => {
-    const key = selAiPreset.value;
-    const preset = AI_PRESETS[key] || AI_PRESETS.disabled;
-    const chosenModel =
-      selAiModel.value === '__custom__'
-        ? (inpAiModelCustom.value || '').trim()
-        : (selAiModel.value || '').trim();
-    const baseUrl = preset.showUrl
-      ? (inpAiBaseUrl.value || '').trim() || preset.baseUrl
-      : preset.baseUrl;
-    const patch = {
-      aiProvider: preset.provider,
-      aiModel: chosenModel,
-      aiBaseUrl: baseUrl,
-      aiAutoVerify: chkAiAutoVerify.checked,
-      aiSendImages: chkAiSendImages.checked,
-    };
-    const typedKey = (inpAiApiKey.value || '').trim();
-    if (typedKey) {
-      patch.aiApiKey = typedKey;
-    } else if (key === 'ollama') {
-      patch.aiApiKey = '';
-    }
-    btnSaveAiSettings.disabled = true;
-    try {
-      const result = await sendAppControl(patch);
-      if (!result?.ok || !result.state) {
-        // Preserve the user's typed API key & show actual failure instead of a false green success!
-        aiModelsOk.style.display = 'none';
-        aiModelsErr.textContent =
-          result?.error || 'Lưu cài đặt AI thất bại — kiểm tra kết nối Float Lyric Desktop.';
-        aiModelsErr.style.display = 'block';
-        return;
-      }
-
-      const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
-      if (
-        preset.provider === 'open_ai_compatible' &&
-        normUrl(baseUrl) &&
-        normUrl(result.state.aiBaseUrl) !== normUrl(baseUrl)
-      ) {
-        aiModelsOk.style.display = 'none';
-        aiModelsErr.textContent =
-          'Endpoint URL không hợp lệ hoặc bị chặn bởi bộ lọc chống SSRF (chỉ chấp nhận HTTPS hoặc http://localhost cho Ollama).';
-        aiModelsErr.style.display = 'block';
-        return;
-      }
-      if (
-        preset.provider === 'gemini' &&
-        chosenModel &&
-        result.state.aiModel !== chosenModel
-      ) {
-        aiModelsOk.style.display = 'none';
-        aiModelsErr.textContent = 'Tên model Gemini không hợp lệ (chỉ chứa chữ, số, ".", "_" hoặc "-").';
-        aiModelsErr.style.display = 'block';
-        return;
-      }
-
-      inpAiApiKey.value = '';
-      const hasSaved = Boolean(result.state.aiHasApiKey);
-      aiKeyState.textContent = hasSaved ? 'Đã lưu key' : '';
-      aiModelsErr.style.display = 'none';
-      aiModelsOk.textContent =
-        key === 'disabled'
-          ? '✓ Đã tắt chế độ AI.'
-          : preset.needsKey && !hasSaved
-            ? '⚠️ Đã đổi hãng — hãy dán API key mới cho hãng này'
-            : `✓ Đã lưu: ${chosenModel || 'mặc định'}`;
-      aiModelsOk.style.display = 'block';
-      void refreshYtTracklist();
-    } finally {
-      btnSaveAiSettings.disabled = false;
-    }
-  });
 
   btnAppResyncCc.addEventListener('click', () => void sendAppControl({ action: 'resync_with_cc' }));
   btnAppRefetch.addEventListener('click', () => void sendAppControl({ action: 'refetch_lyrics' }));
-  btnAppClearOverride.addEventListener('click', () => void sendAppControl({ action: 'clear_override' }));
+  btnAppClearOverride.addEventListener('click', () =>
+    void sendAppControl({ action: 'clear_override' }),
+  );
 
   candidateList.addEventListener('click', (ev) => {
     const btn = ev.target.closest('.sync-line-item');
@@ -1766,8 +1174,6 @@
     [chkAppAutoCheckUpdates, 'autoCheckUpdates'],
     [chkAutoSyncCc, 'autoSyncWithCc'],
     [chkAutoSyncAudio, 'autoSyncWithAudio'],
-    [chkAiAutoVerify, 'aiAutoVerify'],
-    [chkAiSendImages, 'aiSendImages'],
     [chkProvAmll, 'enableAmll'],
     [chkProvLrclib, 'enableLrclib'],
     [chkProvQq, 'enableQqmusic'],
@@ -1792,31 +1198,17 @@
   btnAppClearCache.addEventListener('click', () => void sendAppControl({ action: 'clear_cache' }));
   btnAppOpenDir.addEventListener('click', () => void sendAppControl({ action: 'open_data_dir' }));
 
-  // Auto-Updater & Tester Feedback controls
+  // Update Check & Tester Feedback controls
   btnCheckUpdate.addEventListener('click', () => {
     btnCheckUpdate.disabled = true;
     btnCheckUpdateLabel.textContent = 'Đang kiểm tra...';
     void sendAppControl({ action: 'check_update' });
   });
 
-  btnInstallUpdate.addEventListener('click', () => {
-    btnInstallUpdate.disabled = true;
-    btnInstallUpdateLabel.textContent = 'Đang tải...';
-    void sendAppControl({ action: 'install_update' });
-  });
-
-  btnReloadExt.addEventListener('click', async () => {
-    pendingExtReloadTarget = '';
-    try {
-      await chrome.storage.local.remove(PENDING_EXT_RELOAD_KEY);
-    } catch {
-      // Ignore
-    }
-    chrome.runtime.reload();
-  });
-
   btnOpenRelease.addEventListener('click', () => {
-    void sendAppControl({ action: 'open_release_page' });
+    const raw = appState?.updateStatus?.releaseUrl || '';
+    const url = isAllowedReleaseUrl(raw) ? raw.trim() : RELEASE_URL_FALLBACK;
+    chrome.tabs.create({ url }).catch(() => {});
   });
 
   btnCopyFeedback.addEventListener('click', async () => {
@@ -1844,283 +1236,17 @@
   });
 
   // ================================================================
-  // Page 1: TTS Web Story Reader Logic (Preserved)
-  // ================================================================
-
-  function loadVoices(selectedVoiceName) {
-    chrome.tts.getVoices((voices) => {
-      void chrome.runtime.lastError;
-      const list = Array.isArray(voices) ? voices.slice() : [];
-
-      list.sort((a, b) => {
-        const score = (v) => {
-          const lang = (v.lang || '').toLowerCase();
-          const name = v.voiceName || '';
-          let s = 0;
-          if (lang.startsWith('vi')) s += 100;
-          else if (lang.startsWith('en')) s += 50;
-          if (/natural|neural|hoaimy|namminh/i.test(name)) s += 20;
-          return s;
-        };
-        return score(b) - score(a);
-      });
-
-      const hasVi = list.some((v) => (v.lang || '').toLowerCase().startsWith('vi'));
-      voiceWarn.style.display = hasVi ? 'none' : 'block';
-
-      voiceSelect.innerHTML = '';
-      const autoOpt = document.createElement('option');
-      autoOpt.value = '';
-      autoOpt.textContent = 'Tự động theo ngôn ngữ trang';
-      voiceSelect.appendChild(autoOpt);
-
-      for (const v of list) {
-        if (!v.voiceName) continue;
-        const opt = document.createElement('option');
-        opt.value = v.voiceName;
-        const langTag = v.lang ? ` (${v.lang})` : '';
-        opt.textContent = `${v.voiceName}${langTag}`;
-        voiceSelect.appendChild(opt);
-      }
-
-      if (selectedVoiceName) {
-        voiceSelect.value = selectedVoiceName;
-      }
-    });
-  }
-
-  function renderTtsState(st) {
-    currentTtsState = st;
-    if (!st) return;
-
-    const isActive = st.status === 'playing' || st.status === 'paused';
-    const sameTab = activeTab && st.tabId === activeTab.id;
-
-    tabReaderDot.classList.toggle('live', isActive);
-
-    if (st.status === 'playing' && sameTab) {
-      icReaderPlayUse.setAttribute('href', '#ic-pause');
-      btnPlayPauseLabel.textContent = 'Tạm dừng';
-    } else if (st.status === 'paused' && sameTab) {
-      icReaderPlayUse.setAttribute('href', '#ic-play');
-      btnPlayPauseLabel.textContent = 'Tiếp tục đọc';
-    } else {
-      icReaderPlayUse.setAttribute('href', '#ic-play');
-      btnPlayPauseLabel.textContent = 'Đọc trang này';
-    }
-
-    btnPrev.disabled = !isActive || st.currentIdx <= 0;
-    btnNext.disabled = !isActive || st.currentIdx + 1 >= st.total;
-    btnStop.disabled = !isActive && !activeTab?.id;
-
-    if (isActive) {
-      statusTitle.textContent = st.title || 'Đang đọc trang web';
-      statusSite.textContent =
-        st.status === 'playing'
-          ? `Đang đọc · ${st.hostname || 'Web'}`
-          : `Đang tạm dừng · ${st.hostname || 'Web'}`;
-      if (st.total > 0) {
-        statusProgress.textContent = `Câu ${st.currentIdx + 1}/${st.total}`;
-        statusProgress.classList.remove('hidden');
-      } else {
-        statusProgress.textContent = '';
-        statusProgress.classList.add('hidden');
-      }
-      btnNextChapter.disabled = !st.nextUrl && !activeTab;
-    } else {
-      statusTitle.textContent = activeTab?.title || 'Sẵn sàng đọc trang hiện tại';
-      try {
-        statusSite.textContent = activeTab?.url
-          ? new URL(activeTab.url).hostname
-          : 'Mở trang truyện hoặc báo';
-      } catch {
-        statusSite.textContent = 'Mở trang truyện hoặc báo';
-      }
-      statusProgress.textContent = '';
-      statusProgress.classList.add('hidden');
-      btnNextChapter.disabled = !activeTab?.id;
-    }
-
-    if (st.lastError) {
-      errorMsg.textContent = st.lastError;
-      errorMsg.style.display = 'block';
-    } else {
-      errorMsg.style.display = 'none';
-    }
-
-    rateRange.value = String(st.rate || 1.1);
-    rateLabel.textContent = `${Number(st.rate || 1.1).toFixed(1)}x`;
-    chkHighlightPage.checked = st.highlightPage !== false;
-    chkReadMode.checked = Boolean(st.readMode);
-    chkAutoNext.checked = Boolean(st.autoNext);
-    if (voiceSelect.options.length > 1) {
-      voiceSelect.value = st.voiceName || '';
-    }
-  }
-
-  async function requestOriginPermissionForActiveTab() {
-    if (!activeTab?.url) return true;
-    try {
-      const u = new URL(activeTab.url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-      const originPattern = `${u.origin}/*`;
-      const already = await chrome.permissions.contains({ origins: [originPattern] });
-      if (already) return true;
-      return await chrome.permissions.request({ origins: [originPattern] });
-    } catch {
-      return false;
-    }
-  }
-
-  function sendMsg(payload) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage(payload, (resp) => {
-        void chrome.runtime.lastError;
-        resolve(resp);
-      });
-    });
-  }
-
-  btnPlayPause.addEventListener('click', async () => {
-    if (!activeTab?.id) return;
-    const sameTab = currentTtsState && currentTtsState.tabId === activeTab.id;
-    if (currentTtsState?.status === 'playing' && sameTab) {
-      const r = await sendMsg({ type: 'FL_TTS_PAUSE' });
-      if (r?.state) renderTtsState(r.state);
-      return;
-    }
-    if (currentTtsState?.status === 'paused' && sameTab) {
-      const r = await sendMsg({ type: 'FL_TTS_RESUME' });
-      if (r?.state) renderTtsState(r.state);
-      return;
-    }
-    btnPlayPause.disabled = true;
-    btnPlayPauseLabel.textContent = 'Đang tách chữ...';
-    const r = await sendMsg({ type: 'FL_TTS_START_TAB', tabId: activeTab.id, fromSelection: false });
-    btnPlayPause.disabled = false;
-    if (r?.state) {
-      renderTtsState(r.state);
-    } else {
-      if (r?.error) {
-        errorMsg.textContent = r.error;
-        errorMsg.style.display = 'block';
-      }
-      if (currentTtsState) {
-        renderTtsState(currentTtsState);
-      } else {
-        icReaderPlayUse.setAttribute('href', '#ic-play');
-        btnPlayPauseLabel.textContent = 'Đọc trang này';
-      }
-    }
-  });
-
-  btnNextChapter.addEventListener('click', async () => {
-    if (!activeTab?.id || btnNextChapter.disabled) return;
-    btnNextChapter.disabled = true;
-    try {
-      await requestOriginPermissionForActiveTab();
-      const targetTabId =
-        currentTtsState && (currentTtsState.status === 'playing' || currentTtsState.status === 'paused')
-          ? currentTtsState.tabId
-          : activeTab.id;
-      const r = await sendMsg({ type: 'FL_TTS_NEXT_CHAPTER', tabId: targetTabId });
-      if (r && !r.ok && r.error) {
-        errorMsg.textContent = r.error;
-        errorMsg.style.display = 'block';
-      }
-    } finally {
-      btnNextChapter.disabled = false;
-    }
-  });
-
-  btnPrev.addEventListener('click', async () => {
-    const r = await sendMsg({ type: 'FL_TTS_PREV' });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  btnNext.addEventListener('click', async () => {
-    const r = await sendMsg({ type: 'FL_TTS_NEXT' });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  btnStop.addEventListener('click', async () => {
-    const r = await sendMsg({ type: 'FL_TTS_STOP', tabId: activeTab?.id ?? null });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  chkHighlightPage.addEventListener('change', async () => {
-    const r = await sendMsg({
-      type: 'FL_TTS_UPDATE_SETTINGS',
-      highlightPage: chkHighlightPage.checked,
-      tabId: activeTab?.id ?? null,
-    });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  voiceSelect.addEventListener('change', async () => {
-    const r = await sendMsg({ type: 'FL_TTS_UPDATE_SETTINGS', voiceName: voiceSelect.value });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  rateRange.addEventListener('input', () => {
-    rateLabel.textContent = `${Number(rateRange.value).toFixed(1)}x`;
-  });
-
-  rateRange.addEventListener('change', async () => {
-    const r = await sendMsg({ type: 'FL_TTS_UPDATE_SETTINGS', rate: Number(rateRange.value) });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  chkReadMode.addEventListener('change', async () => {
-    const r = await sendMsg({ type: 'FL_TTS_UPDATE_SETTINGS', readMode: chkReadMode.checked });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  chkAutoNext.addEventListener('change', async () => {
-    if (chkAutoNext.checked) {
-      const granted = await requestOriginPermissionForActiveTab();
-      if (!granted) {
-        chkAutoNext.checked = false;
-        errorMsg.textContent = 'Cần cấp quyền cho trang truyện này để tự đọc khi chuyển chương.';
-        errorMsg.style.display = 'block';
-        return;
-      }
-    }
-    const r = await sendMsg({ type: 'FL_TTS_UPDATE_SETTINGS', autoNext: chkAutoNext.checked });
-    if (r?.state) renderTtsState(r.state);
-  });
-
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg?.type === 'FL_TTS_STATE' && msg.state) {
-      renderTtsState(msg.state);
-    }
-  });
-
-  // ================================================================
-  // Init (Smart default tab selection)
+  // Init
   // ================================================================
 
   async function init() {
-    const savedReload = await chrome.storage.local
-      .get(PENDING_EXT_RELOAD_KEY)
-      .catch(() => ({}));
-    if (savedReload && typeof savedReload[PENDING_EXT_RELOAD_KEY] === 'string') {
-      pendingExtReloadTarget = savedReload[PENDING_EXT_RELOAD_KEY];
-    }
-
-    const [tabs, ttsResp, connected, savedPref] = await Promise.all([
+    const [tabs, connected, savedPref] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
-      sendMsg({ type: 'FL_TTS_GET_STATE' }),
       fetchAppState(),
       chrome.storage.local.get(PAGE_PREF_KEY).catch(() => ({})),
     ]);
 
     activeTab = tabs?.[0] || null;
-    const st = ttsResp?.state || null;
-    loadVoices(st?.voiceName || '');
-    renderTtsState(st);
-
-    const ttsBusy = st && (st.status === 'playing' || st.status === 'paused');
     const isMediaSite = Boolean(
       activeTab?.url && /^https:\/\/(www\.|music\.)?youtube\.com\//i.test(activeTab.url),
     );
@@ -2137,16 +1263,12 @@
       });
     }
 
-    if (ttsBusy) {
-      setPage('reader', false);
-    } else if (connected && isMediaSite) {
+    if (connected && isMediaSite) {
       setPage('music', false);
     } else if (savedPage === 'app' || VALID_PAGES.has(savedPage)) {
       setPage(normalizePage(savedPage), false);
-    } else if (connected) {
-      setPage('music', false);
     } else {
-      setPage('reader', false);
+      setPage('music', false);
     }
   }
 

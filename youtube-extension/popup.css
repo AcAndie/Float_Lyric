@@ -142,10 +142,10 @@ body {
   box-shadow: 0 0 7px var(--app-accent);
 }
 
-/* 4-Tab Segmented Navigation */
+/* 3-Tab Segmented Navigation */
 .nav-tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 3px;
   background: var(--card-inset);
   border: 1px solid var(--border);
@@ -390,29 +390,6 @@ body {
   background: var(--warn-soft);
   border-color: rgba(251, 191, 36, 0.32);
   color: #fde68a;
-}
-
-.ai-plan-box {
-  margin-top: 6px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: rgba(56, 189, 248, 0.07);
-  border: 1px solid rgba(125, 211, 252, 0.18);
-  font-size: 10.7px;
-  color: var(--text-2);
-  line-height: 1.4;
-  display: none;
-}
-.ai-plan-row {
-  margin-bottom: 2px;
-  word-break: break-word;
-}
-.ai-plan-row:last-child {
-  margin-bottom: 0;
-}
-.ai-plan-lbl {
-  color: #7dd3fc;
-  font-weight: 600;
 }
 
 .app-hint {
@@ -752,8 +729,7 @@ details.acc-item[open] > summary .acc-chevron {
   color: var(--app-accent);
 }
 
-.text-input,
-select {
+.text-input {
   width: 100%;
   background: var(--card-inset);
   color: var(--text);
@@ -768,29 +744,9 @@ select {
 .text-input::placeholder {
   color: #5b6b84;
 }
-.text-input:focus,
-select:focus {
+.text-input:focus {
   border-color: color-mix(in srgb, var(--app-accent) 60%, #38bdf8);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-accent) 14%, transparent);
-}
-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 28px;
-  cursor: pointer;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 9px center;
-}
-
-.inline-select-row {
-  display: flex;
-  gap: 5px;
-  align-items: center;
-}
-.inline-select-row select {
-  flex: 1;
-  min-width: 0;
 }
 
 /* Custom Range Slider */
@@ -1146,42 +1102,12 @@ input[type="range"]:focus-visible::-webkit-slider-thumb {
 }
 
 /* ==================== MESSAGES & CALLOUTS ==================== */
-.error-msg {
-  margin-top: 6px;
-  padding: 5px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  border: 1px solid rgba(251, 113, 133, 0.28);
-  font-size: 11.2px;
-  color: #fecdd3;
-  line-height: 1.38;
-  display: none;
-}
 .ok-msg {
   margin-top: 6px;
   font-size: 11px;
   color: var(--ok);
   line-height: 1.38;
   display: none;
-}
-.voice-warn {
-  margin-top: 6px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--warn-soft);
-  border: 1px solid rgba(251, 191, 36, 0.25);
-  font-size: 10.8px;
-  color: #fde68a;
-  line-height: 1.4;
-  display: none;
-}
-
-/* ==================== READER TRANSPORT ==================== */
-.reader-transport {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  gap: 5px;
-  margin-top: 6px;
 }
 
 /* ==================== OFFLINE CARD ==================== */

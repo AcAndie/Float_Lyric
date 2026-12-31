@@ -5,7 +5,7 @@
 (function () {
   'use strict';
 
-  // Always tear down any prior MAIN-world instance so extension reloads & 1-click updates
+  // Always tear down any prior MAIN-world instance so extension reloads
   // hot-upgrade injected.js seamlessly in already-open YouTube tabs without F5!
   if (typeof window.__flYtMainCleanup === 'function') {
     try {
@@ -547,19 +547,6 @@
     const musicAttributions = extractMusicAttributions(videoId);
     const musicAttribution =
       musicAttributions.length === 1 ? musicAttributions[0] : null;
-    let thumbnailUrl = '';
-    const thumbs = vd.thumbnail?.thumbnails;
-    if (Array.isArray(thumbs) && thumbs.length > 0) {
-      const sorted = thumbs
-        .filter((t) => t && typeof t.url === 'string' && t.url.startsWith('https://'))
-        .slice()
-        .sort((a, b) => (Number(a.width) || 0) - (Number(b.width) || 0));
-      const ideal = sorted.filter((t) => (Number(t.width) || 0) <= 1280).pop();
-      thumbnailUrl = (ideal || sorted[sorted.length - 1])?.url || '';
-    }
-    if (!thumbnailUrl && /^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-      thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-    }
 
     window.postMessage(
       {
@@ -575,7 +562,6 @@
         chapters,
         musicAttribution,
         musicAttributions,
-        thumbnailUrl,
       },
       location.origin,
     );
@@ -632,7 +618,7 @@
     const manual = tracks.filter((t) => t.kind !== 'asr');
     const asr = tracks.filter((t) => t.kind === 'asr');
 
-    // 1. Explicit language requested by AI / desktop app (e.g. "fr" for a French song)
+    // 1. Explicit language requested by desktop app (e.g. "fr" for a French song)
     if (preferredLang) {
       const exactManual = manual.find((t) => langMatchesPrefix(t.languageCode, preferredLang));
       if (exactManual) return exactManual;
@@ -828,7 +814,7 @@
   }
   window.addEventListener('message', onContentMessage);
 
-  // Allow seamless MAIN-world hot-upgrade on extension reload/1-click update without F5!
+  // Allow seamless MAIN-world hot-upgrade on extension reload without F5!
   // Only restore window.fetch/XHR when still pointing at our exact wrapper so third-party hooks are never clobbered.
   window.__flYtMainCleanup = () => {
     instanceActive = false;
