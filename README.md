@@ -1,6 +1,6 @@
 # Float Lyric — Native Windows Floating Lyrics Overlay (Rust + Direct2D)
 
-> **~2.55 MB single `.exe`** · **~20–35 MB RAM (WARP low-RAM mode)** · **0% CPU when paused** · **Zero Electron / Zero WebView2 / Zero .NET Runtime**
+> **~2.23 MB single `.exe`** · **~20–35 MB RAM (WARP low-RAM mode)** · **0% CPU when paused** · **Zero Electron / Zero WebView2 / Zero .NET Runtime**
 
 Ứng dụng hiển thị lời bài hát & phụ đề nổi theo thời gian thực ở một góc màn hình Windows, viết thuần **Rust + Direct2D / DirectWrite / DirectComposition + Windows SMTC**, tối ưu đặc biệt cho cả máy yếu CPU/iGPU lẫn màn hình tần số quét cao 60/120/144/165Hz.
 
@@ -25,7 +25,7 @@
 - **Đồng bộ nhạc toàn Windows + Tự căn nhịp Âm thanh DSP (0% AI) + YouTube CC + Remix Sync**:
   - **Windows SMTC (Event-driven)**: Tự động bắt mọi trình phát nhạc (Spotify, Apple Music, YouTube trên Chrome/Edge/Brave/Opera/Vivaldi, Zing MP3, SoundCloud, VLC, PotPlayer, foobar2000...), hỗ trợ `playbackRate`, ghim / bỏ qua từng ứng dụng.
   - **Động cơ Đồng bộ Âm thanh Thuần DSP (Zero-AI, WASAPI Process Loopback)**:
-    - Tự động thu âm thanh riêng biệt từ chính trình phát nhạc (không dùng micro, không gửi dữ liệu ra ngoài), lọc giọng hát bằng FFT + 3-bin Log SuperFlux để tự khóa lệch intro MV (tới ±30s), giữ nhịp khi gặp DJ drop / nhạc dạo, và **tự học timestamp từng từ + lan truyền trực tiếp sang các câu điệp khúc lặp lại** cho file LRC cấp câu (lưu cache cục bộ `%APPDATA%\FloatLyric\dsp_word_cache\` để các lần nghe sau tốn 0% CPU). Có thể bật/tắt nhanh trong menu khay hệ thống hoặc Popup Extension.
+    - Tự động thu âm thanh riêng biệt từ chính trình phát nhạc (không dùng micro, không gửi dữ liệu ra ngoài), lọc giọng hát bằng FFT + 3-bin Log SuperFlux để tự khóa lệch intro MV (tới ±30s), giữ nhịp khi gặp DJ drop / nhạc dạo, và **tự học timestamp từng từ + lan truyền trực tiếp sang các câu điệp khúc lặp lại** cho file LRC cấp câu (lưu cache cục bộ `%APPDATA%\FloatLyric\dsp_word_cache\` để các lần nghe sau tốn 0% CPU). Có thể bật/tắt nhanh trong Popup Extension.
   - **Động cơ Tự căn nhịp YouTube CC & Đồng thuận đa nguồn (`Auto-Sync`)**:
     - Dùng phụ đề YouTube CC / Auto-ASR làm mốc căn nhịp tự động: ước lượng độ lệch intro MV, tốc độ tuyến tính (RANSAC tempo warp cho Speed Up / Slowed), tự tách đoạn thoại dài giữa MV (piecewise unit-rate), forced-alignment cho lời thuần (`Plain`), và đồng thuận chéo giữa nhiều nguồn lời.
     - Cho phép chuyển nhanh 1-click giữa tối đa **5 ứng viên nguồn lời** ngay trên popup Extension khi một nguồn không khớp ý muốn.
@@ -34,49 +34,37 @@
     - Tự ước lượng tốc độ lời (`lyric_rate`) cho **Speed Up / Slowed / Nightcore** (`0.55–1.85x`), mở rộng bù trễ **±60 giây**.
     - **Tap-to-Sync (`Ctrl+Alt+T`) & Neo câu theo đoạn**: Bấm đúng lúc ca sĩ vào hát hoặc bấm trực tiếp câu đang hát trên popup để vượt qua DJ drop / cắt verse / lặp điệp khúc, tự giải tốc độ 2 điểm, và **lưu thành file `.lrc` cố định** (tách riêng theo `video_id` trên YouTube để không tràn sang Spotify).
 
-- **Chrome / Edge Companion Extension (`youtube-extension/`) — Giao diện 4 Tab**:
-  - **4 Tab trực quan (`Nhạc` · `Giao diện` · `Đọc trang` · `Cài đặt`)** kết nối qua cầu nối cục bộ `127.0.0.1:18973` đã gia cố bảo mật (chặn DNS Rebinding qua kiểm tra `Host`, từ chối `Transfer-Encoding`/header trùng lặp/UTF-8 hỏng, kiểm tra chặt `Origin` extension kết hợp ghim Origin theo phiên cho `/diagnostics`, `/ai-*` và mọi thao tác ghi/xóa file trên `/control` — tương thích hoàn toàn với `Load unpacked`):
+- **Chrome / Edge Companion Extension (`youtube-extension/`) — Giao diện 3 Tab**:
+  - **3 Tab trực quan (`Nhạc` · `Giao diện` · `Cài đặt`)** kết nối qua cầu nối cục bộ `127.0.0.1:18973` đã gia cố bảo mật (chặn DNS Rebinding qua kiểm tra `Host`, từ chối `Transfer-Encoding`/header trùng lặp/UTF-8 hỏng, kiểm tra chặt `Origin` extension kết hợp ghim Origin theo phiên cho `/diagnostics` và mọi thao tác ghi/xóa file trên `/control` — tương thích hoàn toàn với `Load unpacked`):
     - **Bắt YouTube & YouTube Music CC từng từ (`tOffsetMs`)**, bỏ qua quảng cáo (kể cả bumper <5s & quảng cáo Shorts `ytd-ad-slot-renderer`), hỗ trợ YouTube Shorts (`#shorts-player`), và **tự động kết nối / nâng cấp nóng trên tab YouTube đã mở sẵn** không cần F5.
     - **Tự đọc List nhạc mô tả / Chapters / Content ID**: Với video Nonstop / Vinahouse / Lofi Mix / Full Album có mốc giờ (kể cả định dạng khoảng `00:00 - 03:45` và phút 3 chữ số `102:15`), extension tự đổi bài, tính vị trí tương đối và tìm lời cho từng bài (hoặc bấm chọn 1-click để tua video & nạp lời).
     - **Chỉnh App trực tiếp**: Bù trễ `±60s`, tốc độ Remix `0.55–1.85x`, neo câu, chọn ứng viên lời, chọn màu tự do (`#RRGGBB`), đổi chế độ, cỡ chữ, độ mờ nền, bật/tắt nguồn lời, chạy thử và xuất báo lỗi nhanh (hỗ trợ đầy đủ bàn phím `:focus-visible` & ARIA tabs).
-    - *(Bonus)* **Read Mode & Đọc Truyện/Báo TTS (`Alt+Shift+R`)**: Trích xuất chương sạch (hỗ trợ cả dấu câu CJK `。！？；`) trong Shadow DOM đóng (`mode: 'closed'`, `role="dialog"`), lưu bền tới 5.000 câu qua `chrome.storage.session` (không mất phiên khi MV3 Service Worker ngủ) và đồng bộ đọc nền `chrome.tts` lên góc màn hình.
 
 - **Hệ thống Nguồn lời Đa tầng (Progressive Race) & Thứ tự Ưu tiên**:
   - **Ưu tiên 0 (Gán tay cố định)**: Kéo thả trực tiếp file **`.lrc` / `.ttml` / `.yrc` / `.krc` / `.txt`** (giới hạn an toàn 2 MB, đọc trực tiếp chống TOCTOU) vào khung lời — lưu cố định tại `%APPDATA%\FloatLyric\overrides` (tách riêng theo `video_id` trên YouTube).
   - **Với bài hát thông thường**:
     1. **Cache ổ đĩa thông minh**: Phân biệt thời lượng bài, tập nguồn đang bật (và `video_id` cho video dài/mơ hồ), không lưu cache âm tính khi gặp lỗi tạm thời HTTP 429/403/5xx; tự dọn rác nền lúc khởi động và định kỳ mỗi 6 giờ (`lrc_cache` 90 ngày / tối đa 800 tệp, `resolve_cache` 30 ngày / tối đa 600 tệp).
-    2. **Chuẩn hóa Metadata & Catalog**: Kết hợp Content ID + iTunes / Deezer (+ tùy chọn AI nhận diện bài hát) để gỡ nhiễu tiêu đề YouTube / Vietsub / CJK trước khi tìm lời.
+    2. **Chuẩn hóa Metadata & Catalog**: Kết hợp Content ID + iTunes / Deezer để gỡ nhiễu tiêu đề YouTube / Vietsub / CJK trước khi tìm lời.
     3. **Progressive Race đa tầng + Đồng thuận đa nguồn**:
        - **AMLL TTML DB (CC0)** — **Word-level từng chữ** (quét streaming từ đĩa ~0 MB RAM, tự nạp nền lúc khởi động, tìm tiếng Việt không dấu & lọc `xml:lang`).
        - **LRCLIB** — Kho cộng đồng (Exact & Smart Search song song 2 chiều, LRC theo dòng / plain).
        - **NetEase Cloud Music** — **YRC từng chữ** + bản dịch `tlyric` / phiên âm `romalrc`.
        - **Kugou Music** — **KRC từng chữ** (giải mã XOR+zlib) + bản dịch / phiên âm `[language:]`.
        - **QQ Music** — **LRC theo dòng + bản dịch**.
-    4. **YouTube CC (Mốc căn nhịp ngầm & Dự phòng cuối)**: Với bài hát, YouTube CC được giữ ngầm để tự căn nhịp & chấm điểm ứng viên, và chỉ hiển thị trực tiếp khi không tìm thấy lời online phù hợp. *(Với video nói chuyện / podcast không phải nhạc hoặc chế độ Đọc trang TTS, YouTube CC / TTS được hiển thị ngay ở Tầng 1.)*
+    4. **YouTube CC (Mốc căn nhịp ngầm & Dự phòng cuối)**: Với bài hát, YouTube CC được giữ ngầm để tự căn nhịp & chấm điểm ứng viên, và chỉ hiển thị trực tiếp khi không tìm thấy lời online phù hợp. *(Với video nói chuyện / podcast không phải nhạc, YouTube CC được hiển thị ngay ở Tầng 1.)*
 
-- **Trải nghiệm Overlay, Chạy thử & Hỗ trợ**:
+- **Trải nghiệm Overlay, Tray Menu gọn nhẹ & Hỗ trợ**:
   - Khóa xuyên chuột & ẩn 100% khung viền (`Ctrl+Alt+L`), tự làm mờ nhẹ khi rê chuột qua để dễ bấm nội dung phía sau.
+  - Tray Menu chuột phải gọn nhẹ chỉ giữ thao tác nhanh thường dùng (khóa/ẩn, phát/dừng, chạy thử, 3 chế độ hiển thị, 4 góc ghim, bù trễ nhanh, Tap-Sync, chọn/chặn nguồn nhạc SMTC) — toàn bộ tùy chỉnh chi tiết nằm gọn trong Popup Extension.
   - Chặn tràn màn hình & hít góc từ tính đa màn hình (co giãn theo DPI), tự ẩn hoàn toàn cửa sổ khi Fullscreen trên đúng màn hình chứa overlay (Game Exclusive D3D lẫn Borderless / xem phim toàn màn hình, phân biệt chuẩn với cửa sổ maximize khi bật Auto-Hide Taskbar), ẩn khỏi OBS/Zoom/Meet (`SetWindowDisplayAffinity`), khởi động cùng Windows.
-  - **Chế độ Chạy thử (Showcase)** cho phép xem thử hiệu ứng ngay cả khi chưa phát nhạc; nút **Copy báo lỗi** trong tab `Cài đặt` gom nhanh trạng thái đồng bộ & log gần nhất đã tự động che thông tin nhạy cảm (URL credentials, query token, Bearer, API key).
+  - **Chế độ Chạy thử (Showcase)** cho phép xem thử hiệu ứng ngay cả khi chưa phát nhạc; nút **Copy báo lỗi** trong tab `Cài đặt` gom nhanh trạng thái đồng bộ & log gần nhất đã tự động che thông tin nhạy cảm (URL credentials, query token, Bearer).
 
 ---
 
-## Tính năng Nâng cao & Minh bạch Quyền riêng tư
+## Kiểm tra Cập nhật & Minh bạch Quyền riêng tư
 
-### 1. AI Nhận diện Bài hát & Vision OCR *(Tùy chọn — Tắt mặc định)*
-- Hỗ trợ 7 preset: **Google Gemini**, **Groq**, **OpenAI**, **DeepSeek**, **OpenRouter**, **Ollama (chạy cục bộ không cần key)** và **Custom OpenAI-compatible**; hỗ trợ nhận diện tên bài hát chuẩn từ tiêu đề khó / video mix dài và bóc tracklist.
-- **Bảo mật & Quyền riêng tư**:
-  - Tính năng AI **tắt hoàn toàn theo mặc định** (`Disabled`); không gửi bất kỳ dữ liệu nào tới nhà cung cấp AI cho tới khi bạn chủ động cấu hình.
-  - API key được **mã hóa cục bộ bằng Windows DPAPI** (`CryptProtectData`, gắn với tài khoản Windows hiện tại) trước khi lưu vào `%APPDATA%\FloatLyric\native_config.json` — không lưu dạng văn bản thuần.
-  - **Vision OCR (gửi ảnh bìa & chụp khung hình `<video>`) tắt mặc định (opt-in)**: Extension **không** chụp khung hình video YouTube trừ khi bạn bật cả AI lẫn tùy chọn *"Gửi ảnh bìa & khung hình video"* trong tab `Cài đặt`.
-  - Endpoint AI tùy chỉnh chỉ chấp nhận `https://` với máy chủ từ xa (hoặc `http://localhost` / `127.0.0.1` / `[::1]` cho Ollama), chặn địa chỉ mạng nội bộ / link-local để chống SSRF.
-
-### 2. Tự cập nhật 1-click từ GitHub Releases *(Có thể tắt)*
-- Mặc định sau khi mở app 4 giây, ứng dụng gửi 1 yêu cầu nhẹ tới `https://api.github.com/repos/AcAndie/Float_Lyric/releases/latest` để báo khi có phiên bản mới. Bạn có thể **tắt hoàn toàn** kiểm tra tự động trong tab `Cài đặt` → *"Tự kiểm tra cập nhật khi mở app"* (khi tắt sẽ chỉ kiểm tra khi bạn bấm nút thủ công).
-- Quá trình tải & cài đặt 1-click:
-  - Chỉ cho phép tải & chuyển hướng trong allowlist tên miền GitHub chính chủ.
-  - **Bắt buộc** xác thực **SHA-256** theo tệp `SHA256SUMS.txt` của bản phát hành (từ chối cài đặt nếu thiếu manifest hoặc sai mã băm), kiểm tra CRC-32, chống Zip-Slip / trùng tên file không phân biệt chữ hoa-thường NTFS và giới hạn chống ZIP bomb (tối đa 128 mục / 32 MB).
-  - Cập nhật đồng bộ cả `float-lyric.exe` lẫn thư mục `youtube-extension/` kèm cơ chế rollback an toàn nếu ghi tệp lỗi, và gắn cờ `--extension-updated` để Popup tự hiện nút *"Nạp lại Extension"*.
+- **Không thu thập dữ liệu / Không cần API key AI**: Ứng dụng chỉ kết nối trực tiếp tới các nguồn lời công khai bạn bật (AMLL, LRCLIB, NetEase, Kugou, QQ Music) và catalog iTunes / Deezer để chuẩn hóa tên bài hát.
+- **Kiểm tra phiên bản nhẹ từ GitHub Releases *(Có thể tắt)***: Mặc định sau khi mở app 4 giây, ứng dụng gửi 1 yêu cầu nhẹ tới `https://api.github.com/repos/AcAndie/Float_Lyric/releases/latest` để báo khi có phiên bản mới (không tự tải hay ghi đè tệp thực thi). Bạn có thể **tắt hoàn toàn** kiểm tra tự động trong tab `Cài đặt` → *"Tự kiểm tra cập nhật khi mở app"*, hoặc bấm *"Mở trang tải (GitHub)"* để tải thủ công kèm kiểm tra `SHA256SUMS.txt`.
 
 ---
 
@@ -88,7 +76,6 @@
 | `Ctrl + Alt + H` | Hiện / Ẩn khung lời nhạc |
 | `Ctrl + Alt + [` / `]` | Lùi / Sớm lời ±0.10s |
 | `Ctrl + Alt + T` | Tap-to-Sync (Neo câu đầu / Neo nhịp Remix ngay tại giây hiện tại) |
-| `Alt + Shift + R` *(Extension)* | Đọc / Tạm dừng đọc trang web hiện tại (TTS) |
 
 ---
 
@@ -108,13 +95,13 @@
 Yêu cầu: Rust toolchain (`stable-x86_64-pc-windows-msvc`) và Visual Studio Build Tools (C++).
 
 ```powershell
-# Chạy toàn bộ unit test (184 tests)
+# Chạy toàn bộ unit test (167 tests)
 cargo test --manifest-path native/Cargo.toml
 
 # Kiểm tra Clippy nghiêm ngặt (khớp CI)
 cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings
 
-# Build bản release gọn nhẹ (~2.55 MB, LTO + strip)
+# Build bản release gọn nhẹ (~2.23 MB, LTO + strip)
 cargo build --release --manifest-path native/Cargo.toml
 
 # Hoặc build + đóng gói ZIP + SHA256SUMS.txt sẵn sàng phát hành

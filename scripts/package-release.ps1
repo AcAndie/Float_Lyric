@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Packages Float Lyric (float-lyric.exe + youtube-extension/ + quick tester guide)
-    into dist/FloatLyric-v<version>-win64.zip compatible with the built-in 1-click Self-Updater.
+    into dist/FloatLyric-v<version>-win64.zip along with SHA256SUMS.txt.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1
     powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1 -SkipBuild
@@ -75,12 +75,10 @@ $Guide = @"
      2) Bat "Developer mode" (Che do nha phat trien) o goc tren phai
      3) Bam "Load unpacked" -> chon thu muc "youtube-extension" trong thu muc nay.
 
-2. CAP NHAT KHI CO BAN MOI (1-CLICK):
-   - Moi khi co ban moi tren GitHub, App se tu bao tren Popup Extension.
-   - Bam nut "Cap nhat 1-click" -> App tu tai, xac thuc ma SHA-256 (SHA256SUMS.txt),
-     cap nhat ca file .exe lan thu muc youtube-extension va tu khoi dong lai!
-   - Sau khi App mo lai, bam them nut "Nap lai Extension" ngay tren Popup
-     la xong (khong can vao chrome://extensions, khong mat cai dat!).
+2. CAP NHAT KHI CO BAN MOI:
+   - Moi khi co ban moi tren GitHub, App se thong bao tren Popup Extension va Tray Menu.
+   - Bam nut "Mo trang tai (GitHub)" de mo trang Releases, tai file ZIP moi va giai nen de len thu muc cu.
+   - Neu Extension co thay doi, bam nut Reload trong chrome://extensions.
 
 3. GUI GOP Y / BAO BAI SAI LOI HOAC LECH GIO:
    - Mo Popup Extension -> tab "Cai dat" -> cuon xuong muc "Cap nhat & Gop y"
@@ -91,7 +89,6 @@ Phim tat nhanh:
   Ctrl + Alt + H : An / Hien khung loi nhac
   Ctrl + Alt + [ / ] : Lui / Som loi +/-0.10s
   Ctrl + Alt + T : Tap-to-Sync (Neo cau dau / Remix)
-  Alt + Shift + R : Doc / Tam dung doc trang web (Extension)
 "@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "HUONG-DAN-CAI-DAT.txt"), $Guide, [System.Text.UTF8Encoding]::new($false))
 
@@ -123,7 +120,7 @@ try {
 
 Remove-Item -Recurse -Force $StageDir
 
-# 5. Generate SHA256SUMS.txt for updater integrity verification
+# 5. Generate SHA256SUMS.txt for manual download verification
 $ShaPath = Join-Path $DistDir "SHA256SUMS.txt"
 $zipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $exeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -132,4 +129,4 @@ $shaContent = "$zipHash  FloatLyric-v$Version-win64.zip`n$exeHash  float-lyric.e
 
 $SizeMb = [Math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 Write-Host "==> Created $ZipPath ($SizeMb MB) + $ShaPath" -ForegroundColor Green
-Write-Host "    Upload zip, exe & SHA256SUMS.txt to GitHub Releases (tag v$Version) for verified 1-click auto-update!" -ForegroundColor Yellow
+Write-Host "    Upload zip, exe & SHA256SUMS.txt to GitHub Releases (tag v$Version)!" -ForegroundColor Yellow
