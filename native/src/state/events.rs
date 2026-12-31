@@ -235,10 +235,7 @@ impl AppState {
             self.resolved_artist = outcome.resolved_artist;
             self.resolved_source = outcome.resolved_source;
             self.resolved_providers = outcome.resolved_providers;
-            self.resolved_keywords = outcome.resolved_keywords;
             self.resolved_iso_lang = outcome.resolved_iso_lang;
-            self.ai_reason = outcome.ai_reason;
-            self.ai_ocr_text = outcome.ai_ocr_text;
 
             if !self.resolved_iso_lang.is_empty() && !self.last_ext_video_id.is_empty() {
                 self.set_preferred_cc_lang(&self.last_ext_video_id, &self.resolved_iso_lang);
@@ -345,7 +342,7 @@ impl AppState {
                 self.matched_title.clear();
                 self.matched_artist.clear();
                 if !self.maybe_activate_user_cc_fallback() && !self.ext_has_captions {
-                    self.status_hint = self.not_found_status_hint(outcome.is_non_music);
+                    self.status_hint = self.not_found_status_hint();
                 }
             }
             self.ensure_pacer();
@@ -442,20 +439,10 @@ impl AppState {
                 }
             }
 
-            // Honor Vision OCR opt-in strictly on `/update` packets too (never store or re-trigger on video frames when OFF)
-            let mut pkt = pkt;
-            if !self.cfg.ai_send_images {
-                pkt.video_frame_jpeg = None;
-            }
-
             let video_changed = !pkt.video_id.is_empty() && pkt.video_id != self.last_ext_video_id;
             self.browser_bg_protected = false;
             self.browser_bg_protected_sig.clear();
             self.browser_bg_protected_title.clear();
-            let lookup_in_debounce = self.lookup_in_flight
-                && self
-                    .lookup_started_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(720));
             // Always run identity check even if the stale previous title had a manual `.lrc` override!
             let meta_upgrade = if !video_changed {
                 let up = classify_ext_meta_upgrade(
@@ -464,7 +451,6 @@ impl AppState {
                     &pkt,
                     self.has_online_lyrics,
                     &self.resolved_source,
-                    lookup_in_debounce,
                 );
                 if self.has_manual_override && up != ExtMetaUpgrade::IdentityChanged {
                     ExtMetaUpgrade::None
@@ -523,7 +509,6 @@ impl AppState {
                 let ov_key = self.current_query_override_key();
                 let ctx = TrackContext {
                     video_id: pkt.video_id.clone(),
-                    source_site: pkt.source_site.clone().unwrap_or_default(),
                     title: pkt.title.clone(),
                     artist: pkt.artist.clone(),
                     album: String::new(),
@@ -533,33 +518,8 @@ impl AppState {
                     keywords: pkt.keywords.clone(),
                     music_attribution: pkt.music_attribution.clone(),
                     music_attributions: pkt.music_attributions.clone(),
-                    chapters: pkt
-                        .chapters
-                        .iter()
-                        .map(|c| (c.start_sec, c.raw_text.clone()))
-                        .collect(),
-                    local_tracklist: pkt
-                        .local_tracklist
-                        .iter()
-                        .map(|t| (t.start_sec, t.label.clone()))
-                        .collect(),
                     video_category: pkt.video_category.clone(),
                     manual_override: self.cfg.get_track_query_override(&ov_key),
-                    preferred_language: pkt
-                        .preferred_language
-                        .as_deref()
-                        .map(ScriptLang::from_iso_code)
-                        .filter(|&l| l != ScriptLang::MixedOrUnknown),
-                    preferred_iso_lang: pkt.preferred_language.clone(),
-                    preferred_providers: pkt
-                        .preferred_providers
-                        .iter()
-                        .filter_map(|p| ProviderId::from_str_loose(p))
-                        .collect(),
-                    search_keywords: pkt.search_keywords.clone(),
-                    thumbnail_url: pkt.thumbnail_url.clone(),
-                    video_frame_jpeg: pkt.video_frame_jpeg.clone(),
-                    caption_excerpt: Vec::new(),
                 };
                 self.current_track_ctx = ctx.clone();
 
@@ -576,7 +536,7 @@ impl AppState {
                     && (self.has_manual_override || !will_use_cc_immediately)
                     && !pkt.title.is_empty()
                 {
-                    self.trigger_async_lyrics_lookup(ctx, false, false);
+                    self.trigger_async_lyrics_lookup(ctx, false);
                 }
             } else {
                 if pkt.duration > 5.0 {
@@ -634,54 +594,8 @@ impl AppState {
                 if !pkt.music_attributions.is_empty() {
                     self.current_track_ctx.music_attributions = pkt.music_attributions.clone();
                 }
-                if !pkt.chapters.is_empty() {
-                    self.current_track_ctx.chapters = pkt
-                        .chapters
-                        .iter()
-                        .map(|c| (c.start_sec, c.raw_text.clone()))
-                        .collect();
-                }
-                if !pkt.local_tracklist.is_empty() {
-                    self.current_track_ctx.local_tracklist = pkt
-                        .local_tracklist
-                        .iter()
-                        .map(|t| (t.start_sec, t.label.clone()))
-                        .collect();
-                }
                 if pkt.video_category.is_some() {
                     self.current_track_ctx.video_category = pkt.video_category.clone();
-                }
-                if pkt.thumbnail_url.as_ref().is_some_and(|u| !u.trim().is_empty()) {
-                    self.current_track_ctx.thumbnail_url = pkt.thumbnail_url.clone();
-                }
-                if pkt
-                    .video_frame_jpeg
-                    .as_ref()
-                    .is_some_and(|f| !f.trim().is_empty())
-                {
-                    self.current_track_ctx.video_frame_jpeg = pkt.video_frame_jpeg.clone();
-                }
-                if pkt
-                    .preferred_language
-                    .as_ref()
-                    .is_some_and(|l| !l.trim().is_empty())
-                {
-                    self.current_track_ctx.preferred_iso_lang = pkt.preferred_language.clone();
-                    self.current_track_ctx.preferred_language = pkt
-                        .preferred_language
-                        .as_deref()
-                        .map(ScriptLang::from_iso_code)
-                        .filter(|&l| l != ScriptLang::MixedOrUnknown);
-                }
-                if !pkt.preferred_providers.is_empty() {
-                    self.current_track_ctx.preferred_providers = pkt
-                        .preferred_providers
-                        .iter()
-                        .filter_map(|p| ProviderId::from_str_loose(p))
-                        .collect();
-                }
-                if !pkt.search_keywords.is_empty() {
-                    self.current_track_ctx.search_keywords = pkt.search_keywords.clone();
                 }
                 if pkt.duration > 5.0 {
                     self.current_track_ctx.duration = pkt.duration;
@@ -705,15 +619,7 @@ impl AppState {
                         self.current_offset_ms = self.current_time_map.offset_ms;
                     }
                     let ctx = self.current_track_ctx.clone();
-                    // When upgrading during debounce with frame/meta already present, use a short 220ms wait
-                    // so we fire a single AI call with the complete bundle; otherwise run immediately!
-                    let up_debounce = if lookup_in_debounce { 220 } else { 0 };
-                    self.trigger_async_lyrics_lookup_with_debounce(
-                        ctx,
-                        !lookup_in_debounce,
-                        false,
-                        up_debounce,
-                    );
+                    self.trigger_async_lyrics_lookup(ctx, true);
                 }
             }
 
@@ -837,7 +743,7 @@ impl AppState {
                             .source_site
                             .clone()
                             .unwrap_or_else(|| "YouTube".to_string());
-                        self.status_hint = self.not_found_status_hint(false);
+                        self.status_hint = self.not_found_status_hint();
                     }
                 }
             }

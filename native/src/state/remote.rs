@@ -274,21 +274,12 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             resolved_artist: self.resolved_artist.clone(),
             resolved_source: self.resolved_source.clone(),
             resolved_providers: self.resolved_providers.clone(),
-            resolved_keywords: self.resolved_keywords.clone(),
-            ai_reason: self.ai_reason.clone(),
-            ai_ocr_text: self.ai_ocr_text.clone(),
             matched_title: self.matched_title.clone(),
             matched_artist: self.matched_artist.clone(),
             has_query_override: self
                 .cfg
                 .get_track_query_override(&self.current_query_override_key())
                 .is_some(),
-            ai_provider: self.cfg.ai_provider,
-            ai_model: self.cfg.ai_model.clone(),
-            ai_base_url: self.cfg.ai_base_url.clone(),
-            ai_has_api_key: !self.cfg.ai_api_key.trim().is_empty(),
-            ai_auto_verify: self.cfg.ai_auto_verify,
-            ai_send_images: self.cfg.ai_send_images,
             update_status: self.update_status.clone(),
         }
     }
@@ -297,20 +288,6 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         let mut actions = Vec::new();
         let mut config_dirty = false;
         let silent = patch.silent.unwrap_or(false);
-
-        // Apply configuration / setting patches FIRST so any accompanying `patch.action`
-        // (e.g. `{ aiProvider, aiApiKey, action: "trigger_ai_identify" }` or `{ enableAmll, action: "refetch_lyrics" }`)
-        // immediately observes the updated configuration!
-        let ai_changed = apply_ai_config_patch(&mut self.cfg, &patch);
-        if ai_changed {
-            config_dirty = true;
-            if let Ok(mut guard) = self.shared_ai_config.write() {
-                *guard = self.cfg.ai_config();
-            }
-            if !silent {
-                self.show_toast("Đã lưu cài đặt AI nhận diện bài hát");
-            }
-        }
 
         if let Some(delta) = patch.adjust_offset_ms {
             self.adjust_offset(delta, false);
@@ -617,7 +594,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 }
                 ctx.manual_override = Some((trimmed_t.clone(), trimmed_a));
                 self.current_track_ctx = ctx.clone();
-                self.trigger_async_lyrics_lookup(ctx, true, false);
+                self.trigger_async_lyrics_lookup(ctx, true);
                 self.show_toast(format!("Đang tìm lời theo tên đã sửa: {trimmed_t}"));
             }
         }
@@ -639,39 +616,6 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 }
                 "check_update" => self.trigger_update_check(true),
                 "open_release_page" => actions.extend(self.open_release_page()),
-                "trigger_ai_identify" => {
-                    if !self.cfg.ai_config().is_ready() {
-                        self.show_toast("Chưa bật AI hoặc thiếu API key (Cài đặt AI trong Popup)");
-                    } else if !self.track_title.is_empty()
-                        && !self.showcase_active
-                        && !self.last_ext_video_id.starts_with("tts:")
-                    {
-                        let mut ctx = self.current_track_ctx.clone();
-                        if ctx.title.is_empty() {
-                            ctx.title = self.track_title.clone();
-                            ctx.artist = self.track_artist.clone();
-                            ctx.duration = self.clock.duration;
-                        }
-                        ctx.current_position = self.clock.current_time();
-                        ctx.manual_override = None;
-                        apply_manual_ai_video_frame(
-                            &mut ctx,
-                            &mut self.current_track_ctx,
-                            self.cfg.ai_send_images,
-                            patch.video_frame_jpeg.as_deref(),
-                        );
-                        ctx.caption_excerpt = self.extract_caption_excerpt(&ctx.video_id);
-                        self.ext_has_captions = false;
-                        self.has_online_lyrics = false;
-                        self.is_live_wall_mode = false;
-                        self.pending_fallback_cc = None;
-                        if !self.last_ext_video_id.is_empty() {
-                            self.suppress_cc_for_video = self.last_ext_video_id.clone();
-                        }
-                        self.trigger_async_lyrics_lookup(ctx, true, true);
-                        self.show_toast("🤖 AI đang phân tích tên bài & chọn nguồn lời...");
-                    }
-                }
                 "clear_query_override" => {
                     let key = self.current_query_override_key();
                     self.cfg.clear_track_query_override(&key);
@@ -679,7 +623,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                     if !self.track_title.is_empty() && !self.showcase_active {
                         self.current_track_ctx.manual_override = None;
                         let ctx = self.current_track_ctx.clone();
-                        self.trigger_async_lyrics_lookup(ctx, true, false);
+                        self.trigger_async_lyrics_lookup(ctx, true);
                         self.show_toast("Đã xóa tên bài sửa tay · Tự nhận diện lại");
                     }
                 }

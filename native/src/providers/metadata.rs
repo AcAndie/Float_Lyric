@@ -31,22 +31,6 @@ pub enum ScriptLang {
 }
 
 impl ScriptLang {
-    pub fn from_iso_code(code: &str) -> Self {
-        let lower = code.trim().to_ascii_lowercase();
-        let prefix = lower.split(['-', '_']).next().unwrap_or("");
-        match prefix {
-            "vi" | "vn" | "vietnamese" => Self::Vietnamese,
-            "en" | "es" | "fr" | "de" | "it" | "pt" | "id" | "tl" | "english" | "latin" => {
-                Self::EnglishLatin
-            }
-            "zh" | "cmn" | "yue" | "cn" | "chinese" | "mandarin" | "cantonese" => Self::Chinese,
-            "ja" | "jp" | "japanese" => Self::Japanese,
-            "ko" | "kr" | "korean" => Self::Korean,
-            "ru" | "uk" | "russian" | "cyrillic" => Self::Cyrillic,
-            _ => Self::MixedOrUnknown,
-        }
-    }
-
     pub fn is_cjk_family(self) -> bool {
         matches!(self, Self::Chinese | Self::Japanese | Self::Korean)
     }
@@ -92,8 +76,6 @@ impl ProviderId {
 #[derive(Debug, Clone, Default)]
 pub struct TrackContext {
     pub video_id: String,
-    /// Source site or SMTC app identifier (e.g. "www.youtube.com", "soundcloud.com", "Spotify.exe", "Chrome")
-    pub source_site: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -103,20 +85,8 @@ pub struct TrackContext {
     pub keywords: Vec<String>,
     pub music_attribution: Option<MusicAttribution>,
     pub music_attributions: Vec<MusicAttribution>,
-    pub chapters: Vec<(f64, String)>,
-    pub local_tracklist: Vec<(Option<f64>, String)>,
     pub video_category: Option<String>,
     pub manual_override: Option<(String, String)>,
-    pub preferred_language: Option<ScriptLang>,
-    pub preferred_iso_lang: Option<String>,
-    pub preferred_providers: Vec<ProviderId>,
-    pub search_keywords: Vec<String>,
-    /// Best YouTube cover/thumbnail URL for Vision AI OCR
-    pub thumbnail_url: Option<String>,
-    /// Lightweight base64 JPEG captured from `<video>` for Vision AI OCR
-    pub video_frame_jpeg: Option<String>,
-    /// First few meaningful caption/Auto-ASR lyric lines (helps AI identify untitled videos)
-    pub caption_excerpt: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,7 +97,6 @@ pub struct ResolvedTrack {
     pub canonical_duration: Option<f64>,
     pub base_hyps: Vec<(String, String)>,
     pub remix_hyps: Vec<(String, String)>,
-    pub search_keywords: Vec<String>,
     pub query_tags: HashSet<&'static str>,
     pub version_kind: VersionKind,
     pub expected_lang: ScriptLang,
@@ -136,10 +105,6 @@ pub struct ResolvedTrack {
     pub artist_trusted: bool,
     pub resolve_source: String,
     pub provider_priority: Vec<ProviderId>,
-    pub ai_reason: String,
-    pub ai_ocr_text: String,
-    pub ai_directed: bool,
-    pub is_non_music: bool,
 }
 
 #[inline]

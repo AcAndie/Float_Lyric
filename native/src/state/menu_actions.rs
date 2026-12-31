@@ -409,7 +409,7 @@ impl AppState {
                     if !self.last_ext_video_id.is_empty() {
                         self.suppress_cc_for_video = self.last_ext_video_id.clone();
                     }
-                    self.trigger_async_lyrics_lookup(ctx, true, false);
+                    self.trigger_async_lyrics_lookup(ctx, true);
                     self.show_toast("Đang tìm lại lời (AMLL / LRCLIB / QQ / NetEase / Kugou)...");
                 }
             }
@@ -425,7 +425,7 @@ impl AppState {
                         ctx.artist = self.track_artist.clone();
                         ctx.duration = dur;
                     }
-                    self.trigger_async_lyrics_lookup(ctx, true, false);
+                    self.trigger_async_lyrics_lookup(ctx, true);
                     self.show_toast("Đã xóa file .lrc tùy chỉnh của bài này");
                 }
             }

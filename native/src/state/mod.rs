@@ -17,8 +17,7 @@ use crate::bridge_http::{
 use crate::clock::{AutoSyncSource, LyricTimeMap, MediaClock, MAX_OFFSET_MS, MIN_OFFSET_MS};
 use crate::config::{
     app_data_dir, cache_dir, dsp_word_cache_dir, is_autostart_enabled, normalize_hex_color,
-    resolve_cache_dir, save_config, set_autostart_enabled, AiConfig, AiProvider, AppConfig,
-    DisplayMode, ThemeId,
+    resolve_cache_dir, save_config, set_autostart_enabled, AppConfig, DisplayMode, ThemeId,
 };
 use crate::dsp_sync::{
     delete_dsp_word_cache_in, dsp_word_cache_key, load_dsp_word_cache_in, normalized_chorus_key,
@@ -58,7 +57,7 @@ use crate::menu::{
     CMD_TOGGLE_TRANSLATION, CMD_TOGGLE_VISIBLE,
 };
 use crate::providers::kugou::decrypt_kugou_krc_bytes;
-use crate::providers::metadata::{ProviderId, ScriptLang, TrackContext};
+use crate::providers::metadata::TrackContext;
 use crate::providers::{classify_version_kind, detect_version_tags, token_similarity, VersionKind};
 use crate::renderer::{Direct2DRenderer, RenderSnapshot};
 use crate::smtc::{friendly_app_label, SmtcController, SmtcSnapshot};
@@ -71,7 +70,7 @@ use crate::window::{
 use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use windows::Win32::Foundation::{HINSTANCE, HWND, POINT, RECT};
@@ -450,72 +449,34 @@ enum ExtMetaUpgrade {
 }
 
 /// Classifies whether a follow-up packet for the SAME `video_id` carries upgraded metadata
-/// (e.g. SPA title caught up after navigation, or delayed Content ID / description / keywords / video frame arrived).
+/// (e.g. SPA title caught up after navigation, or delayed Content ID / description / keywords arrived).
 fn classify_ext_meta_upgrade(
     prev_title: &str,
     prev_ctx: &TrackContext,
     pkt: &ExtensionMediaPacket,
     has_online_lyrics: bool,
     resolved_source: &str,
-    lookup_in_debounce: bool,
 ) -> ExtMetaUpgrade {
     if pkt.video_id.starts_with("tts:") {
         return ExtMetaUpgrade::None;
     }
-    // 1. Stale title updated to real new title for this video_id (even if stale title hit cache in 1ms!)
     if !pkt.title.trim().is_empty() && pkt.title.trim() != prev_title.trim() {
         return ExtMetaUpgrade::IdentityChanged;
     }
-    // 2. YouTube Content ID ("Music in this video") arrived asynchronously (audio-fingerprinted truth!)
     if pkt.music_attribution.is_some() && prev_ctx.music_attribution != pkt.music_attribution {
         return ExtMetaUpgrade::IdentityChanged;
     }
-    // 3. Description / keywords / thumbnail / video frame arrived after initial packet
     let got_new_desc = pkt.description.as_ref().is_some_and(|d| !d.trim().is_empty())
         && prev_ctx.description.is_none();
     let got_new_kws = !pkt.keywords.is_empty() && prev_ctx.keywords.is_empty();
-    let got_new_frame = pkt
-        .video_frame_jpeg
-        .as_ref()
-        .is_some_and(|f| !f.trim().is_empty())
-        && prev_ctx.video_frame_jpeg.is_none();
-    let got_new_thumb = pkt
-        .thumbnail_url
-        .as_ref()
-        .is_some_and(|u| !u.trim().is_empty())
-        && prev_ctx.thumbnail_url.is_none();
 
-    if got_new_desc || got_new_kws || got_new_frame || got_new_thumb {
-        // If the first lookup is still sleeping in its debounce window, upgrade it cleanly
-        // so the single AI Vision request gets ALL metadata + BOTH images (0 duplicate API calls)!
-        if lookup_in_debounce {
-            return ExtMetaUpgrade::RichMetaAdded;
-        }
-        // Otherwise only re-run if we still have no online lyrics or had a non-authoritative guess
-        let is_authoritative = matches!(resolved_source, "YouTube Music ID" | "Sửa tay")
-            || resolved_source.starts_with("AI");
-        if !has_online_lyrics || (!is_authoritative && (got_new_desc || got_new_kws || got_new_frame)) {
+    if got_new_desc || got_new_kws {
+        let is_authoritative = matches!(resolved_source, "YouTube Music ID" | "Sửa tay");
+        if !has_online_lyrics || !is_authoritative {
             return ExtMetaUpgrade::RichMetaAdded;
         }
     }
     ExtMetaUpgrade::None
-}
-
-fn extract_url_origin(url: &str) -> String {
-    let trimmed = url.trim().to_ascii_lowercase();
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https://", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http://", r)
-    } else {
-        return String::new();
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        String::new()
-    } else {
-        format!("{scheme}{authority}")
-    }
 }
 
 fn is_browser_smtc_app(app_id: &str) -> bool {
@@ -533,89 +494,6 @@ fn is_browser_smtc_app(app_id: &str) -> bool {
         || low.contains("brave")
         || low.contains("opera")
         || low.contains("vivaldi")
-}
-
-/// Applies AI provider / endpoint / model / key changes safely:
-/// - Validates remote OpenAI-compatible URLs (blocks SSRF & plaintext HTTP downgrade)
-/// - Automatically wipes the previous vendor's API key if the user switches to a different
-///   AI provider or endpoint origin (`scheme://host[:port]`) without supplying a new key!
-fn apply_ai_config_patch(cfg: &mut AppConfig, patch: &RemoteControlPatch) -> bool {
-    let prev_provider = cfg.ai_provider;
-    let prev_origin = extract_url_origin(&cfg.ai_base_url);
-    let mut changed = false;
-
-    if let Some(p) = patch.ai_provider {
-        if p != cfg.ai_provider {
-            cfg.ai_provider = p;
-            changed = true;
-        }
-    }
-    if let Some(ref m) = patch.ai_model {
-        let trimmed = m.trim().to_string();
-        let valid_model = cfg.ai_provider != AiProvider::Gemini
-            || trimmed.is_empty()
-            || crate::providers::resolver::is_valid_gemini_model_slug(&trimmed);
-        if valid_model && trimmed != cfg.ai_model {
-            cfg.ai_model = trimmed;
-            changed = true;
-        }
-    }
-    if let Some(ref u) = patch.ai_base_url {
-        let trimmed = u.trim().to_string();
-        let allow_url = if cfg.ai_provider == AiProvider::OpenAiCompatible {
-            crate::providers::resolver::validate_ai_base_url(&trimmed).is_ok()
-        } else {
-            trimmed.is_empty()
-                || crate::providers::resolver::validate_ai_base_url(&trimmed).is_ok()
-        };
-        if allow_url && trimmed != cfg.ai_base_url {
-            cfg.ai_base_url = trimmed;
-            changed = true;
-        } else if !allow_url && !trimmed.is_empty() {
-            logger::log_warn(&format!(
-                "Rejected unsafe AI base URL patch: {}",
-                trimmed.chars().take(64).collect::<String>()
-            ));
-            // If an attempted downgrade targeted a different origin, also ensure key cannot leak
-            if extract_url_origin(&trimmed) != prev_origin && !cfg.ai_api_key.is_empty() {
-                cfg.ai_api_key.clear();
-                changed = true;
-            }
-        }
-    }
-    if let Some(v) = patch.ai_auto_verify {
-        if v != cfg.ai_auto_verify {
-            cfg.ai_auto_verify = v;
-            changed = true;
-        }
-    }
-    if let Some(v) = patch.ai_send_images {
-        if v != cfg.ai_send_images {
-            cfg.ai_send_images = v;
-            changed = true;
-        }
-    }
-
-    if let Some(ref k) = patch.ai_api_key {
-        let trimmed = k.trim().to_string();
-        if trimmed != cfg.ai_api_key {
-            cfg.ai_api_key = trimmed;
-            changed = true;
-        }
-    } else {
-        let new_origin = extract_url_origin(&cfg.ai_base_url);
-        let switched_active_provider =
-            cfg.ai_provider != AiProvider::Disabled && cfg.ai_provider != prev_provider;
-        let switched_endpoint_origin = cfg.ai_provider == AiProvider::OpenAiCompatible
-            && !new_origin.is_empty()
-            && new_origin != prev_origin;
-        if (switched_active_provider || switched_endpoint_origin) && !cfg.ai_api_key.is_empty() {
-            cfg.ai_api_key.clear();
-            changed = true;
-        }
-    }
-
-    changed
 }
 
 pub struct AppState {
@@ -637,10 +515,7 @@ pub struct AppState {
     pub resolved_artist: String,
     pub resolved_source: String,
     pub resolved_providers: Vec<String>,
-    pub resolved_keywords: Vec<String>,
     pub resolved_iso_lang: String,
-    pub ai_reason: String,
-    pub ai_ocr_text: String,
     pub matched_title: String,
     pub matched_artist: String,
     pub current_track_ctx: TrackContext,
@@ -718,7 +593,6 @@ pub struct AppState {
     pub rt: tokio::runtime::Handle,
     pub _rt_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     pub fetcher: Arc<LyricsFetcher>,
-    pub shared_ai_config: Arc<RwLock<AiConfig>>,
     pub smtc_ctrl: SmtcController,
     pub smtc_rx: UnboundedReceiver<SmtcSnapshot>,
     pub audio_ctrl: AudioCaptureController,
@@ -829,32 +703,6 @@ impl AppState {
         }
     }
 
-    fn extract_caption_excerpt(&self, video_id: &str) -> Vec<String> {
-        let Some(ref rcc) = self.ref_cc else {
-            return Vec::new();
-        };
-        if !video_id.is_empty() && rcc.video_id != video_id {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for cue in &rcc.cues {
-            let t = cue.text.trim();
-            if t.chars().count() < 3 {
-                continue;
-            }
-            if t.starts_with('[') && t.ends_with(']') {
-                continue;
-            }
-            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
-                out.push(t.to_string());
-                if out.len() >= 8 {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
     /// Shared track-identity & lyric-candidate reset called across every track transition
     /// (stop, SMTC change, video change, SPA identity upgrade, showcase enter, manual drop)
     /// so no stale metadata, candidate pool, or lookup state leaks across tracks.
@@ -865,10 +713,7 @@ impl AppState {
         self.resolved_artist.clear();
         self.resolved_source.clear();
         self.resolved_providers.clear();
-        self.resolved_keywords.clear();
         self.resolved_iso_lang.clear();
-        self.ai_reason.clear();
-        self.ai_ocr_text.clear();
         self.matched_title.clear();
         self.matched_artist.clear();
         self.pending_fallback_cc = None;
@@ -975,7 +820,6 @@ impl AppState {
                 self.clock.sync_position(snap.position, ts_opt, true);
             }
             let ctx = TrackContext {
-                source_site: snap.source_app_id.clone(),
                 title: snap.title,
                 artist: snap.artist,
                 album: snap.album,
@@ -984,7 +828,7 @@ impl AppState {
                 ..Default::default()
             };
             self.current_track_ctx = ctx.clone();
-            self.trigger_async_lyrics_lookup(ctx, false, false);
+            self.trigger_async_lyrics_lookup(ctx, false);
         } else {
             if snap.duration > 5.0 {
                 self.clock.duration = snap.duration;
@@ -1743,56 +1587,19 @@ impl AppState {
         }
     }
 
-    pub fn trigger_async_lyrics_lookup(
-        &mut self,
-        ctx: TrackContext,
-        bypass_cache: bool,
-        force_ai: bool,
-    ) {
-        let ai_cfg = self.cfg.ai_config();
-        let proactive_ai = crate::lyrics::should_run_proactive_ai(&ctx, &ai_cfg);
-        let debounce_ms = if force_ai || !proactive_ai {
-            0
-        } else if ctx.video_frame_jpeg.is_some() || ctx.video_id.is_empty() {
-            450
-        } else {
-            750
-        };
-        self.trigger_async_lyrics_lookup_with_debounce(ctx, bypass_cache, force_ai, debounce_ms);
-    }
-
-    pub fn trigger_async_lyrics_lookup_with_debounce(
-        &mut self,
-        mut ctx: TrackContext,
-        bypass_cache: bool,
-        force_ai: bool,
-        debounce_ms: u64,
-    ) {
+    pub fn trigger_async_lyrics_lookup(&mut self, ctx: TrackContext, bypass_cache: bool) {
         self.cancel_active_lookup();
         let token = self.lookup_token;
-        if ctx.caption_excerpt.is_empty() {
-            ctx.caption_excerpt = self.extract_caption_excerpt(&ctx.video_id);
-        }
         let fetcher = self.fetcher.clone();
         let pcfg = self.cfg.provider_config();
-        let ai_cfg = self.cfg.ai_config();
-        let proactive_ai = crate::lyrics::should_run_proactive_ai(&ctx, &ai_cfg);
         let tx = self.lyrics_tx.clone();
-        self.status_hint = if force_ai || proactive_ai {
-            if ai_cfg.send_images {
-                format!("🤖 AI đang phân tích bài & ảnh video: {}...", ctx.title)
-            } else {
-                format!("🤖 AI đang nhận diện bài: {}...", ctx.title)
-            }
-        } else {
-            format!("Đang tìm lời: {}...", ctx.title)
-        };
+        self.status_hint = format!("Đang tìm lời: {}...", ctx.title);
 
         self.lookup_in_flight = true;
         self.lookup_started_at = Some(Instant::now());
         let handle = self.rt.spawn(async move {
             let outcome = fetcher
-                .match_track_with_context(ctx, bypass_cache, force_ai, debounce_ms, pcfg, ai_cfg)
+                .match_track_with_context(ctx, bypass_cache, pcfg)
                 .await;
             let _ = tx.send(LyricsReadyMsg {
                 lookup_token: token,
@@ -1802,16 +1609,9 @@ impl AppState {
         self.active_lookup_handle = Some(handle);
     }
 
-    fn not_found_status_hint(&self, is_non_music: bool) -> String {
-        if is_non_music {
-            if self.cc_fetch_state == "none" {
-                "Video không phải nhạc và không có phụ đề CC".to_string()
-            } else {
-                "Video không phải nhạc · Bật nút CC trên YouTube để hiện phụ đề".to_string()
-            }
-        } else if self.cc_fetch_state == "none" {
-            "Chưa tìm thấy lời (video không có CC) · Sửa tên bài, bật AI hoặc kéo thả .lrc"
-                .to_string()
+    fn not_found_status_hint(&self) -> String {
+        if self.cc_fetch_state == "none" {
+            "Chưa tìm thấy lời (video không có CC) · Sửa tên bài hoặc kéo thả .lrc".to_string()
         } else {
             "Chưa tìm thấy lời · Bật nút CC trên YouTube để hiện phụ đề, sửa tên bài hoặc kéo thả .lrc"
                 .to_string()
@@ -2679,25 +2479,6 @@ impl AppState {
 
 }
 
-fn apply_manual_ai_video_frame(
-    ctx: &mut TrackContext,
-    current_ctx: &mut TrackContext,
-    allow_vision: bool,
-    fresh_frame: Option<&str>,
-) {
-    if !allow_vision {
-        ctx.video_frame_jpeg = None;
-        current_ctx.video_frame_jpeg = None;
-        return;
-    }
-    if let Some(frame) = fresh_frame {
-        if !frame.trim().is_empty() {
-            ctx.video_frame_jpeg = Some(frame.to_string());
-            current_ctx.video_frame_jpeg = Some(frame.to_string());
-        }
-    }
-}
-
 const DSP_CC_GRACE_MS: u64 = 2_500;
 const DSP_LEARNER_MIN_WORDS: usize = 2;
 const DSP_LEARNER_MAX_WORDS: usize = 32;
@@ -3281,20 +3062,13 @@ mod tests {
             keywords: Vec::new(),
             music_attribution: None,
             music_attributions: Vec::new(),
-            chapters: Vec::new(),
-            local_tracklist: Vec::new(),
             video_category: None,
             cc_user_enabled: false,
             cc_is_asr: false,
-            preferred_language: None,
-            preferred_providers: Vec::new(),
-            search_keywords: Vec::new(),
-            thumbnail_url: None,
-            video_frame_jpeg: None,
         };
         // Even if the stale title already hit disk cache (`has_online_lyrics == true`), real title MUST retrigger!
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_title_fixed, true, "Cache", false),
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_title_fixed, true, "Cache"),
             ExtMetaUpgrade::IdentityChanged
         );
 
@@ -3306,90 +3080,28 @@ mod tests {
             album: String::new(),
         });
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_cid, true, "Tiêu đề", false),
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_cid, true, "Tiêu đề"),
             ExtMetaUpgrade::IdentityChanged
         );
 
-        let mut pkt_desc = pkt_title_fixed.clone();
+        let mut pkt_desc = pkt_title_fixed;
         pkt_desc.title = "Old Stale Song".into();
         pkt_desc.description = Some("Bài hát: 你的答案\nNguyên xướng: 阿冗".into());
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_desc, false, "Tiêu đề", false),
+            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_desc, false, "Tiêu đề"),
             ExtMetaUpgrade::RichMetaAdded
         );
-
-        // Video frame arriving while lookup is in debounce window upgrades without waiting for failure
-        let mut pkt_frame = pkt_title_fixed;
-        pkt_frame.title = "Old Stale Song".into();
-        pkt_frame.video_frame_jpeg = Some("AAAA".repeat(60));
+        // Once Content ID already resolved & loaded lyrics, late description does not re-trigger
         assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_frame, false, "", true),
-            ExtMetaUpgrade::RichMetaAdded
-        );
-        // Once AI already resolved & loaded lyrics, a late frame does not re-trigger duplicate AI call
-        assert_eq!(
-            classify_ext_meta_upgrade("Old Stale Song", &prev_ctx, &pkt_frame, true, "AI", false),
+            classify_ext_meta_upgrade(
+                "Old Stale Song",
+                &prev_ctx,
+                &pkt_desc,
+                true,
+                "YouTube Music ID"
+            ),
             ExtMetaUpgrade::None
         );
-    }
-
-    #[test]
-    fn test_ai_config_patch_clears_old_key_on_vendor_or_host_change() {
-        let mut cfg = AppConfig {
-            ai_provider: AiProvider::OpenAiCompatible,
-            ai_base_url: "https://api.openai.com/v1".into(),
-            ai_api_key: "sk-openai-secret".into(),
-            ai_model: "gpt-4o-mini".into(),
-            ..Default::default()
-        };
-
-        // Changing model on the SAME host keeps the saved API key
-        let same_host_patch = RemoteControlPatch {
-            ai_provider: Some(AiProvider::OpenAiCompatible),
-            ai_base_url: Some("https://api.openai.com/v1".into()),
-            ai_model: Some("gpt-4.1-mini".into()),
-            ..Default::default()
-        };
-        assert!(apply_ai_config_patch(&mut cfg, &same_host_patch));
-        assert_eq!(cfg.ai_api_key, "sk-openai-secret");
-
-        // Switching OpenAI -> Groq WITHOUT supplying a new key MUST wipe the old OpenAI key!
-        let switch_to_groq = RemoteControlPatch {
-            ai_provider: Some(AiProvider::OpenAiCompatible),
-            ai_base_url: Some("https://api.groq.com/openai/v1".into()),
-            ai_model: Some("llama-3.3-70b-versatile".into()),
-            ..Default::default()
-        };
-        assert!(apply_ai_config_patch(&mut cfg, &switch_to_groq));
-        assert!(
-            cfg.ai_api_key.is_empty(),
-            "Switching vendor host must clear previous vendor's API key"
-        );
-
-        // HTTPS -> HTTP downgrade on same hostname MUST be rejected AND clear saved key!
-        cfg.ai_base_url = "https://api.openai.com/v1".into();
-        cfg.ai_api_key = "sk-openai-secret-2".into();
-        let http_downgrade = RemoteControlPatch {
-            ai_provider: Some(AiProvider::OpenAiCompatible),
-            ai_base_url: Some("http://api.openai.com/v1".into()),
-            ..Default::default()
-        };
-        assert!(apply_ai_config_patch(&mut cfg, &http_downgrade));
-        assert_eq!(cfg.ai_base_url, "https://api.openai.com/v1");
-        assert!(
-            cfg.ai_api_key.is_empty(),
-            "Attempted HTTPS->HTTP downgrade must never retain saved API key"
-        );
-
-        // Gemini model path traversal MUST be rejected
-        cfg.ai_provider = AiProvider::Gemini;
-        cfg.ai_model = "gemini-2.5-flash-lite".into();
-        let bad_model = RemoteControlPatch {
-            ai_model: Some("../operations/secret?x=1".into()),
-            ..Default::default()
-        };
-        assert!(!apply_ai_config_patch(&mut cfg, &bad_model));
-        assert_eq!(cfg.ai_model, "gemini-2.5-flash-lite");
     }
 
     #[test]
@@ -3419,28 +3131,6 @@ mod tests {
         assert!(!should_upgrade_ref_cc(Some(&manual_ref), "vid1", true, 50));
         // New video always accepted
         assert!(should_upgrade_ref_cc(Some(&manual_ref), "vid2", true, 10));
-    }
-
-    #[test]
-    fn test_manual_ai_video_frame_rejected_when_vision_opt_in_disabled() {
-        let mut ctx = TrackContext {
-            video_frame_jpeg: Some("stale_frame".into()),
-            ..Default::default()
-        };
-        let mut current = TrackContext {
-            video_frame_jpeg: Some("stale_frame".into()),
-            ..Default::default()
-        };
-
-        // When Vision opt-in is OFF, manual AI trigger MUST NOT store or forward any video frame
-        apply_manual_ai_video_frame(&mut ctx, &mut current, false, Some("base64jpegdata"));
-        assert!(ctx.video_frame_jpeg.is_none());
-        assert!(current.video_frame_jpeg.is_none());
-
-        // When Vision opt-in is ON, fresh non-empty frame is accepted
-        apply_manual_ai_video_frame(&mut ctx, &mut current, true, Some("base64jpegdata"));
-        assert_eq!(ctx.video_frame_jpeg.as_deref(), Some("base64jpegdata"));
-        assert_eq!(current.video_frame_jpeg.as_deref(), Some("base64jpegdata"));
     }
 
     #[test]

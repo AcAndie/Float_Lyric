@@ -1,17 +1,13 @@
 use crate::clock::LyricTimeMap;
 use crate::logger;
 use crate::providers::track_offset_key;
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HLOCAL};
-use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -19,16 +15,6 @@ use windows::Win32::System::Registry::{
 
 const MAX_TRACK_OFFSETS: usize = 500;
 const MAX_QUERY_OVERRIDES: usize = 300;
-const DPAPI_PREFIX: &str = "dpapi:";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AiProvider {
-    #[default]
-    Disabled,
-    Gemini,
-    OpenAiCompatible,
-}
 
 fn lru_upsert<V>(
     map: &mut HashMap<String, V>,
@@ -61,93 +47,6 @@ pub fn now_unix_secs() -> i64 {
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct AiConfig {
-    pub provider: AiProvider,
-    pub api_key: String,
-    pub model: String,
-    pub base_url: String,
-    #[serde(default = "default_true")]
-    pub auto_verify: bool,
-    #[serde(default)]
-    pub send_images: bool,
-}
-
-impl Default for AiConfig {
-    fn default() -> Self {
-        Self {
-            provider: AiProvider::Disabled,
-            api_key: String::new(),
-            model: "gemini-2.5-flash-lite".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            auto_verify: true,
-            send_images: false,
-        }
-    }
-}
-
-pub fn is_local_ai_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.contains('\\') {
-        return false;
-    }
-    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return false;
-    }
-    if parsed.port_or_known_default() == Some(crate::bridge_http::BRIDGE_PORT) {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "[::1]"
-    )
-}
-
-impl AiConfig {
-    pub fn is_ready(&self) -> bool {
-        match self.provider {
-            AiProvider::Disabled => false,
-            AiProvider::Gemini => !self.api_key.trim().is_empty(),
-            AiProvider::OpenAiCompatible => {
-                !self.base_url.trim().is_empty()
-                    && (!self.api_key.trim().is_empty() || is_local_ai_url(&self.base_url))
-            }
-        }
-    }
-
-    pub fn effective_model(&self) -> String {
-        let trimmed = self.model.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-        match self.provider {
-            AiProvider::Gemini => "gemini-2.5-flash-lite".to_string(),
-            AiProvider::OpenAiCompatible => {
-                if is_local_ai_url(&self.base_url) {
-                    "qwen2.5:3b".to_string()
-                } else {
-                    "gpt-4o-mini".to_string()
-                }
-            }
-            AiProvider::Disabled => String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,17 +173,6 @@ pub struct AppConfig {
     pub smtc_pinned_app: Option<String>,
     /// SMTC SourceAppUserModelIds ignored by user
     pub smtc_blocked_apps: Vec<String>,
-    /// Optional AI song identification & provider router settings (Disabled by default)
-    pub ai_provider: AiProvider,
-    pub ai_api_key: String,
-    pub ai_model: String,
-    pub ai_base_url: String,
-    /// When AI is configured & ready, proactively verify new tracks upfront (AI-First) instead of rescue-only
-    #[serde(default = "default_true")]
-    pub ai_auto_verify: bool,
-    /// Send compressed YouTube thumbnail & live video frame to Multimodal Vision AI to OCR on-screen titles (opt-in)
-    #[serde(default)]
-    pub ai_send_images: bool,
     /// Persistent user-corrected `(title, artist)` query overrides keyed by raw track/video key
     pub track_query_overrides: HashMap<String, (String, String)>,
     pub track_query_override_order: Vec<String>,
@@ -329,12 +217,6 @@ impl Default for AppConfig {
             track_time_map_order: Vec::new(),
             smtc_pinned_app: None,
             smtc_blocked_apps: Vec::new(),
-            ai_provider: AiProvider::Disabled,
-            ai_api_key: String::new(),
-            ai_model: "gemini-2.5-flash-lite".to_string(),
-            ai_base_url: "https://api.openai.com/v1".to_string(),
-            ai_auto_verify: true,
-            ai_send_images: false,
             track_query_overrides: HashMap::new(),
             track_query_override_order: Vec::new(),
         }
@@ -371,17 +253,6 @@ impl AppConfig {
             enable_netease: self.enable_netease,
             enable_qqmusic: self.enable_qqmusic,
             enable_kugou: self.enable_kugou,
-        }
-    }
-
-    pub fn ai_config(&self) -> AiConfig {
-        AiConfig {
-            provider: self.ai_provider,
-            api_key: self.ai_api_key.clone(),
-            model: self.ai_model.clone(),
-            base_url: self.ai_base_url.clone(),
-            auto_verify: self.ai_auto_verify,
-            send_images: self.ai_send_images,
         }
     }
 
@@ -565,84 +436,6 @@ pub fn dsp_word_cache_dir() -> PathBuf {
     dir
 }
 
-/// Encrypts a secret string for the current Windows user via DPAPI (`CryptProtectData`).
-pub fn protect_secret_dpapi(plaintext: &str) -> Option<String> {
-    if plaintext.is_empty() {
-        return Some(String::new());
-    }
-    let bytes = plaintext.as_bytes();
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(bytes.len()).ok()?,
-        pbData: bytes.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    let ok = unsafe {
-        CryptProtectData(
-            &in_blob,
-            w!("FloatLyricApiKey"),
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-        .is_ok()
-    };
-    if !ok || out_blob.pbData.is_null() {
-        return None;
-    }
-    let protected = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
-        encoded
-    };
-    Some(format!("{DPAPI_PREFIX}{protected}"))
-}
-
-/// Decrypts a DPAPI-protected string (`dpapi:<base64>`) for the current Windows user.
-pub fn unprotect_secret_dpapi(stored: &str) -> Option<String> {
-    let b64 = stored.strip_prefix(DPAPI_PREFIX)?;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .ok()?;
-    if raw.is_empty() {
-        return Some(String::new());
-    }
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(raw.len()).ok()?,
-        pbData: raw.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    let ok = unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-        .is_ok()
-    };
-    if !ok || out_blob.pbData.is_null() {
-        return None;
-    }
-    let decrypted = unsafe {
-        let len = out_blob.cbData as usize;
-        let slice = std::slice::from_raw_parts(out_blob.pbData, len);
-        let text = String::from_utf8(slice.to_vec()).ok();
-        // Zeroize decrypted plaintext buffer in OS heap before freeing
-        for i in 0..len {
-            std::ptr::write_volatile(out_blob.pbData.add(i), 0);
-        }
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
-        text
-    };
-    decrypted
-}
-
 fn sanitize_loaded_config(cfg: &mut AppConfig) {
     if !cfg.bubble_scale.is_finite() {
         cfg.bubble_scale = 1.0;
@@ -662,12 +455,6 @@ fn sanitize_loaded_config(cfg: &mut AppConfig) {
     if let Some(ref c) = cfg.custom_accent_color {
         cfg.custom_accent_color = normalize_hex_color(c);
     }
-    if !cfg.ai_base_url.trim().is_empty()
-        && crate::providers::resolver::validate_ai_base_url(&cfg.ai_base_url).is_err()
-    {
-        logger::log_warn("Rejected invalid/unsafe ai_base_url in native_config.json; resetting to default");
-        cfg.ai_base_url = "https://api.openai.com/v1".to_string();
-    }
     for map in cfg.track_time_maps.values_mut() {
         map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(map.lyric_rate);
         map.offset_ms = map
@@ -681,24 +468,6 @@ fn sanitize_loaded_config(cfg: &mut AppConfig) {
         });
         map.anchors.sort_by(|a, b| a.media_sec.total_cmp(&b.media_sec));
     }
-}
-
-pub(crate) fn prepare_config_for_disk(cfg: &AppConfig) -> AppConfig {
-    let mut disk_cfg = cfg.clone();
-    // In-memory `ai_api_key` is ALWAYS plaintext; unconditionally encrypt via DPAPI
-    // so an API key starting with "dpapi:" can NEVER bypass encryption onto disk!
-    if !disk_cfg.ai_api_key.is_empty() {
-        match protect_secret_dpapi(&disk_cfg.ai_api_key) {
-            Some(enc) => disk_cfg.ai_api_key = enc,
-            None => {
-                logger::log_warn(
-                    "DPAPI CryptProtectData failed; refusing to persist plaintext AI API key",
-                );
-                disk_cfg.ai_api_key.clear();
-            }
-        }
-    }
-    disk_cfg
 }
 
 pub fn load_config() -> AppConfig {
@@ -719,19 +488,6 @@ pub fn load_config() -> AppConfig {
                     cfg.track_query_override_order =
                         cfg.track_query_overrides.keys().cloned().collect();
                 }
-                // Decrypt DPAPI-protected AI API key, or transparently migrate legacy plaintext key on disk
-                if cfg.ai_api_key.starts_with(DPAPI_PREFIX) {
-                    match unprotect_secret_dpapi(&cfg.ai_api_key) {
-                        Some(plain) => cfg.ai_api_key = plain,
-                        None => {
-                            logger::log_warn("Failed to decrypt DPAPI AI API key (different user/machine?); clearing key");
-                            cfg.ai_api_key.clear();
-                        }
-                    }
-                } else if !cfg.ai_api_key.trim().is_empty() {
-                    logger::log_info("Migrating legacy plaintext AI API key to Windows DPAPI storage");
-                    save_config(&cfg);
-                }
                 sanitize_loaded_config(&mut cfg);
                 return cfg;
             }
@@ -748,13 +504,11 @@ pub fn load_config() -> AppConfig {
 }
 
 /// Atomically writes `native_config.json` via temporary sibling file + rename.
-/// Encrypts `ai_api_key` with Windows DPAPI before writing to disk so secrets are never stored in plaintext.
 pub fn save_config(cfg: &AppConfig) {
     let dir = app_data_dir();
     let path = dir.join("native_config.json");
     let tmp = dir.join("native_config.json.tmp");
-    let disk_cfg = prepare_config_for_disk(cfg);
-    match serde_json::to_string_pretty(&disk_cfg) {
+    match serde_json::to_string_pretty(cfg) {
         Ok(json) => {
             if let Err(e) = fs::write(&tmp, json) {
                 logger::log_warn(&format!("Failed to write temp config: {e}"));
@@ -954,26 +708,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dpapi_roundtrip_and_local_ai_url_boundaries_and_vision_opt_in() {
-        assert!(!AiConfig::default().send_images);
-        assert!(!AppConfig::default().ai_send_images);
-
-        assert!(is_local_ai_url("http://localhost:11434/v1"));
-        assert!(is_local_ai_url("http://127.0.0.1:11434"));
-        assert!(is_local_ai_url("http://[::1]:11434/v1"));
-        assert!(!is_local_ai_url("http://localhost.evil.com/v1"));
-        assert!(!is_local_ai_url("http://127.0.0.1.evil.com/v1"));
-        assert!(!is_local_ai_url("https://api.openai.com/v1"));
-
-        let secret = "AIzaSyTestSecretKey_1234567890";
-        let encrypted = protect_secret_dpapi(secret).expect("DPAPI CryptProtectData should work");
-        assert!(encrypted.starts_with(DPAPI_PREFIX));
-        assert!(!encrypted.contains(secret));
-        let decrypted = unprotect_secret_dpapi(&encrypted).expect("DPAPI decrypt should match");
-        assert_eq!(decrypted, secret);
-    }
-
-    #[test]
     fn test_auto_check_updates_defaults_true_and_persists_false() {
         assert!(AppConfig::default().auto_check_updates);
         let parsed_empty: AppConfig = serde_json::from_str("{}").expect("default deserialization");
@@ -981,29 +715,6 @@ mod tests {
         let parsed_off: AppConfig =
             serde_json::from_str(r#"{"auto_check_updates":false}"#).expect("false deserialization");
         assert!(!parsed_off.auto_check_updates);
-    }
-
-    #[test]
-    fn test_is_local_ai_url_rejects_userinfo_and_bridge_port() {
-        assert!(!is_local_ai_url("http://localhost:80@evil.com/v1"));
-        assert!(!is_local_ai_url("http://127.0.0.1:80@evil.com/v1"));
-        assert!(!is_local_ai_url("http://127.0.0.1:18973/v1"));
-        assert!(!is_local_ai_url("http://localhost:18973"));
-        assert!(is_local_ai_url("https://localhost:11434/v1"));
-    }
-
-    #[test]
-    fn test_dpapi_prefix_input_never_stored_plaintext() {
-        let cfg = AppConfig {
-            ai_api_key: "dpapi:my_raw_secret_key_12345".to_string(),
-            ..Default::default()
-        };
-        let disk = prepare_config_for_disk(&cfg);
-        assert!(disk.ai_api_key.starts_with(DPAPI_PREFIX));
-        assert!(!disk.ai_api_key.contains("my_raw_secret_key_12345"));
-        let roundtrip = unprotect_secret_dpapi(&disk.ai_api_key)
-            .expect("DPAPI decrypt should recover original key");
-        assert_eq!(roundtrip, "dpapi:my_raw_secret_key_12345");
     }
 
     #[test]
@@ -1061,5 +772,26 @@ mod tests {
             .count();
         assert_eq!(remaining, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_v050_config_with_ai_dpapi_fields_loads_cleanly() {
+        let legacy_json = r#"{
+            "corner": "top-left",
+            "bubble_scale": 1.15,
+            "ai_provider": "gemini",
+            "ai_api_key": "dpapi:QUFBQUFB",
+            "ai_model": "gemini-2.5-flash-lite",
+            "ai_base_url": "https://api.openai.com/v1",
+            "ai_auto_verify": true,
+            "ai_send_images": true
+        }"#;
+        let cfg: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy v0.5.0 config must deserialize");
+        assert_eq!(cfg.corner, "top-left");
+        assert!((cfg.bubble_scale - 1.15).abs() < 0.001);
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("ai_provider"));
+        assert!(!saved.contains("ai_api_key"));
     }
 }

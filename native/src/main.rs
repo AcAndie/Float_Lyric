@@ -30,7 +30,7 @@ use smtc::SmtcSnapshot;
 use state::{AppState, LyricsReadyMsg};
 use updater::{UpdateEvent, UpdateStatus};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 use window::{
@@ -268,7 +268,6 @@ fn main() -> windows::core::Result<()> {
 
         let active_caption_video = Arc::new(Mutex::new(String::new()));
         let preferred_cc_lang = Arc::new(Mutex::new((String::new(), String::new())));
-        let shared_ai_config = Arc::new(RwLock::new(cfg.ai_config()));
 
         let smtc_ctrl = smtc::spawn_smtc_watcher(
             smtc_tx,
@@ -281,8 +280,6 @@ fn main() -> windows::core::Result<()> {
             diag_tx,
             active_caption_video: active_caption_video.clone(),
             preferred_cc_lang: preferred_cc_lang.clone(),
-            fetcher: fetcher.clone(),
-            ai_config: shared_ai_config.clone(),
             on_bind_failed: Some(notice_tx),
         }));
 
@@ -320,10 +317,7 @@ fn main() -> windows::core::Result<()> {
             resolved_artist: String::new(),
             resolved_source: String::new(),
             resolved_providers: Vec::new(),
-            resolved_keywords: Vec::new(),
             resolved_iso_lang: String::new(),
-            ai_reason: String::new(),
-            ai_ocr_text: String::new(),
             matched_title: String::new(),
             matched_artist: String::new(),
             current_track_ctx: TrackContext::default(),
@@ -393,7 +387,6 @@ fn main() -> windows::core::Result<()> {
             rt: rt_handle,
             _rt_shutdown: Some(rt_shutdown),
             fetcher,
-            shared_ai_config,
             smtc_ctrl,
             smtc_rx,
             audio_ctrl,
