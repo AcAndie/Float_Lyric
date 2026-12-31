@@ -835,11 +835,11 @@ pub unsafe extern "system" fn wnd_proc(
                             let mut acts = Vec::new();
                             if !app.visible {
                                 app.visible = true;
-                                if !app.fullscreen_hidden {
+                                if !app.ui.fullscreen_hidden {
                                     acts.push(WindowAction::SetVisible(true));
                                 }
                             }
-                            if !app.fullscreen_hidden {
+                            if !app.ui.fullscreen_hidden {
                                 app.show_toast("Float Lyric đang chạy ở khay hệ thống!");
                             }
                             acts
@@ -950,12 +950,12 @@ pub unsafe extern "system" fn wnd_proc(
                                 return app.poll_idle_state();
                             }
                             if tid == TIMER_PAUSE_FADE {
-                                app.pause_fade_timer_armed = false;
+                                app.ui.pause_fade_timer_armed = false;
                                 app.ensure_pacer();
                             } else if tid == TIMER_FS_POLL {
-                                app.last_fs_check = Instant::now() - Duration::from_secs(5);
+                                app.ui.last_fs_check = Instant::now() - Duration::from_secs(5);
                             } else if tid == TIMER_DSP_CC_GRACE {
-                                app.dsp_grace_timer_armed = false;
+                                app.dsp.grace_timer_armed = false;
                                 let _ = KillTimer(hwnd, TIMER_DSP_CC_GRACE);
                             }
                             app.tick_and_render()
@@ -1040,7 +1040,7 @@ pub unsafe extern "system" fn wnd_proc(
             APP_STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(app) = g.as_mut() {
-                        app.in_size_move = true;
+                        app.ui.in_size_move = true;
                     }
                 }
             });
@@ -1065,7 +1065,7 @@ pub unsafe extern "system" fn wnd_proc(
                 APP_STATE.with(|s| {
                     if let Ok(mut g) = s.try_borrow_mut() {
                         if let Some(app) = g.as_mut() {
-                            app.in_size_move = false;
+                            app.ui.in_size_move = false;
                             app.cfg.x = rc.left;
                             app.cfg.y = rc.top;
                             app.cfg.width = (rc.right - rc.left).clamp(min_w, max_w);

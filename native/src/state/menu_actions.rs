@@ -2,7 +2,7 @@ use super::*;
 
 impl AppState {
     pub fn clear_all_caches(&mut self) {
-        if self.dsp_applied_word_timings {
+        if self.dsp.applied_word_timings {
             self.restore_active_candidate_lrc_bubbles();
         }
         self.reset_dsp_word_cache_state();
@@ -21,22 +21,22 @@ impl AppState {
     }
 
     pub fn resync_with_cc(&mut self) {
-        if !self.has_online_lyrics || self.showcase_active {
+        if !self.track.has_online_lyrics || self.source.showcase_active {
             self.show_toast("Chưa có lời bài hát để căn giờ tự động");
             return;
         }
         let prev_auto = self.cfg.auto_sync_with_cc;
-        let prev_map = self.current_time_map.clone();
-        let prev_offset = self.current_offset_ms;
+        let prev_map = self.track.current_time_map.clone();
+        let prev_offset = self.track.current_offset_ms;
         self.cfg.auto_sync_with_cc = true;
-        self.last_auto_aligned_key.clear();
-        self.current_time_map = LyricTimeMap::default();
-        self.current_offset_ms = 0;
+        self.track.last_auto_aligned_key.clear();
+        self.track.current_time_map = LyricTimeMap::default();
+        self.track.current_offset_ms = 0;
         let matched_cc = self.reconcile_lyrics_and_cc(true);
         self.cfg.auto_sync_with_cc = prev_auto;
         if !matched_cc {
-            self.current_time_map = prev_map;
-            self.current_offset_ms = prev_offset;
+            self.track.current_time_map = prev_map;
+            self.track.current_offset_ms = prev_offset;
             self.show_toast(
                 "Chưa có phụ đề YouTube CC khớp ngôn ngữ · Hãy bật nút CC trên YouTube 1s",
             );
@@ -51,19 +51,19 @@ impl AppState {
             }
             CMD_TOGGLE_VISIBLE => {
                 self.visible = !self.visible;
-                let effective_vis = self.visible && !self.fullscreen_hidden;
+                let effective_vis = self.visible && !self.ui.fullscreen_hidden;
                 if effective_vis {
                     self.ensure_pacer();
                 } else {
                     self.stop_pacer();
                     self.renderer.trim_gpu_memory();
-                    self.was_idle_trimmed = true;
+                    self.ui.was_idle_trimmed = true;
                 }
                 actions.extend(self.refresh_audio_dsp_state());
                 actions.push(WindowAction::SetVisible(effective_vis));
             }
             CMD_TOGGLE_PLAY => {
-                if self.showcase_active {
+                if self.source.showcase_active {
                     let next = !self.clock.is_playing;
                     self.clock.set_playing(next);
                     self.ensure_pacer();
@@ -119,8 +119,8 @@ impl AppState {
                 self.show_toast("Nguồn SMTC: Tự động bắt tất cả ứng dụng");
             }
             CMD_SMTC_BLOCK_CURRENT => {
-                if !self.current_smtc_app_id.is_empty() {
-                    let app_id = self.current_smtc_app_id.clone();
+                if !self.source.current_smtc_app_id.is_empty() {
+                    let app_id = self.source.current_smtc_app_id.clone();
                     if !self
                         .cfg
                         .smtc_blocked_apps
@@ -157,7 +157,7 @@ impl AppState {
             }
             cmd if (CMD_SMTC_PIN_BASE..CMD_SMTC_PIN_MAX).contains(&cmd) => {
                 let idx = cmd - CMD_SMTC_PIN_BASE;
-                if let Some(app_id) = self.menu_smtc_apps.get(idx).cloned() {
+                if let Some(app_id) = self.source.menu_smtc_apps.get(idx).cloned() {
                     self.cfg.smtc_pinned_app = Some(app_id.clone());
                     self.cfg
                         .smtc_blocked_apps
@@ -172,12 +172,12 @@ impl AppState {
                 }
             }
             CMD_REFETCH_LYRICS => {
-                if !self.track_title.is_empty() && !self.showcase_active {
+                if !self.track.title.is_empty() && !self.source.showcase_active {
                     let dur = self.clock.duration;
-                    let mut ctx = self.current_track_ctx.clone();
+                    let mut ctx = self.track.ctx.clone();
                     if ctx.title.is_empty() {
-                        ctx.title = self.track_title.clone();
-                        ctx.artist = self.track_artist.clone();
+                        ctx.title = self.track.title.clone();
+                        ctx.artist = self.track.artist.clone();
                         ctx.duration = dur;
                     }
                     let ov_key = self.current_query_override_key();
@@ -185,27 +185,31 @@ impl AppState {
                     self.delete_current_dsp_word_cache();
                     self.reset_dsp_word_cache_state();
                     clear_cached_entry_for_ctx(&ctx, dur, self.cfg.provider_config());
-                    self.ext_has_captions = false;
-                    self.has_online_lyrics = false;
-                    self.is_live_wall_mode = false;
-                    self.pending_fallback_cc = None;
-                    if !self.last_ext_video_id.is_empty() {
-                        self.suppress_cc_for_video = self.last_ext_video_id.clone();
+                    self.source.ext_has_captions = false;
+                    self.track.has_online_lyrics = false;
+                    self.track.is_live_wall_mode = false;
+                    self.track.pending_fallback_cc = None;
+                    if !self.source.last_ext_video_id.is_empty() {
+                        self.track.suppress_cc_for_video = self.source.last_ext_video_id.clone();
                     }
                     self.trigger_async_lyrics_lookup(ctx, true);
                     self.show_toast("Đang tìm lại lời (AMLL / LRCLIB / QQ / NetEase / Kugou)...");
                 }
             }
             CMD_CLEAR_OVERRIDE => {
-                if !self.track_sig.is_empty() {
+                if !self.track.sig.is_empty() {
                     let dur = self.clock.duration;
-                    clear_manual_override_for(&self.last_ext_video_id, &self.track_sig, dur);
-                    self.has_manual_override = false;
-                    self.has_online_lyrics = false;
-                    let mut ctx = self.current_track_ctx.clone();
+                    clear_manual_override_for(
+                        &self.source.last_ext_video_id,
+                        &self.track.sig,
+                        dur,
+                    );
+                    self.track.has_manual_override = false;
+                    self.track.has_online_lyrics = false;
+                    let mut ctx = self.track.ctx.clone();
                     if ctx.title.is_empty() {
-                        ctx.title = self.track_title.clone();
-                        ctx.artist = self.track_artist.clone();
+                        ctx.title = self.track.title.clone();
+                        ctx.artist = self.track.artist.clone();
                         ctx.duration = dur;
                     }
                     self.trigger_async_lyrics_lookup(ctx, true);

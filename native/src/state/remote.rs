@@ -2,23 +2,25 @@ use super::*;
 
 impl AppState {
     pub fn build_diagnostics(&self) -> DiagnosticsResponse {
-        let yt_url = if !self.last_ext_video_id.is_empty()
-            && !self.last_ext_video_id.starts_with("ytm:")
+        let yt_url = if !self.source.last_ext_video_id.is_empty()
+            && !self.source.last_ext_video_id.starts_with("ytm:")
         {
             let clean = self
+                .source
                 .last_ext_video_id
                 .strip_prefix("yttrk:")
                 .and_then(|r| r.split(':').next())
-                .unwrap_or(&self.last_ext_video_id);
+                .unwrap_or(&self.source.last_ext_video_id);
             format!("https://www.youtube.com/watch?v={clean}")
         } else {
             "(không phải YouTube / SMTC)".to_string()
         };
 
         let matching_cc = self
+            .track
             .ref_cc
             .as_ref()
-            .filter(|cc| !cc.video_id.is_empty() && cc.video_id == self.last_ext_video_id);
+            .filter(|cc| !cc.video_id.is_empty() && cc.video_id == self.source.last_ext_video_id);
         let cc_desc = match matching_cc {
             Some(cc) => format!(
                 "{} ({} dòng, lang={})",
@@ -28,29 +30,35 @@ impl AppState {
             ),
             None => format!(
                 "Chưa có (state={})",
-                if self.cc_fetch_state.is_empty() {
+                if self.track.cc_fetch_state.is_empty() {
                     "none"
                 } else {
-                    &self.cc_fetch_state
+                    &self.track.cc_fetch_state
                 }
             ),
         };
 
-        let cands_summary = if self.candidate_pool.is_empty() {
+        let cands_summary = if self.track.candidate_pool.is_empty() {
             "Không có".to_string()
         } else {
-            self.candidate_pool
+            self.track
+                .candidate_pool
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
                     let cc_pct = self
+                        .track
                         .candidate_cc_scores
                         .get(i)
                         .copied()
                         .flatten()
                         .map(|v| format!(" · CC {}%", (v * 100.0).round() as i32))
                         .unwrap_or_default();
-                    let mark = if i == self.active_candidate_idx { "*" } else { "" };
+                    let mark = if i == self.track.active_candidate_idx {
+                        "*"
+                    } else {
+                        ""
+                    };
                     format!(
                         "{mark}{} ({}, {:.0}s, đồng thuận {}{cc_pct})",
                         provider_display_name(&c.provider),
@@ -92,25 +100,29 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             self.cfg.low_ram_mode,
             self.cfg.auto_sync_with_cc,
             self.cfg.auto_sync_with_audio,
-            self.track_title,
-            self.track_artist,
+            self.track.title,
+            self.track.artist,
             self.clock.current_time(),
             self.clock.duration,
-            self.resolved_title,
-            self.resolved_artist,
-            self.resolved_source,
-            self.matched_title,
-            self.matched_artist,
-            self.source_badge,
-            if self.current_offset_ms >= 0 { "+" } else { "" },
-            self.current_offset_ms as f64 / 1000.0,
-            self.current_time_map.lyric_rate,
-            self.current_time_map.anchors.len(),
-            self.current_time_map.auto_synced,
-            if self.sync_status_badge.is_empty() {
+            self.track.resolved_title,
+            self.track.resolved_artist,
+            self.track.resolved_source,
+            self.track.matched_title,
+            self.track.matched_artist,
+            self.track.source_badge,
+            if self.track.current_offset_ms >= 0 {
+                "+"
+            } else {
+                ""
+            },
+            self.track.current_offset_ms as f64 / 1000.0,
+            self.track.current_time_map.lyric_rate,
+            self.track.current_time_map.anchors.len(),
+            self.track.current_time_map.auto_synced,
+            if self.track.sync_status_badge.is_empty() {
                 "Bình thường"
             } else {
-                &self.sync_status_badge
+                &self.track.sync_status_badge
             },
             self.audio_dsp_diag_summary(),
         ));
@@ -122,7 +134,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
     }
 
     pub fn build_menu_snapshot(&mut self) -> MenuSnapshot {
-        self.menu_smtc_apps = self
+        self.source.menu_smtc_apps = self
             .smtc_ctrl
             .filter
             .read()
@@ -130,17 +142,19 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             .unwrap_or_default();
         if let Some(ref pinned) = self.cfg.smtc_pinned_app {
             if !self
+                .source
                 .menu_smtc_apps
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(pinned))
             {
-                self.menu_smtc_apps.push(pinned.clone());
+                self.source.menu_smtc_apps.push(pinned.clone());
             }
         }
-        self.menu_smtc_apps
+        self.source
+            .menu_smtc_apps
             .truncate(CMD_SMTC_PIN_MAX - CMD_SMTC_PIN_BASE);
 
-        self.autostart_enabled = is_autostart_enabled();
+        self.ui.autostart_enabled = is_autostart_enabled();
         MenuSnapshot {
             locked: self.cfg.locked,
             display_mode: self.cfg.display_mode,
@@ -149,21 +163,21 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             smtc_pinned_app: self.cfg.smtc_pinned_app.clone(),
             smtc_blocked_apps: self.cfg.smtc_blocked_apps.clone(),
             visible: self.visible,
-            showcase_active: self.showcase_active,
-            track_title: self.track_title.clone(),
-            source_badge: self.source_badge.clone(),
-            current_offset_ms: self.current_offset_ms,
-            lyric_rate: self.current_time_map.lyric_rate,
-            anchors_count: self.current_time_map.anchors.len(),
-            has_manual_override: self.has_manual_override,
-            current_smtc_app_id: self.current_smtc_app_id.clone(),
-            menu_smtc_apps: self.menu_smtc_apps.clone(),
+            showcase_active: self.source.showcase_active,
+            track_title: self.track.title.clone(),
+            source_badge: self.track.source_badge.clone(),
+            current_offset_ms: self.track.current_offset_ms,
+            lyric_rate: self.track.current_time_map.lyric_rate,
+            anchors_count: self.track.current_time_map.anchors.len(),
+            has_manual_override: self.track.has_manual_override,
+            current_smtc_app_id: self.source.current_smtc_app_id.clone(),
+            menu_smtc_apps: self.source.menu_smtc_apps.clone(),
             update_latest_version: if matches!(
-                self.update_status.stage,
+                self.updater.status.stage,
                 UpdateStage::Available | UpdateStage::Error
-            ) && self.pending_release.is_some()
+            ) && self.updater.pending_release.is_some()
             {
-                self.update_status.latest_version.clone()
+                self.updater.status.latest_version.clone()
             } else {
                 None
             },
@@ -172,17 +186,18 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
 
     pub fn build_remote_state(&self) -> AppRemoteState {
         let eff_t = self.effective_lyric_time();
-        let active_line_idx = if self.lines.is_empty() {
+        let active_line_idx = if self.track.lines.is_empty() {
             None
         } else {
-            let next = self.lines.partition_point(|l| l.start_time <= eff_t);
+            let next = self.track.lines.partition_point(|l| l.start_time <= eff_t);
             Some(next.saturating_sub(1))
         };
-        let sync_preview_lines = if !self.is_live_wall_mode
-            && !self.showcase_active
-            && !self.lines.is_empty()
+        let sync_preview_lines = if !self.track.is_live_wall_mode
+            && !self.source.showcase_active
+            && !self.track.lines.is_empty()
         {
-            self.lines
+            self.track
+                .lines
                 .iter()
                 .enumerate()
                 .take(140)
@@ -196,12 +211,14 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             Vec::new()
         };
 
-        let candidate_choices: Vec<CandidateChoiceInfo> = if !self.showcase_active {
-            self.candidate_pool
+        let candidate_choices: Vec<CandidateChoiceInfo> = if !self.source.showcase_active {
+            self.track
+                .candidate_pool
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
                     let cc_pct = self
+                        .track
                         .candidate_cc_scores
                         .get(i)
                         .copied()
@@ -216,7 +233,8 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                         duration_sec: c.matched_duration,
                         consensus_count: c.consensus_count,
                         cc_match_pct: cc_pct,
-                        is_active: i == self.active_candidate_idx && self.has_online_lyrics,
+                        is_active: i == self.track.active_candidate_idx
+                            && self.track.has_online_lyrics,
                     }
                 })
                 .collect()
@@ -226,19 +244,19 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         AppRemoteState {
             ok: true,
             app_version: env!("CARGO_PKG_VERSION"),
-            track_title: self.track_title.clone(),
-            track_artist: self.track_artist.clone(),
-            source_badge: self.source_badge.clone(),
-            status_hint: self.status_hint.clone(),
-            bubbles_count: self.bubbles.len(),
+            track_title: self.track.title.clone(),
+            track_artist: self.track.artist.clone(),
+            source_badge: self.track.source_badge.clone(),
+            status_hint: self.track.status_hint.clone(),
+            bubbles_count: self.track.bubbles.len(),
             is_playing: self.clock.is_playing,
-            showcase_active: self.showcase_active,
-            has_manual_override: self.has_manual_override,
-            current_offset_ms: self.current_offset_ms,
-            lyric_rate: self.current_time_map.lyric_rate,
-            version_kind: self.current_version_kind,
-            is_reference_fallback: self.is_reference_fallback,
-            anchors_count: self.current_time_map.anchors.len(),
+            showcase_active: self.source.showcase_active,
+            has_manual_override: self.track.has_manual_override,
+            current_offset_ms: self.track.current_offset_ms,
+            lyric_rate: self.track.current_time_map.lyric_rate,
+            version_kind: self.track.current_version_kind,
+            is_reference_fallback: self.track.is_reference_fallback,
+            anchors_count: self.track.current_time_map.anchors.len(),
             active_line_idx,
             sync_preview_lines,
             visible: self.visible,
@@ -269,19 +287,19 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             enable_kugou: self.cfg.enable_kugou,
             auto_sync_with_cc: self.cfg.auto_sync_with_cc,
             auto_sync_with_audio: self.cfg.auto_sync_with_audio,
-            sync_status_badge: self.sync_status_badge.clone(),
+            sync_status_badge: self.track.sync_status_badge.clone(),
             candidate_choices,
-            resolved_title: self.resolved_title.clone(),
-            resolved_artist: self.resolved_artist.clone(),
-            resolved_source: self.resolved_source.clone(),
-            resolved_providers: self.resolved_providers.clone(),
-            matched_title: self.matched_title.clone(),
-            matched_artist: self.matched_artist.clone(),
+            resolved_title: self.track.resolved_title.clone(),
+            resolved_artist: self.track.resolved_artist.clone(),
+            resolved_source: self.track.resolved_source.clone(),
+            resolved_providers: self.track.resolved_providers.clone(),
+            matched_title: self.track.matched_title.clone(),
+            matched_artist: self.track.matched_artist.clone(),
             has_query_override: self
                 .cfg
                 .get_track_query_override(&self.current_query_override_key())
                 .is_some(),
-            update_status: self.update_status.clone(),
+            update_status: self.updater.status.clone(),
         }
     }
 
@@ -294,14 +312,17 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             self.adjust_offset(delta, false);
         } else if let Some(val) = patch.offset_ms {
             let next = val.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
-            self.current_offset_ms = next;
-            self.current_time_map.set_offset_ms(next);
-            if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
+            self.track.current_offset_ms = next;
+            self.track.current_time_map.set_offset_ms(next);
+            if !self.track.sig.is_empty()
+                && !self.source.showcase_active
+                && self.track.sig != "showcase"
+            {
                 self.cfg.set_track_time_map_for(
-                    &self.last_ext_video_id,
-                    &self.track_sig,
+                    &self.source.last_ext_video_id,
+                    &self.track.sig,
                     self.clock.duration,
-                    &self.current_time_map,
+                    &self.track.current_time_map,
                 );
                 config_dirty = true;
             }
@@ -333,13 +354,13 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         if let Some(vis) = patch.visible {
             if vis != self.visible {
                 self.visible = vis;
-                let effective_vis = self.visible && !self.fullscreen_hidden;
+                let effective_vis = self.visible && !self.ui.fullscreen_hidden;
                 if effective_vis {
                     self.ensure_pacer();
                 } else {
                     self.stop_pacer();
                     self.renderer.trim_gpu_memory();
-                    self.was_idle_trimmed = true;
+                    self.ui.was_idle_trimmed = true;
                 }
                 actions.extend(self.refresh_audio_dsp_state());
                 actions.push(WindowAction::SetVisible(effective_vis));
@@ -498,11 +519,11 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             let live = is_autostart_enabled();
             if v != live {
                 match set_autostart_enabled(v) {
-                    Ok(()) => self.autostart_enabled = v,
+                    Ok(()) => self.ui.autostart_enabled = v,
                     Err(e) => logger::log_warn(&format!("Remote autostart toggle failed: {e}")),
                 }
             } else {
-                self.autostart_enabled = live;
+                self.ui.autostart_enabled = live;
             }
         }
         if let Some(v) = patch.auto_check_updates {
@@ -510,7 +531,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 self.cfg.auto_check_updates = v;
                 config_dirty = true;
                 if !v {
-                    if let Some(h) = self.startup_update_abort.take() {
+                    if let Some(h) = self.updater.startup_abort.take() {
                         h.abort();
                     }
                 }
@@ -572,26 +593,26 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !trimmed_t.is_empty() && !self.showcase_active {
+            if !trimmed_t.is_empty() && !self.source.showcase_active {
                 let key = self.current_query_override_key();
                 self.cfg
                     .set_track_query_override(&key, trimmed_t.clone(), trimmed_a.clone());
                 config_dirty = true;
-                self.ext_has_captions = false;
-                self.has_online_lyrics = false;
-                self.is_live_wall_mode = false;
-                self.pending_fallback_cc = None;
-                if !self.last_ext_video_id.is_empty() {
-                    self.suppress_cc_for_video = self.last_ext_video_id.clone();
+                self.source.ext_has_captions = false;
+                self.track.has_online_lyrics = false;
+                self.track.is_live_wall_mode = false;
+                self.track.pending_fallback_cc = None;
+                if !self.source.last_ext_video_id.is_empty() {
+                    self.track.suppress_cc_for_video = self.source.last_ext_video_id.clone();
                 }
-                let mut ctx = self.current_track_ctx.clone();
+                let mut ctx = self.track.ctx.clone();
                 if ctx.title.is_empty() {
-                    ctx.title = self.track_title.clone();
-                    ctx.artist = self.track_artist.clone();
+                    ctx.title = self.track.title.clone();
+                    ctx.artist = self.track.artist.clone();
                     ctx.duration = self.clock.duration;
                 }
                 ctx.manual_override = Some((trimmed_t.clone(), trimmed_a));
-                self.current_track_ctx = ctx.clone();
+                self.track.ctx = ctx.clone();
                 self.trigger_async_lyrics_lookup(ctx, true);
                 self.show_toast(format!("Đang tìm lời theo tên đã sửa: {trimmed_t}"));
             }
@@ -616,9 +637,9 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                     let key = self.current_query_override_key();
                     self.cfg.clear_track_query_override(&key);
                     config_dirty = true;
-                    if !self.track_title.is_empty() && !self.showcase_active {
-                        self.current_track_ctx.manual_override = None;
-                        let ctx = self.current_track_ctx.clone();
+                    if !self.track.title.is_empty() && !self.source.showcase_active {
+                        self.track.ctx.manual_override = None;
+                        let ctx = self.track.ctx.clone();
                         self.trigger_async_lyrics_lookup(ctx, true);
                         self.show_toast("Đã xóa tên bài sửa tay · Tự nhận diện lại");
                     }
@@ -630,15 +651,14 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         if config_dirty {
             if silent {
                 // Debounce rapid slider/color-picker drags (300ms) instead of blocking UI thread every 65ms
-                self.config_save_pending = true;
+                self.ui.config_save_pending = true;
                 actions.push(WindowAction::ScheduleConfigSave);
             } else {
-                self.config_save_pending = false;
+                self.ui.config_save_pending = false;
                 save_config(&self.cfg);
             }
         }
         self.ensure_pacer();
         actions
     }
-
 }

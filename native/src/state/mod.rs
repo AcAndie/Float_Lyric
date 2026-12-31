@@ -1,10 +1,13 @@
 mod events;
 mod menu_actions;
 mod remote;
+mod types;
+
+pub use types::*;
 
 use crate::align::{
     align_plain_to_cc_prepared, align_synced_to_cc_prepared, score_candidate_against_cc_prepared,
-    AlignmentResult, PreparedCcIndex,
+    PreparedCcIndex,
 };
 use crate::audio_capture::{
     load_vocal_energy, AudioCaptureController, AudioCaptureState, DspSessionMode, DspSyncEvent,
@@ -51,9 +54,7 @@ use crate::providers::metadata::TrackContext;
 use crate::providers::{classify_version_kind, detect_version_tags, token_similarity, VersionKind};
 use crate::renderer::{Direct2DRenderer, RenderSnapshot};
 use crate::smtc::{friendly_app_label, SmtcController, SmtcSnapshot};
-use crate::updater::{
-    self, ReleaseInfo, UpdateEvent, UpdateStage, UpdateStatus, CURRENT_VERSION, GITHUB_REPO,
-};
+use crate::updater::{self, UpdateEvent, UpdateStage, CURRENT_VERSION, GITHUB_REPO};
 use crate::window::{
     compute_corner_pos, is_fullscreen_app_active, VsyncPacer, WakeSender, WindowAction,
 };
@@ -484,87 +485,11 @@ pub struct AppState {
     pub start_instant: Instant,
     pub last_frame_instant: Instant,
 
-    // Current track & lyrics
-    pub track_title: String,
-    pub track_artist: String,
-    pub track_sig: String,
-    pub resolved_title: String,
-    pub resolved_artist: String,
-    pub resolved_source: String,
-    pub resolved_providers: Vec<String>,
-    pub resolved_iso_lang: String,
-    pub matched_title: String,
-    pub matched_artist: String,
-    pub current_track_ctx: TrackContext,
-    pub pending_fallback_cc: Option<(Vec<YoutubeCaptionCue>, Option<String>)>,
-    /// Hidden YouTube CC / Auto-ASR reference retained for the current video (NEVER overwritten by online lyrics!)
-    pub ref_cc: Option<ReferenceCc>,
-    pub cc_fetch_state: String,
-    /// Multi-provider candidate pool for CC text verification & 1-click candidate switching
-    pub candidate_pool: Vec<MatchedLyrics>,
-    pub candidate_cc_scores: Vec<Option<f64>>,
-    pub active_candidate_idx: usize,
-    pub user_picked_candidate: bool,
-    pub pending_provider_sync_hint: Option<AlignmentResult>,
-    pub sync_status_badge: String,
-    pub last_auto_aligned_key: String,
-    /// True once online/AI synced lyrics have loaded for the active track (blocks YT CC & Live DOM CC from overwriting!)
-    pub has_online_lyrics: bool,
-    /// Video ID for which the user explicitly requested online/AI lyrics (blocks YT CC hijack)
-    pub suppress_cc_for_video: String,
-    pub source_badge: String,
-    pub status_hint: String,
-    pub bubbles: Vec<LyricWordBubble>,
-    pub lines: Vec<SyncedLine>,
-    pub is_live_wall_mode: bool,
-    pub live_seq: u64,
-    pub last_live_caption: String,
-    pub current_offset_ms: i32,
-    pub current_time_map: LyricTimeMap,
-    pub current_version_kind: VersionKind,
-    pub is_reference_fallback: bool,
-    pub reference_orig_duration: Option<f64>,
-    pub lookup_token: u64,
-    pub active_lookup_handle: Option<tokio::task::JoinHandle<()>>,
-    pub lookup_in_flight: bool,
-    pub lookup_started_at: Option<Instant>,
-    pub showcase_active: bool,
-    pub showcase_prev_video_id: String,
-    pub showcase_prev_sig: String,
-    pub has_manual_override: bool,
-    pub playback_stopped: bool,
-
-    // Source arbitration (YouTube Extension takes priority while active)
-    pub last_ext_update: Option<Instant>,
-    pub last_ext_video_id: String,
-    pub ext_driving: bool,
-    pub browser_bg_protected: bool,
-    pub browser_bg_protected_sig: String,
-    pub browser_bg_protected_title: String,
-    pub active_ext_tab_id: Option<i64>,
-    pub active_ext_playing_at: Option<Instant>,
-    pub ext_has_captions: bool,
-    pub ext_cc_user_enabled: bool,
-    pub was_in_ad: bool,
-    pub latest_smtc_snapshot: Option<SmtcSnapshot>,
-    pub current_smtc_app_id: String,
-    pub menu_smtc_apps: Vec<String>,
-    pub autostart_enabled: bool,
-
-    // Smooth pause fade, locked hover-dim, fullscreen auto-hide & toast
-    pub paused_since: Option<Instant>,
-    pub pause_fade_timer_armed: bool,
-    pub idle_poll_timer_armed: bool,
-    pub config_save_pending: bool,
-    pub paused_fade_alpha: f32,
-    pub hover_dim_alpha: f32,
-    pub last_fs_check: Instant,
-    pub in_fullscreen_app: bool,
-    pub fullscreen_hidden: bool,
-    pub in_size_move: bool,
-    pub was_idle_trimmed: bool,
-    pub toast_text: String,
-    pub toast_until: Option<Instant>,
+    pub track: TrackSessionState,
+    pub dsp: DspSessionState,
+    pub source: SourceArbitrationState,
+    pub ui: OverlayUiState,
+    pub updater: UpdateCheckState,
 
     // Async background channels (single-threaded Tokio Handle + graceful shutdown trigger)
     pub rt: tokio::runtime::Handle,
@@ -575,28 +500,6 @@ pub struct AppState {
     pub audio_ctrl: AudioCaptureController,
     pub dsp_rx: UnboundedReceiver<DspSyncEvent>,
     pub shared_vocal_energy: Arc<AtomicU32>,
-    pub dsp_capture_state: AudioCaptureState,
-    pub dsp_track_gen: u64,
-    pub dsp_active_session_key: String,
-    pub dsp_cc_grace_started_at: Option<Instant>,
-    pub dsp_grace_timer_armed: bool,
-    pub dsp_session_time_map: Option<LyricTimeMap>,
-    pub dsp_pause_hold_sec: Option<f64>,
-    pub dsp_plain_pos: Option<f64>,
-    pub dsp_visual_offset_bias_sec: f64,
-    pub dsp_last_lock_kind: Option<DspLockKind>,
-    pub dsp_last_clock_sync: Instant,
-    pub plain_upgraded_by_cc: bool,
-    pub dsp_word_cache_key: String,
-    pub dsp_word_cache_complete: bool,
-    pub dsp_learned_from_cache: bool,
-    pub dsp_applied_word_timings: bool,
-    pub dsp_eligible_line_count: usize,
-    pub dsp_learned_confidences: HashMap<usize, f32>,
-    pub dsp_session_learned_words: HashMap<usize, (Option<String>, CachedLineWords)>,
-    pub dsp_session_audible_sec: f64,
-    pub dsp_worker_audible_sec: f64,
-    pub dsp_word_attempt_recorded: bool,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
     pub diag_rx: UnboundedReceiver<tokio::sync::oneshot::Sender<DiagnosticsResponse>>,
@@ -605,10 +508,6 @@ pub struct AppState {
     pub lyrics_tx: WakeSender<LyricsReadyMsg>,
     pub lyrics_rx: UnboundedReceiver<LyricsReadyMsg>,
     pub notice_rx: UnboundedReceiver<String>,
-    pub update_status: UpdateStatus,
-    pub pending_release: Option<ReleaseInfo>,
-    pub update_check_user_initiated: bool,
-    pub startup_update_abort: Option<tokio::task::AbortHandle>,
     pub update_tx: WakeSender<UpdateEvent>,
     pub update_rx: UnboundedReceiver<UpdateEvent>,
 }
@@ -631,14 +530,14 @@ impl AppState {
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast_text = msg.into();
-        self.toast_until = Some(Instant::now() + Duration::from_millis(2300));
+        self.ui.toast_text = msg.into();
+        self.ui.toast_until = Some(Instant::now() + Duration::from_millis(2300));
         self.ensure_pacer();
     }
 
     pub fn ensure_pacer(&mut self) {
         if self.visible {
-            self.was_idle_trimmed = false;
+            self.ui.was_idle_trimmed = false;
             self.pacer.set_active(true);
         }
     }
@@ -648,8 +547,8 @@ impl AppState {
     }
 
     pub fn flush_pending_config_save(&mut self) {
-        if self.config_save_pending {
-            self.config_save_pending = false;
+        if self.ui.config_save_pending {
+            self.ui.config_save_pending = false;
             save_config(&self.cfg);
         }
     }
@@ -672,12 +571,7 @@ impl AppState {
     }
 
     fn cancel_active_lookup(&mut self) {
-        self.lookup_token += 1;
-        self.lookup_in_flight = false;
-        self.lookup_started_at = None;
-        if let Some(handle) = self.active_lookup_handle.take() {
-            handle.abort();
-        }
+        self.track.cancel_active_lookup();
     }
 
     /// Shared track-identity & lyric-candidate reset called across every track transition
@@ -685,34 +579,9 @@ impl AppState {
     /// so no stale metadata, candidate pool, or lookup state leaks across tracks.
     fn reset_track_lyric_state(&mut self, clear_ref_cc: bool) {
         self.flush_dsp_word_cache();
-        self.reset_dsp_word_cache_state();
-        self.resolved_title.clear();
-        self.resolved_artist.clear();
-        self.resolved_source.clear();
-        self.resolved_providers.clear();
-        self.resolved_iso_lang.clear();
-        self.matched_title.clear();
-        self.matched_artist.clear();
-        self.pending_fallback_cc = None;
-        if clear_ref_cc {
-            self.ref_cc = None;
-            self.cc_fetch_state.clear();
-        }
-        self.candidate_pool.clear();
-        self.candidate_cc_scores.clear();
-        self.active_candidate_idx = 0;
-        self.plain_upgraded_by_cc = false;
+        self.dsp.reset_word_cache_state();
+        self.track.reset_lyric_state(clear_ref_cc);
         self.reset_audio_dsp_session();
-        self.user_picked_candidate = false;
-        self.pending_provider_sync_hint = None;
-        self.sync_status_badge.clear();
-        self.last_auto_aligned_key.clear();
-        self.has_online_lyrics = false;
-        self.suppress_cc_for_video.clear();
-        self.is_reference_fallback = false;
-        self.reference_orig_duration = None;
-        self.bubbles.clear();
-        self.lines.clear();
         self.renderer.clear_word_cache();
         self.set_preferred_cc_lang("", "");
     }
@@ -721,75 +590,76 @@ impl AppState {
         self.cancel_active_lookup();
         self.clock.reset(0.0, false, 0.0, 1.0);
         self.reset_track_lyric_state(true);
-        self.track_title.clear();
-        self.track_artist.clear();
-        self.track_sig.clear();
-        self.current_track_ctx = TrackContext::default();
-        self.source_badge.clear();
-        self.last_ext_video_id.clear();
+        self.track.title.clear();
+        self.track.artist.clear();
+        self.track.sig.clear();
+        self.track.ctx = TrackContext::default();
+        self.track.source_badge.clear();
+        self.source.last_ext_video_id.clear();
         self.set_active_caption_video("");
-        self.last_ext_update = None;
-        self.ext_driving = false;
-        self.browser_bg_protected = false;
-        self.browser_bg_protected_sig.clear();
-        self.browser_bg_protected_title.clear();
-        self.active_ext_tab_id = None;
-        self.active_ext_playing_at = None;
-        self.last_live_caption.clear();
+        self.source.last_ext_update = None;
+        self.source.ext_driving = false;
+        self.source.browser_bg_protected = false;
+        self.source.browser_bg_protected_sig.clear();
+        self.source.browser_bg_protected_title.clear();
+        self.source.active_ext_tab_id = None;
+        self.source.active_ext_playing_at = None;
+        self.track.last_live_caption.clear();
         self.audio_ctrl.stop_capture();
-        self.dsp_capture_state = AudioCaptureState::Idle;
+        self.dsp.capture_state = AudioCaptureState::Idle;
         self.reset_audio_dsp_session();
-        self.ext_has_captions = false;
-        self.ext_cc_user_enabled = false;
-        self.was_in_ad = false;
-        self.has_manual_override = false;
-        self.is_live_wall_mode = false;
-        self.current_offset_ms = 0;
-        self.current_time_map = LyricTimeMap::default();
-        self.current_version_kind = VersionKind::Original;
-        self.playback_stopped = true;
-        self.status_hint =
+        self.source.ext_has_captions = false;
+        self.source.ext_cc_user_enabled = false;
+        self.source.was_in_ad = false;
+        self.track.has_manual_override = false;
+        self.track.is_live_wall_mode = false;
+        self.track.current_offset_ms = 0;
+        self.track.current_time_map = LyricTimeMap::default();
+        self.track.current_version_kind = VersionKind::Original;
+        self.source.playback_stopped = true;
+        self.track.status_hint =
             "Đang chờ nhạc từ YouTube / Spotify...\nChuột phải để chạy thử hoặc tùy chỉnh"
                 .to_string();
         self.ensure_pacer();
     }
 
     pub fn apply_smtc_snapshot(&mut self, snap: SmtcSnapshot) {
-        self.current_smtc_app_id = snap.source_app_id.clone();
+        self.source.current_smtc_app_id = snap.source_app_id.clone();
 
         if snap.is_stopped {
-            if !self.track_sig.is_empty() || !self.bubbles.is_empty() {
+            if !self.track.sig.is_empty() || !self.track.bubbles.is_empty() {
                 self.clear_stopped_playback();
             }
             return;
         }
 
-        self.playback_stopped = false;
+        self.source.playback_stopped = false;
         let sig = track_signature(&snap.title, &snap.artist);
         let dur_jumped = self.clock.duration > 5.0
             && snap.duration > 5.0
             && (snap.duration - self.clock.duration).abs() > 12.0;
-        let changed = sig != self.track_sig || dur_jumped;
+        let changed = sig != self.track.sig || dur_jumped;
 
         if changed {
             self.cancel_active_lookup();
             self.reset_track_lyric_state(true);
-            self.track_title = snap.title.clone();
-            self.track_artist = snap.artist.clone();
-            self.track_sig = sig.clone();
-            self.current_version_kind =
-                classify_version_kind(&detect_version_tags(&format!("{} {}", snap.title, snap.artist)));
-            self.is_live_wall_mode = false;
-            self.ext_has_captions = false;
-            self.ext_cc_user_enabled = false;
-            self.has_manual_override = has_manual_override(&sig, snap.duration);
-            self.last_ext_video_id.clear();
+            self.track.title = snap.title.clone();
+            self.track.artist = snap.artist.clone();
+            self.track.sig = sig.clone();
+            self.track.current_version_kind = classify_version_kind(&detect_version_tags(
+                &format!("{} {}", snap.title, snap.artist),
+            ));
+            self.track.is_live_wall_mode = false;
+            self.source.ext_has_captions = false;
+            self.source.ext_cc_user_enabled = false;
+            self.track.has_manual_override = has_manual_override(&sig, snap.duration);
+            self.source.last_ext_video_id.clear();
             self.set_active_caption_video("");
-            self.current_time_map = self.cfg.get_track_time_map(&sig, snap.duration);
-            self.current_offset_ms = self.current_time_map.offset_ms;
-            self.lines.clear();
+            self.track.current_time_map = self.cfg.get_track_time_map(&sig, snap.duration);
+            self.track.current_offset_ms = self.track.current_time_map.offset_ms;
+            self.track.lines.clear();
             self.renderer.clear_word_cache();
-            self.source_badge = friendly_app_label(&snap.source_app_id);
+            self.track.source_badge = friendly_app_label(&snap.source_app_id);
             self.clock
                 .reset(snap.position, snap.is_playing, snap.duration, snap.playback_rate);
             if snap.is_playing {
@@ -804,7 +674,7 @@ impl AppState {
                 manual_override: self.cfg.get_track_query_override(&sig),
                 ..Default::default()
             };
-            self.current_track_ctx = ctx.clone();
+            self.track.ctx = ctx.clone();
             self.trigger_async_lyrics_lookup(ctx, false);
         } else {
             if snap.duration > 5.0 {
@@ -817,11 +687,11 @@ impl AppState {
                 let ts_opt = (snap.last_updated_unix_ms > 0).then_some(snap.last_updated_unix_ms);
                 self.clock.sync_position(snap.position, ts_opt, false);
                 if (self.clock.current_time() - prev_t).abs() > 1.0
-                    && !self.dsp_active_session_key.is_empty()
+                    && !self.dsp.active_session_key.is_empty()
                 {
-                    self.dsp_pause_hold_sec = None;
+                    self.dsp.pause_hold_sec = None;
                     self.audio_ctrl.sync_clock(
-                        self.dsp_track_gen,
+                        self.dsp.track_gen,
                         self.clock.current_time(),
                         self.clock.playback_rate(),
                         true,
@@ -851,21 +721,22 @@ impl AppState {
 
     pub fn effective_lyric_time(&self) -> f64 {
         let media_t = self.clock.current_time();
-        if self.is_live_wall_mode || self.showcase_active {
-            (media_t + (self.current_offset_ms as f64) / 1000.0).max(0.0)
+        if self.track.is_live_wall_mode || self.source.showcase_active {
+            (media_t + (self.track.current_offset_ms as f64) / 1000.0).max(0.0)
         } else if self.active_candidate_is_plain() {
-            if let Some(plain_t) = self.dsp_plain_pos {
+            if let Some(plain_t) = self.dsp.plain_pos {
                 plain_t.max(0.0)
             } else {
-                self.current_time_map.media_to_lyric(media_t)
+                self.track.current_time_map.media_to_lyric(media_t)
             }
         } else {
             let tm = self
-                .dsp_session_time_map
+                .dsp
+                .session_time_map
                 .as_ref()
-                .unwrap_or(&self.current_time_map);
-            let mut eff = (tm.media_to_lyric(media_t) + self.dsp_visual_offset_bias_sec).max(0.0);
-            if let Some(hold) = self.dsp_pause_hold_sec {
+                .unwrap_or(&self.track.current_time_map);
+            let mut eff = (tm.media_to_lyric(media_t) + self.dsp.visual_offset_bias_sec).max(0.0);
+            if let Some(hold) = self.dsp.pause_hold_sec {
                 eff = eff.min(hold);
             }
             eff
@@ -874,33 +745,41 @@ impl AppState {
 
     pub(crate) fn active_candidate_is_plain(&self) -> bool {
         let cand_is_plain = self
+            .track
             .candidate_pool
-            .get(self.active_candidate_idx)
+            .get(self.track.active_candidate_idx)
             .is_some_and(|c| c.is_plain);
         is_effective_plain(
             cand_is_plain,
-            self.plain_upgraded_by_cc,
-            self.current_time_map.effective_auto_sync_source(),
+            self.track.plain_upgraded_by_cc,
+            self.track.current_time_map.effective_auto_sync_source(),
         )
     }
 
     pub(crate) fn active_candidate_can_learn_words(&self) -> bool {
-        let Some(cand) = self.candidate_pool.get(self.active_candidate_idx) else {
+        let Some(cand) = self
+            .track
+            .candidate_pool
+            .get(self.track.active_candidate_idx)
+        else {
             return false;
         };
         cand.format == LyricFormat::Lrc
             && !cand.is_plain
             && cand.provider != "override"
-            && !self.has_manual_override
+            && !self.track.has_manual_override
             && !lrc_has_enhanced_word_tags(&cand.raw_lrc)
-            && count_eligible_word_lines(&self.lines, &self.bubbles) > 0
+            && count_eligible_word_lines(&self.track.lines, &self.track.bubbles) > 0
     }
 
     fn current_candidate_dsp_word_cache_key(&self) -> Option<String> {
-        let cand = self.candidate_pool.get(self.active_candidate_idx)?;
+        let cand = self
+            .track
+            .candidate_pool
+            .get(self.track.active_candidate_idx)?;
         Some(dsp_word_cache_key(
-            &self.last_ext_video_id,
-            &self.track_sig,
+            &self.source.last_ext_video_id,
+            &self.track.sig,
             self.clock.duration,
             &cand.provider,
             &cand.raw_lrc,
@@ -908,20 +787,16 @@ impl AppState {
     }
 
     pub(crate) fn reset_dsp_word_cache_state(&mut self) {
-        self.dsp_word_cache_key.clear();
-        self.dsp_word_cache_complete = false;
-        self.dsp_learned_from_cache = false;
-        self.dsp_applied_word_timings = false;
-        self.dsp_eligible_line_count = 0;
-        self.dsp_learned_confidences.clear();
-        self.dsp_session_learned_words.clear();
-        self.dsp_session_audible_sec = 0.0;
-        self.dsp_worker_audible_sec = 0.0;
-        self.dsp_word_attempt_recorded = false;
+        self.dsp.reset_word_cache_state();
     }
 
     fn restore_active_candidate_lrc_bubbles(&mut self) {
-        let Some(cand) = self.candidate_pool.get(self.active_candidate_idx).cloned() else {
+        let Some(cand) = self
+            .track
+            .candidate_pool
+            .get(self.track.active_candidate_idx)
+            .cloned()
+        else {
             return;
         };
         let fmt = if cand.is_plain {
@@ -936,17 +811,17 @@ impl AppState {
         };
         let restored = parse_any_lyrics(&cand.raw_lrc, fmt, cand.secondary_lrc.as_deref(), dur_hint);
         if !restored.bubbles.is_empty() {
-            self.bubbles = restored.bubbles;
-            self.lines = restored.lines;
+            self.track.bubbles = restored.bubbles;
+            self.track.lines = restored.lines;
             self.renderer.clear_word_cache();
         }
     }
 
     pub(crate) fn apply_dsp_word_cache_if_eligible(&mut self) {
         if !self.cfg.auto_sync_with_audio
-            || !self.has_online_lyrics
-            || self.showcase_active
-            || self.is_live_wall_mode
+            || !self.track.has_online_lyrics
+            || self.source.showcase_active
+            || self.track.is_live_wall_mode
             || !self.active_candidate_can_learn_words()
         {
             return;
@@ -954,27 +829,24 @@ impl AppState {
         let Some(key) = self.current_candidate_dsp_word_cache_key() else {
             return;
         };
-        if key == self.dsp_word_cache_key {
+        if key == self.dsp.word_cache_key {
             return;
         }
-        self.dsp_word_cache_key = key.clone();
-        self.dsp_word_cache_complete = false;
-        self.dsp_learned_from_cache = false;
-        self.dsp_applied_word_timings = false;
-        self.dsp_eligible_line_count = count_eligible_word_lines(&self.lines, &self.bubbles);
-        self.dsp_learned_confidences.clear();
-        self.dsp_session_learned_words.clear();
-        self.dsp_session_audible_sec = 0.0;
-        self.dsp_worker_audible_sec = 0.0;
-        self.dsp_word_attempt_recorded = false;
+        self.dsp.reset_word_cache_state();
+        self.dsp.word_cache_key = key.clone();
+        self.dsp.eligible_line_count =
+            count_eligible_word_lines(&self.track.lines, &self.track.bubbles);
 
         if let Some(entry) = load_dsp_word_cache_in(&dsp_word_cache_dir(), &key) {
-            let (confs, applied) =
-                apply_dsp_word_cache_entry(&self.lines, &mut self.bubbles, &entry);
-            self.dsp_word_cache_complete = entry.complete;
-            self.dsp_learned_from_cache = !entry.lines.is_empty() && applied > 0;
-            self.dsp_applied_word_timings = applied > 0;
-            self.dsp_learned_confidences = confs;
+            let (confs, applied) = apply_dsp_word_cache_entry(
+                &self.track.lines,
+                &mut self.track.bubbles,
+                &entry,
+            );
+            self.dsp.word_cache_complete = entry.complete;
+            self.dsp.learned_from_cache = !entry.lines.is_empty() && applied > 0;
+            self.dsp.applied_word_timings = applied > 0;
+            self.dsp.learned_confidences = confs;
             if applied > 0 {
                 self.renderer.clear_word_cache();
             }
@@ -990,30 +862,30 @@ impl AppState {
 
     pub fn flush_dsp_word_cache(&mut self) {
         let dir = dsp_word_cache_dir();
-        let total_audible_sec = self.dsp_session_audible_sec + self.dsp_worker_audible_sec;
+        let total_audible_sec = self.dsp.session_audible_sec + self.dsp.worker_audible_sec;
         let saved = flush_dsp_word_cache_in(
             &dir,
-            &self.dsp_word_cache_key,
-            &mut self.dsp_word_cache_complete,
-            self.dsp_eligible_line_count,
-            &mut self.dsp_session_learned_words,
+            &self.dsp.word_cache_key,
+            &mut self.dsp.word_cache_complete,
+            self.dsp.eligible_line_count,
+            &mut self.dsp.session_learned_words,
             total_audible_sec,
-            &mut self.dsp_word_attempt_recorded,
+            &mut self.dsp.word_attempt_recorded,
         );
         if saved {
             logger::log_info(&format!(
                 "DSP word cache flushed: key={} words={}/{} complete={}",
-                self.dsp_word_cache_key,
-                self.dsp_learned_confidences.len(),
-                self.dsp_eligible_line_count,
-                self.dsp_word_cache_complete
+                self.dsp.word_cache_key,
+                self.dsp.learned_confidences.len(),
+                self.dsp.eligible_line_count,
+                self.dsp.word_cache_complete
             ));
         }
     }
 
     fn delete_current_dsp_word_cache(&self) {
-        let key_opt = if !self.dsp_word_cache_key.is_empty() {
-            Some(self.dsp_word_cache_key.clone())
+        let key_opt = if !self.dsp.word_cache_key.is_empty() {
+            Some(self.dsp.word_cache_key.clone())
         } else {
             self.current_candidate_dsp_word_cache_key()
         };
@@ -1023,48 +895,38 @@ impl AppState {
     }
 
     pub fn reset_audio_dsp_session(&mut self) {
-        commit_worker_audible_progress(
-            &mut self.dsp_session_audible_sec,
-            &mut self.dsp_worker_audible_sec,
-        );
-        self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
-        self.dsp_session_time_map = None;
-        self.dsp_pause_hold_sec = None;
-        self.dsp_plain_pos = None;
-        self.dsp_visual_offset_bias_sec = 0.0;
-        self.dsp_last_lock_kind = None;
-        self.dsp_active_session_key.clear();
-        self.dsp_cc_grace_started_at = None;
-        if self.sync_status_badge.starts_with("🎧 DSP:") {
-            self.sync_status_badge.clear();
+        self.dsp.reset_session();
+        if self.track.sync_status_badge.starts_with("🎧 DSP:") {
+            self.track.sync_status_badge.clear();
         }
     }
 
     pub(crate) fn should_run_audio_dsp(&self, now: Instant) -> DspRunDecision {
         let grace_elapsed_ms = self
-            .dsp_cc_grace_started_at
+            .dsp
+            .cc_grace_started_at
             .map(|t| now.saturating_duration_since(t).as_millis() as u64)
             .unwrap_or(0);
         let input = DspRunInput {
             auto_sync_with_audio: self.cfg.auto_sync_with_audio,
             auto_sync_with_cc: self.cfg.auto_sync_with_cc,
             is_playing: self.clock.is_playing,
-            playback_stopped: self.playback_stopped,
+            playback_stopped: self.source.playback_stopped,
             visible: self.visible,
-            fullscreen_hidden: self.fullscreen_hidden,
-            showcase_active: self.showcase_active,
-            is_live_wall_mode: self.is_live_wall_mode,
-            has_online_lyrics: self.has_online_lyrics,
-            ext_has_captions: self.ext_has_captions,
-            has_lines: !self.lines.is_empty(),
-            has_manual_override: self.has_manual_override,
-            user_customized_map: self.current_time_map.is_user_customized(),
-            auto_sync_source: self.current_time_map.effective_auto_sync_source(),
+            fullscreen_hidden: self.ui.fullscreen_hidden,
+            showcase_active: self.source.showcase_active,
+            is_live_wall_mode: self.track.is_live_wall_mode,
+            has_online_lyrics: self.track.has_online_lyrics,
+            ext_has_captions: self.source.ext_has_captions,
+            has_lines: !self.track.lines.is_empty(),
+            has_manual_override: self.track.has_manual_override,
+            user_customized_map: self.track.current_time_map.is_user_customized(),
+            auto_sync_source: self.track.current_time_map.effective_auto_sync_source(),
             is_plain: self.active_candidate_is_plain(),
             can_learn_words: self.active_candidate_can_learn_words(),
-            word_cache_complete: self.dsp_word_cache_complete,
-            ext_driving: self.ext_driving,
-            cc_fetch_state: self.cc_fetch_state.as_str(),
+            word_cache_complete: self.dsp.word_cache_complete,
+            ext_driving: self.source.ext_driving,
+            cc_fetch_state: self.track.cc_fetch_state.as_str(),
             grace_elapsed_ms,
             media_pos_sec: self.clock.current_time(),
         };
@@ -1072,85 +934,85 @@ impl AppState {
     }
 
     pub(crate) fn update_dsp_status_badge(&mut self) {
-        let is_word_learn_only = self.current_time_map.effective_auto_sync_source()
+        let is_word_learn_only = self.track.current_time_map.effective_auto_sync_source()
             == AutoSyncSource::YoutubeCc
-            && !self.dsp_active_session_key.is_empty();
+            && !self.dsp.active_session_key.is_empty();
         if let Some(next_badge) = compute_dsp_status_badge(
-            &self.sync_status_badge,
+            &self.track.sync_status_badge,
             self.cfg.auto_sync_with_audio,
             self.active_candidate_is_plain(),
-            &self.dsp_capture_state,
-            self.dsp_last_lock_kind,
-            self.current_offset_ms,
+            &self.dsp.capture_state,
+            self.dsp.last_lock_kind,
+            self.track.current_offset_ms,
             is_word_learn_only,
-            self.dsp_learned_confidences.len(),
-            self.dsp_eligible_line_count,
-            self.dsp_word_cache_complete,
-            self.dsp_applied_word_timings,
-            self.dsp_learned_from_cache,
+            self.dsp.learned_confidences.len(),
+            self.dsp.eligible_line_count,
+            self.dsp.word_cache_complete,
+            self.dsp.applied_word_timings,
+            self.dsp.learned_from_cache,
         ) {
-            self.sync_status_badge = next_badge;
+            self.track.sync_status_badge = next_badge;
         }
     }
 
     pub fn refresh_audio_dsp_state(&mut self) -> Vec<WindowAction> {
         let mut actions = Vec::new();
         let now = Instant::now();
-        if self.ext_driving
+        if self.source.ext_driving
             && self.cfg.auto_sync_with_cc
-            && self.cc_fetch_state.is_empty()
-            && self.has_online_lyrics
-            && self.dsp_cc_grace_started_at.is_none()
+            && self.track.cc_fetch_state.is_empty()
+            && self.track.has_online_lyrics
+            && self.dsp.cc_grace_started_at.is_none()
         {
-            self.dsp_cc_grace_started_at = Some(now);
+            self.dsp.cc_grace_started_at = Some(now);
         }
 
         match self.should_run_audio_dsp(now) {
             DspRunDecision::Stop => {
-                if self.dsp_grace_timer_armed {
-                    self.dsp_grace_timer_armed = false;
+                if self.dsp.grace_timer_armed {
+                    self.dsp.grace_timer_armed = false;
                     actions.push(WindowAction::SetDspGraceTimer(false));
                 }
-                if !self.dsp_active_session_key.is_empty()
-                    || self.dsp_capture_state != AudioCaptureState::Idle
-                    || self.dsp_plain_pos.is_some()
-                    || self.dsp_pause_hold_sec.is_some()
+                if !self.dsp.active_session_key.is_empty()
+                    || self.dsp.capture_state != AudioCaptureState::Idle
+                    || self.dsp.plain_pos.is_some()
+                    || self.dsp.pause_hold_sec.is_some()
                 {
                     self.flush_dsp_word_cache();
                     commit_worker_audible_progress(
-                        &mut self.dsp_session_audible_sec,
-                        &mut self.dsp_worker_audible_sec,
+                        &mut self.dsp.session_audible_sec,
+                        &mut self.dsp.worker_audible_sec,
                     );
-                    self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
+                    self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
-                    self.dsp_capture_state = AudioCaptureState::Idle;
-                    self.dsp_active_session_key.clear();
-                    self.dsp_pause_hold_sec = None;
-                    self.dsp_plain_pos = None;
+                    self.dsp.capture_state = AudioCaptureState::Idle;
+                    self.dsp.active_session_key.clear();
+                    self.dsp.pause_hold_sec = None;
+                    self.dsp.plain_pos = None;
                     self.update_dsp_status_badge();
                 } else if self.cfg.auto_sync_with_audio
-                    && self.dsp_word_cache_complete
-                    && self.dsp_applied_word_timings
+                    && self.dsp.word_cache_complete
+                    && self.dsp.applied_word_timings
                 {
                     self.update_dsp_status_badge();
                 }
             }
             DspRunDecision::DeferForCcGrace => {
-                if !self.dsp_active_session_key.is_empty()
-                    || self.dsp_capture_state != AudioCaptureState::Idle
+                if !self.dsp.active_session_key.is_empty()
+                    || self.dsp.capture_state != AudioCaptureState::Idle
                 {
                     self.flush_dsp_word_cache();
                     commit_worker_audible_progress(
-                        &mut self.dsp_session_audible_sec,
-                        &mut self.dsp_worker_audible_sec,
+                        &mut self.dsp.session_audible_sec,
+                        &mut self.dsp.worker_audible_sec,
                     );
-                    self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
+                    self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
                     self.audio_ctrl.stop_capture();
-                    self.dsp_capture_state = AudioCaptureState::Idle;
-                    self.dsp_active_session_key.clear();
+                    self.dsp.capture_state = AudioCaptureState::Idle;
+                    self.dsp.active_session_key.clear();
                 }
-                if !self.dsp_grace_timer_armed {
-                    self.dsp_grace_timer_armed = true;
+                if !self.dsp.grace_timer_armed {
+                    self.dsp.grace_timer_armed = true;
                     actions.push(WindowAction::SetDspGraceTimer(true));
                 }
             }
@@ -1158,85 +1020,78 @@ impl AppState {
                 mode,
                 start_in_mid_mode,
             } => {
-                if self.dsp_grace_timer_armed {
-                    self.dsp_grace_timer_armed = false;
+                if self.dsp.grace_timer_armed {
+                    self.dsp.grace_timer_armed = false;
                     actions.push(WindowAction::SetDspGraceTimer(false));
                 }
                 let session_key = if mode == DspSessionMode::WordLearnOnly {
                     format!(
                         "{}|{}|{}|{:?}|{:?}|{}|{}|{:.3}|{}|{}",
-                        self.track_sig,
-                        self.last_ext_video_id,
-                        self.active_candidate_idx,
+                        self.track.sig,
+                        self.source.last_ext_video_id,
+                        self.track.active_candidate_idx,
                         mode,
-                        self.current_time_map.effective_auto_sync_source(),
-                        self.current_offset_ms,
-                        self.current_time_map.anchors.len(),
-                        self.current_time_map.lyric_rate,
-                        self.ext_driving,
-                        self.current_smtc_app_id
+                        self.track.current_time_map.effective_auto_sync_source(),
+                        self.track.current_offset_ms,
+                        self.track.current_time_map.anchors.len(),
+                        self.track.current_time_map.lyric_rate,
+                        self.source.ext_driving,
+                        self.source.current_smtc_app_id
                     )
                 } else {
                     format!(
                         "{}|{}|{}|{:?}|{}|{}",
-                        self.track_sig,
-                        self.last_ext_video_id,
-                        self.active_candidate_idx,
+                        self.track.sig,
+                        self.source.last_ext_video_id,
+                        self.track.active_candidate_idx,
                         mode,
-                        self.ext_driving,
-                        self.current_smtc_app_id
+                        self.source.ext_driving,
+                        self.source.current_smtc_app_id
                     )
                 };
-                if session_key != self.dsp_active_session_key {
+                if session_key != self.dsp.active_session_key {
                     commit_worker_audible_progress(
-                        &mut self.dsp_session_audible_sec,
-                        &mut self.dsp_worker_audible_sec,
+                        &mut self.dsp.session_audible_sec,
+                        &mut self.dsp.worker_audible_sec,
                     );
-                    self.dsp_track_gen = self.dsp_track_gen.wrapping_add(1);
-                    self.dsp_active_session_key = session_key;
-                    self.dsp_pause_hold_sec = None;
-                    self.dsp_plain_pos = None;
-                    self.dsp_last_clock_sync = now;
+                    self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
+                    self.dsp.active_session_key = session_key;
+                    self.dsp.pause_hold_sec = None;
+                    self.dsp.plain_pos = None;
+                    self.dsp.last_clock_sync = now;
                     let learns_words = matches!(
                         mode,
                         DspSessionMode::LiveAlignAndLearn | DspSessionMode::WordLearnOnly
                     );
                     let (words_per_line, learned_confidences) = if learns_words {
-                        if self.dsp_word_cache_key.is_empty() {
+                        if self.dsp.word_cache_key.is_empty() {
                             if let Some(key) = self.current_candidate_dsp_word_cache_key() {
-                                self.dsp_word_cache_key = key;
-                                self.dsp_word_cache_complete = false;
-                                self.dsp_learned_from_cache = false;
-                                self.dsp_applied_word_timings = false;
-                                self.dsp_learned_confidences.clear();
-                                self.dsp_session_learned_words.clear();
-                                self.dsp_session_audible_sec = 0.0;
-                                self.dsp_worker_audible_sec = 0.0;
-                                self.dsp_word_attempt_recorded = false;
+                                self.dsp.reset_word_cache_state();
+                                self.dsp.word_cache_key = key;
                             }
                         }
-                        self.dsp_eligible_line_count =
-                            count_eligible_word_lines(&self.lines, &self.bubbles);
+                        self.dsp.eligible_line_count =
+                            count_eligible_word_lines(&self.track.lines, &self.track.bubbles);
                         (
-                            build_words_per_line(&self.lines, &self.bubbles),
-                            self.dsp_learned_confidences.clone(),
+                            build_words_per_line(&self.track.lines, &self.track.bubbles),
+                            self.dsp.learned_confidences.clone(),
                         )
                     } else {
                         (Vec::new(), HashMap::new())
                     };
                     let sess = DspTrackSession {
-                        track_gen: self.dsp_track_gen,
-                        smtc_app_id: self.current_smtc_app_id.clone(),
-                        ext_driving: self.ext_driving,
+                        track_gen: self.dsp.track_gen,
+                        smtc_app_id: self.source.current_smtc_app_id.clone(),
+                        ext_driving: self.source.ext_driving,
                         mode,
                         duration_sec: self.clock.duration,
-                        initial_offset_sec: self.current_time_map.offset_ms as f64 / 1000.0,
-                        lyric_rate: self.current_time_map.lyric_rate,
-                        anchors: self.current_time_map.anchors.clone(),
+                        initial_offset_sec: self.track.current_time_map.offset_ms as f64 / 1000.0,
+                        lyric_rate: self.track.current_time_map.lyric_rate,
+                        anchors: self.track.current_time_map.anchors.clone(),
                         start_in_mid_mode,
                         media_anchor_sec: self.clock.current_time(),
                         playback_rate: self.clock.playback_rate(),
-                        lines: self.lines.clone(),
+                        lines: self.track.lines.clone(),
                         words_per_line,
                         learned_confidences,
                     };
@@ -1259,14 +1114,16 @@ impl AppState {
         save_config(&self.cfg);
         if !enabled {
             self.audio_ctrl.stop_capture();
-            self.dsp_capture_state = AudioCaptureState::Idle;
+            self.dsp.capture_state = AudioCaptureState::Idle;
             self.reset_audio_dsp_session();
-            if reset_time_map_if_source_matches(&mut self.current_time_map, AutoSyncSource::AudioDsp)
-            {
-                self.current_offset_ms = 0;
+            if reset_time_map_if_source_matches(
+                &mut self.track.current_time_map,
+                AutoSyncSource::AudioDsp,
+            ) {
+                self.track.current_offset_ms = 0;
                 self.persist_current_time_map();
             }
-            if self.dsp_applied_word_timings {
+            if self.dsp.applied_word_timings {
                 self.restore_active_candidate_lrc_bubbles();
             }
             self.reset_dsp_word_cache_state();
@@ -1284,17 +1141,17 @@ impl AppState {
         }
         self.cfg.auto_sync_with_cc = enabled;
         save_config(&self.cfg);
-        self.last_auto_aligned_key.clear();
+        self.track.last_auto_aligned_key.clear();
         if enabled {
             self.reconcile_lyrics_and_cc(false);
         } else if reset_time_map_if_source_matches(
-            &mut self.current_time_map,
+            &mut self.track.current_time_map,
             AutoSyncSource::YoutubeCc,
         ) {
-            self.current_offset_ms = 0;
+            self.track.current_offset_ms = 0;
             self.persist_current_time_map();
-            if !self.sync_status_badge.starts_with("🎧 DSP:") {
-                self.sync_status_badge.clear();
+            if !self.track.sync_status_badge.starts_with("🎧 DSP:") {
+                self.track.sync_status_badge.clear();
             }
         }
         let actions = self.refresh_audio_dsp_state();
@@ -1303,7 +1160,7 @@ impl AppState {
     }
 
     pub fn audio_dsp_diag_summary(&self) -> String {
-        let state_str = match &self.dsp_capture_state {
+        let state_str = match &self.dsp.capture_state {
             AudioCaptureState::Idle => "Idle".to_string(),
             AudioCaptureState::Listening { app_label } => format!("Listening({app_label})"),
             AudioCaptureState::StandbyNoTarget => "StandbyNoTarget".to_string(),
@@ -1313,21 +1170,24 @@ impl AppState {
             "enabled={} | state={} | source={:?} | lock={:?} | words={}/{} | cache_complete={}",
             self.cfg.auto_sync_with_audio,
             state_str,
-            self.current_time_map.effective_auto_sync_source(),
-            self.dsp_last_lock_kind,
-            self.dsp_learned_confidences.len(),
-            self.dsp_eligible_line_count,
-            self.dsp_word_cache_complete
+            self.track.current_time_map.effective_auto_sync_source(),
+            self.dsp.last_lock_kind,
+            self.dsp.learned_confidences.len(),
+            self.dsp.eligible_line_count,
+            self.dsp.word_cache_complete
         )
     }
 
     fn persist_current_time_map(&mut self) {
-        if !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase" {
+        if !self.track.sig.is_empty()
+            && !self.source.showcase_active
+            && self.track.sig != "showcase"
+        {
             self.cfg.set_track_time_map_for(
-                &self.last_ext_video_id,
-                &self.track_sig,
+                &self.source.last_ext_video_id,
+                &self.track.sig,
                 self.clock.duration,
-                &self.current_time_map,
+                &self.track.current_time_map,
             );
             save_config(&self.cfg);
         }
@@ -1337,12 +1197,13 @@ impl AppState {
         let next = if reset {
             0
         } else {
-            self.current_offset_ms
+            self.track
+                .current_offset_ms
                 .saturating_add(delta_ms)
                 .clamp(MIN_OFFSET_MS, MAX_OFFSET_MS)
         };
-        self.current_offset_ms = next;
-        self.current_time_map.set_offset_ms(next);
+        self.track.current_offset_ms = next;
+        self.track.current_time_map.set_offset_ms(next);
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
         self.show_toast(format!(
@@ -1354,10 +1215,10 @@ impl AppState {
 
     pub fn set_lyric_rate(&mut self, rate: f64, silent: bool) {
         let next = LyricTimeMap::sanitize_lyric_rate(rate);
-        if (next - self.current_time_map.lyric_rate).abs() < 0.002 {
+        if (next - self.track.current_time_map.lyric_rate).abs() < 0.002 {
             return;
         }
-        self.current_time_map.set_lyric_rate(next);
+        self.track.current_time_map.set_lyric_rate(next);
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
         if !silent {
@@ -1367,20 +1228,22 @@ impl AppState {
     }
 
     pub fn anchor_line_at_current_time(&mut self, line_idx: usize) {
-        if self.showcase_active || self.is_live_wall_mode || self.lines.is_empty() {
+        if self.source.showcase_active || self.track.is_live_wall_mode || self.track.lines.is_empty()
+        {
             self.show_toast("Chưa có lời bài hát để neo nhịp");
             return;
         }
-        let clamped_idx = line_idx.min(self.lines.len() - 1);
-        let lyric_sec = self.lines[clamped_idx].start_time;
+        let clamped_idx = line_idx.min(self.track.lines.len() - 1);
+        let lyric_sec = self.track.lines[clamped_idx].start_time;
         let media_sec = self.clock.current_time();
         let solved_rate = self
+            .track
             .current_time_map
             .add_or_update_anchor(media_sec, lyric_sec);
-        self.current_offset_ms = self.current_time_map.offset_ms;
+        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
-        let count = self.current_time_map.anchors.len();
+        let count = self.track.current_time_map.anchors.len();
         if let Some(r) = solved_rate {
             self.show_toast(format!(
                 "Neo câu #{} · Tự khóa nhịp {:.2}x ({} điểm neo)",
@@ -1405,24 +1268,26 @@ impl AppState {
     ///   anchor `prev`; otherwise pull `next_pos` forward (speed-up/early audio).
     ///   For big DJ drops or repeated choruses, click the exact line in the Extension Popup.
     pub fn tap_sync_hotkey(&mut self) {
-        if self.showcase_active || self.is_live_wall_mode || self.lines.is_empty() {
+        if self.source.showcase_active || self.track.is_live_wall_mode || self.track.lines.is_empty()
+        {
             self.show_toast("Chưa có lời bài hát để neo nhịp");
             return;
         }
-        if self.current_time_map.anchors.is_empty() {
+        if self.track.current_time_map.anchors.is_empty() {
             self.anchor_line_at_current_time(0);
             return;
         }
         let eff_t = self.effective_lyric_time();
-        let next_pos = self.lines.partition_point(|l| l.start_time <= eff_t);
+        let next_pos = self.track.lines.partition_point(|l| l.start_time <= eff_t);
         let chosen = if next_pos == 0 {
             0
-        } else if next_pos >= self.lines.len() {
-            self.lines.len() - 1
+        } else if next_pos >= self.track.lines.len() {
+            self.track.lines.len() - 1
         } else {
             let prev = next_pos - 1;
-            let elapsed_in_prev = (eff_t - self.lines[prev].start_time).max(0.0);
-            let line_span = (self.lines[next_pos].start_time - self.lines[prev].start_time).max(0.5);
+            let elapsed_in_prev = (eff_t - self.track.lines[prev].start_time).max(0.0);
+            let line_span =
+                (self.track.lines[next_pos].start_time - self.track.lines[prev].start_time).max(0.5);
             if elapsed_in_prev <= (line_span * 0.42).min(2.2) {
                 prev
             } else {
@@ -1433,18 +1298,20 @@ impl AppState {
     }
 
     pub fn clear_time_anchors(&mut self, reset_rate: bool) {
-        self.current_time_map.anchors.clear();
+        self.track.current_time_map.anchors.clear();
         if reset_rate {
-            self.current_time_map.lyric_rate = 1.0;
-            self.current_time_map.offset_ms = 0;
-            self.current_offset_ms = 0;
+            self.track.current_time_map.lyric_rate = 1.0;
+            self.track.current_time_map.offset_ms = 0;
+            self.track.current_offset_ms = 0;
             self.delete_current_dsp_word_cache();
-            if self.dsp_applied_word_timings {
+            if self.dsp.applied_word_timings {
                 self.restore_active_candidate_lrc_bubbles();
             }
             self.reset_dsp_word_cache_state();
         }
-        self.current_time_map.set_auto_synced(AutoSyncSource::None);
+        self.track
+            .current_time_map
+            .set_auto_synced(AutoSyncSource::None);
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
         self.show_toast(if reset_rate {
@@ -1456,40 +1323,49 @@ impl AppState {
     }
 
     pub fn save_warped_override(&mut self) {
-        let has_key = !self.track_sig.is_empty() || !self.last_ext_video_id.is_empty();
+        let has_key = !self.track.sig.is_empty() || !self.source.last_ext_video_id.is_empty();
         if !has_key
-            || self.showcase_active
-            || self.is_live_wall_mode
-            || self.lines.is_empty()
+            || self.source.showcase_active
+            || self.track.is_live_wall_mode
+            || self.track.lines.is_empty()
         {
             self.show_toast("Chưa có lời bài hát hợp lệ để lưu .lrc");
             return;
         }
-        let warped_lrc = export_warped_lrc(&self.lines, &self.bubbles, &self.current_time_map);
+        let warped_lrc = export_warped_lrc(
+            &self.track.lines,
+            &self.track.bubbles,
+            &self.track.current_time_map,
+        );
         if warped_lrc.trim().is_empty() {
             return;
         }
         let dur = self.clock.duration;
         self.flush_dsp_word_cache();
         self.reset_dsp_word_cache_state();
-        save_manual_override_for(&self.last_ext_video_id, &self.track_sig, dur, &warped_lrc);
-        self.candidate_pool.clear();
-        self.candidate_cc_scores.clear();
-        self.sync_status_badge.clear();
-        self.last_auto_aligned_key.clear();
-        self.current_time_map = LyricTimeMap::default();
-        self.current_offset_ms = 0;
+        save_manual_override_for(
+            &self.source.last_ext_video_id,
+            &self.track.sig,
+            dur,
+            &warped_lrc,
+        );
+        self.track.candidate_pool.clear();
+        self.track.candidate_cc_scores.clear();
+        self.track.sync_status_badge.clear();
+        self.track.last_auto_aligned_key.clear();
+        self.track.current_time_map = LyricTimeMap::default();
+        self.track.current_offset_ms = 0;
         self.persist_current_time_map();
         let parsed = parse_lrc_full(&warped_lrc, if dur > 5.0 { dur } else { 180.0 });
-        self.bubbles = parsed.bubbles;
-        self.lines = parsed.lines;
-        self.has_manual_override = true;
-        self.has_online_lyrics = false;
-        self.is_reference_fallback = false;
-        if !self.last_ext_video_id.is_empty() {
-            self.set_active_caption_video(&self.last_ext_video_id);
+        self.track.bubbles = parsed.bubbles;
+        self.track.lines = parsed.lines;
+        self.track.has_manual_override = true;
+        self.track.has_online_lyrics = false;
+        self.track.is_reference_fallback = false;
+        if !self.source.last_ext_video_id.is_empty() {
+            self.set_active_caption_video(&self.source.last_ext_video_id);
         }
-        self.source_badge = "LRC Remix Đã Lưu".to_string();
+        self.track.source_badge = "LRC Remix Đã Lưu".to_string();
         self.renderer.clear_word_cache();
         self.show_toast("Đã lưu bản lời Remix cố định (.lrc) cho bài này!");
         self.ensure_pacer();
@@ -1497,57 +1373,58 @@ impl AppState {
 
     pub fn toggle_showcase(&mut self) -> Vec<WindowAction> {
         let mut actions = Vec::new();
-        if self.showcase_active {
-            self.showcase_active = false;
-            self.showcase_prev_video_id.clear();
-            self.showcase_prev_sig.clear();
+        if self.source.showcase_active {
+            self.source.showcase_active = false;
+            self.source.showcase_prev_video_id.clear();
+            self.source.showcase_prev_sig.clear();
             self.reset_track_lyric_state(true);
             self.set_active_caption_video("");
-            self.track_sig.clear();
-            self.last_ext_video_id.clear();
+            self.track.sig.clear();
+            self.source.last_ext_video_id.clear();
             if let Some(smtc_snap) = self
+                .source
                 .latest_smtc_snapshot
                 .clone()
                 .filter(|s| s.is_playing && !s.is_stopped)
             {
-                self.ext_driving = false;
-                self.last_ext_update = None;
+                self.source.ext_driving = false;
+                self.source.last_ext_update = None;
                 self.apply_smtc_snapshot(smtc_snap);
             } else {
                 self.clear_stopped_playback();
             }
             self.show_toast("Đã tắt chạy thử · Quay lại tự bắt nhạc");
         } else {
-            self.showcase_prev_video_id = self.last_ext_video_id.clone();
-            self.showcase_prev_sig = self.track_sig.clone();
-            self.showcase_active = true;
+            self.source.showcase_prev_video_id = self.source.last_ext_video_id.clone();
+            self.source.showcase_prev_sig = self.track.sig.clone();
+            self.source.showcase_active = true;
             self.cancel_active_lookup();
             self.reset_track_lyric_state(true);
-            self.current_track_ctx = TrackContext::default();
-            self.has_manual_override = false;
+            self.track.ctx = TrackContext::default();
+            self.track.has_manual_override = false;
             self.set_active_caption_video("");
             if !self.visible {
                 self.visible = true;
-                if !self.fullscreen_hidden {
+                if !self.ui.fullscreen_hidden {
                     actions.push(WindowAction::SetVisible(true));
                 }
             }
-            self.playback_stopped = false;
-            self.is_live_wall_mode = false;
-            self.track_title = "Đêm Cực Quang".to_string();
-            self.track_artist = "Chế độ chạy thử · Enhanced LRC".to_string();
-            self.track_sig = "showcase".to_string();
-            self.source_badge = "Chạy thử".to_string();
-            self.current_offset_ms = 0;
-            self.current_time_map = LyricTimeMap::default();
-            self.current_version_kind = VersionKind::Original;
+            self.source.playback_stopped = false;
+            self.track.is_live_wall_mode = false;
+            self.track.title = "Đêm Cực Quang".to_string();
+            self.track.artist = "Chế độ chạy thử · Enhanced LRC".to_string();
+            self.track.sig = "showcase".to_string();
+            self.track.source_badge = "Chạy thử".to_string();
+            self.track.current_offset_ms = 0;
+            self.track.current_time_map = LyricTimeMap::default();
+            self.track.current_version_kind = VersionKind::Original;
             let synced = parse_lrc_full(SHOWCASE_ENHANCED_LRC, 35.0);
-            self.bubbles = synced.bubbles;
-            self.lines = synced.lines;
+            self.track.bubbles = synced.bubbles;
+            self.track.lines = synced.lines;
             self.renderer.clear_word_cache();
             self.clock.reset(0.0, true, 35.0, 1.0);
-            self.paused_since = None;
-            self.paused_fade_alpha = 1.0;
+            self.ui.paused_since = None;
+            self.ui.paused_fade_alpha = 1.0;
             self.show_toast("Đang chạy thử hiệu ứng lời nhạc (Enhanced LRC)");
         }
         self.ensure_pacer();
@@ -1555,23 +1432,23 @@ impl AppState {
     }
 
     fn current_query_override_key(&self) -> String {
-        if !self.last_ext_video_id.is_empty() {
-            format!("vid:{}", self.last_ext_video_id)
+        if !self.source.last_ext_video_id.is_empty() {
+            format!("vid:{}", self.source.last_ext_video_id)
         } else {
-            self.track_sig.clone()
+            self.track.sig.clone()
         }
     }
 
     pub fn trigger_async_lyrics_lookup(&mut self, ctx: TrackContext, bypass_cache: bool) {
         self.cancel_active_lookup();
-        let token = self.lookup_token;
+        let token = self.track.lookup_token;
         let fetcher = self.fetcher.clone();
         let pcfg = self.cfg.provider_config();
         let tx = self.lyrics_tx.clone();
-        self.status_hint = format!("Đang tìm lời: {}...", ctx.title);
+        self.track.status_hint = format!("Đang tìm lời: {}...", ctx.title);
 
-        self.lookup_in_flight = true;
-        self.lookup_started_at = Some(Instant::now());
+        self.track.lookup_in_flight = true;
+        self.track.lookup_started_at = Some(Instant::now());
         let handle = self.rt.spawn(async move {
             let outcome = fetcher
                 .match_track_with_context(ctx, bypass_cache, pcfg)
@@ -1581,11 +1458,11 @@ impl AppState {
                 outcome,
             });
         });
-        self.active_lookup_handle = Some(handle);
+        self.track.active_lookup_handle = Some(handle);
     }
 
     fn not_found_status_hint(&self) -> String {
-        if self.cc_fetch_state == "none" {
+        if self.track.cc_fetch_state == "none" {
             "Chưa tìm thấy lời (video không có CC) · Sửa tên bài hoặc kéo thả .lrc".to_string()
         } else {
             "Chưa tìm thấy lời · Bật nút CC trên YouTube để hiện phụ đề, sửa tên bài hoặc kéo thả .lrc"
@@ -1595,21 +1472,24 @@ impl AppState {
 
     /// Activates YouTube CC fallback when online lyrics are unavailable:
     /// 1) Buffered manual CC (matching expected language, or any language if user explicitly turned CC ON)
-    /// 2) Full `self.ref_cc` cues (Manual or Auto-ASR) whenever user explicitly turned YouTube `[CC]` ON!
+    /// 2) Full `self.track.ref_cc` cues (Manual or Auto-ASR) whenever user explicitly turned YouTube `[CC]` ON!
     fn maybe_activate_user_cc_fallback(&mut self) -> bool {
-        if self.has_online_lyrics
-            || self.has_manual_override
-            || self.ext_has_captions
-            || self.showcase_active
-            || self.last_ext_video_id.is_empty()
+        if self.track.has_online_lyrics
+            || self.track.has_manual_override
+            || self.source.ext_has_captions
+            || self.source.showcase_active
+            || self.source.last_ext_video_id.is_empty()
         {
             return false;
         }
-        let vid = self.last_ext_video_id.clone();
+        let vid = self.source.last_ext_video_id.clone();
 
-        if let Some((fallback_cues, fallback_lang)) = self.pending_fallback_cc.take() {
-            if self.ext_cc_user_enabled
-                || cc_lang_matches_expected(fallback_lang.as_deref(), &self.resolved_iso_lang)
+        if let Some((fallback_cues, fallback_lang)) = self.track.pending_fallback_cc.take() {
+            if self.source.ext_cc_user_enabled
+                || cc_lang_matches_expected(
+                    fallback_lang.as_deref(),
+                    &self.track.resolved_iso_lang,
+                )
             {
                 return self.apply_youtube_captions(
                     &vid,
@@ -1620,8 +1500,9 @@ impl AppState {
             }
         }
 
-        if self.ext_cc_user_enabled {
+        if self.source.ext_cc_user_enabled {
             if let Some((cues, lang, is_asr)) = self
+                .track
                 .ref_cc
                 .as_ref()
                 .filter(|r| r.video_id == vid && !r.cues.is_empty())
@@ -1629,7 +1510,7 @@ impl AppState {
             {
                 if self.apply_youtube_captions(&vid, &cues, lang.as_deref(), false) {
                     if is_asr {
-                        self.source_badge = match lang.as_deref() {
+                        self.track.source_badge = match lang.as_deref() {
                             Some(l) if !l.is_empty() => format!("YouTube CC (Auto · {l})"),
                             _ => "YouTube CC (Auto)".to_string(),
                         };
@@ -1659,17 +1540,17 @@ impl AppState {
         if cancel_online_lookup {
             self.cancel_active_lookup();
         }
-        self.is_live_wall_mode = false;
-        self.ext_has_captions = true;
+        self.track.is_live_wall_mode = false;
+        self.source.ext_has_captions = true;
         self.set_active_caption_video(video_id);
-        self.bubbles = parsed.bubbles;
-        self.lines = parsed.lines;
+        self.track.bubbles = parsed.bubbles;
+        self.track.lines = parsed.lines;
         self.renderer.clear_word_cache();
-        self.source_badge = match captions_lang {
+        self.track.source_badge = match captions_lang {
             Some(lang) if !lang.is_empty() => format!("YouTube CC ({lang})"),
             _ => "YouTube CC".to_string(),
         };
-        self.status_hint.clear();
+        self.track.status_hint.clear();
         true
     }
 
@@ -1691,7 +1572,12 @@ impl AppState {
             return;
         };
         let mut raw_bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_DROP_BYTES + 1), &mut raw_bytes).is_err() {
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_DROP_BYTES + 1),
+            &mut raw_bytes,
+        )
+        .is_err()
+        {
             self.show_toast("Không đọc được tệp lời nhạc");
             return;
         }
@@ -1735,47 +1621,48 @@ impl AppState {
             return;
         }
 
-        let saved_permanently =
-            !self.track_sig.is_empty() && !self.showcase_active && self.track_sig != "showcase";
+        let saved_permanently = !self.track.sig.is_empty()
+            && !self.source.showcase_active
+            && self.track.sig != "showcase";
         if saved_permanently {
             save_manual_override_for(
-                &self.last_ext_video_id,
-                &self.track_sig,
+                &self.source.last_ext_video_id,
+                &self.track.sig,
                 self.clock.duration,
                 cleaned,
             );
         }
         self.cancel_active_lookup();
-        self.showcase_active = false;
-        self.showcase_prev_video_id.clear();
-        self.showcase_prev_sig.clear();
+        self.source.showcase_active = false;
+        self.source.showcase_prev_video_id.clear();
+        self.source.showcase_prev_sig.clear();
         self.reset_track_lyric_state(false);
-        self.is_live_wall_mode = false;
-        self.ext_has_captions = false;
-        self.resolved_source = "Tệp .lrc cục bộ".to_string();
-        self.has_manual_override = saved_permanently;
-        self.current_time_map = LyricTimeMap::default();
-        self.current_offset_ms = 0;
+        self.track.is_live_wall_mode = false;
+        self.source.ext_has_captions = false;
+        self.track.resolved_source = "Tệp .lrc cục bộ".to_string();
+        self.track.has_manual_override = saved_permanently;
+        self.track.current_time_map = LyricTimeMap::default();
+        self.track.current_offset_ms = 0;
         self.persist_current_time_map();
-        if self.playback_stopped {
-            self.playback_stopped = false;
-            self.paused_fade_alpha = 1.0;
-            self.paused_since = Some(Instant::now());
+        if self.source.playback_stopped {
+            self.source.playback_stopped = false;
+            self.ui.paused_fade_alpha = 1.0;
+            self.ui.paused_since = Some(Instant::now());
         }
-        if !self.last_ext_video_id.is_empty() {
-            self.set_active_caption_video(&self.last_ext_video_id);
+        if !self.source.last_ext_video_id.is_empty() {
+            self.set_active_caption_video(&self.source.last_ext_video_id);
         }
-        self.bubbles = parsed.bubbles;
-        self.lines = parsed.lines;
+        self.track.bubbles = parsed.bubbles;
+        self.track.lines = parsed.lines;
         self.renderer.clear_word_cache();
-        self.source_badge = match fmt {
+        self.track.source_badge = match fmt {
             LyricFormat::Ttml => "TTML Cục Bộ".to_string(),
             LyricFormat::Yrc => "YRC Cục Bộ".to_string(),
             LyricFormat::Krc => "KRC Cục Bộ".to_string(),
             LyricFormat::Lrc => "LRC Cục Bộ".to_string(),
             LyricFormat::Plain => "Lời Cục Bộ (Ước lượng)".to_string(),
         };
-        self.status_hint.clear();
+        self.track.status_hint.clear();
         self.show_toast(if saved_permanently {
             "Đã gán & lưu tệp lời cho bài này!"
         } else {
@@ -1784,7 +1671,7 @@ impl AppState {
     }
 
     fn apply_online_candidate(&mut self, idx: usize, forced_cc_aligned: bool) -> bool {
-        let Some(m) = self.candidate_pool.get(idx).cloned() else {
+        let Some(m) = self.track.candidate_pool.get(idx).cloned() else {
             return false;
         };
         let fmt = if m.is_plain {
@@ -1803,21 +1690,22 @@ impl AppState {
         }
         self.flush_dsp_word_cache();
         self.reset_dsp_word_cache_state();
-        self.active_candidate_idx = idx;
-        self.pending_fallback_cc = None;
-        self.ext_has_captions = false;
-        self.is_live_wall_mode = false;
-        self.has_online_lyrics = true;
-        self.has_manual_override = m.provider == "override";
-        self.is_reference_fallback = m.is_reference_fallback;
-        self.reference_orig_duration = m.matched_duration;
-        self.matched_title = m.matched_title.clone();
-        self.matched_artist = m.matched_artist.clone();
-        self.bubbles = synced.bubbles;
-        self.lines = synced.lines;
+        self.track.active_candidate_idx = idx;
+        self.track.pending_fallback_cc = None;
+        self.source.ext_has_captions = false;
+        self.track.is_live_wall_mode = false;
+        self.track.has_online_lyrics = true;
+        self.track.has_manual_override = m.provider == "override";
+        self.track.is_reference_fallback = m.is_reference_fallback;
+        self.track.reference_orig_duration = m.matched_duration;
+        self.track.matched_title = m.matched_title.clone();
+        self.track.matched_artist = m.matched_artist.clone();
+        self.track.bubbles = synced.bubbles;
+        self.track.lines = synced.lines;
         self.renderer.clear_word_cache();
-        self.source_badge = format_display_badge(&m, self.has_manual_override, forced_cc_aligned);
-        self.status_hint.clear();
+        self.track.source_badge =
+            format_display_badge(&m, self.track.has_manual_override, forced_cc_aligned);
+        self.track.status_hint.clear();
         self.apply_dsp_word_cache_if_eligible();
         true
     }
@@ -1833,26 +1721,27 @@ impl AppState {
     ///
     /// Returns `true` when YouTube CC alignment successfully matched & applied.
     pub fn reconcile_lyrics_and_cc(&mut self, force_resync: bool) -> bool {
-        if self.showcase_active
-            || self.is_live_wall_mode
-            || self.has_manual_override
-            || !self.has_online_lyrics
-            || self.candidate_pool.is_empty()
+        if self.source.showcase_active
+            || self.track.is_live_wall_mode
+            || self.track.has_manual_override
+            || !self.track.has_online_lyrics
+            || self.track.candidate_pool.is_empty()
         {
             return false;
         }
 
         let matching_cc = self
+            .track
             .ref_cc
             .as_ref()
             .filter(|cc| {
                 !cc.video_id.is_empty()
-                    && cc.video_id == self.last_ext_video_id
-                    && cc_lang_matches_expected(cc.lang.as_deref(), &self.resolved_iso_lang)
+                    && cc.video_id == self.source.last_ext_video_id
+                    && cc_lang_matches_expected(cc.lang.as_deref(), &self.track.resolved_iso_lang)
             })
             .cloned();
 
-        let key_vid = self.last_ext_video_id.clone();
+        let key_vid = self.source.last_ext_video_id.clone();
         let key_auto = self.cfg.auto_sync_with_cc;
         let key_cc_len = matching_cc.as_ref().map(|c| c.cues.len()).unwrap_or(0);
         let key_is_asr = matching_cc.as_ref().is_some_and(|c| c.is_asr);
@@ -1861,8 +1750,8 @@ impl AppState {
                 "{key_vid}|cand:{cand_idx}|cc:{key_cc_len}|asr:{key_is_asr}|auto:{key_auto}|force:{force_resync}"
             )
         };
-        let initial_align_key = make_align_key(self.active_candidate_idx);
-        if !force_resync && self.last_auto_aligned_key == initial_align_key {
+        let initial_align_key = make_align_key(self.track.active_candidate_idx);
+        if !force_resync && self.track.last_auto_aligned_key == initial_align_key {
             return false;
         }
 
@@ -1873,11 +1762,12 @@ impl AppState {
 
         // Step A: Score all pooled candidates against YouTube CC for text verification
         if let (Some(ref cc), Some(ref prep)) = (&matching_cc, &prepared_cc) {
-            if self.candidate_cc_scores.len() != self.candidate_pool.len()
-                || self.candidate_cc_scores.iter().all(Option::is_none)
+            if self.track.candidate_cc_scores.len() != self.track.candidate_pool.len()
+                || self.track.candidate_cc_scores.iter().all(Option::is_none)
                 || force_resync
             {
-                self.candidate_cc_scores = self
+                self.track.candidate_cc_scores = self
+                    .track
                     .candidate_pool
                     .iter()
                     .map(|cand| {
@@ -1887,13 +1777,15 @@ impl AppState {
             }
 
             // If user didn't manually lock a candidate, check if another pooled candidate matches CC far better!
-            if !self.user_picked_candidate && self.candidate_pool.len() > 1 {
+            if !self.track.user_picked_candidate && self.track.candidate_pool.len() > 1 {
                 let cur_sc = self
+                    .track
                     .candidate_cc_scores
-                    .get(self.active_candidate_idx)
+                    .get(self.track.active_candidate_idx)
                     .copied()
                     .flatten();
                 if let Some((best_i, best_sc)) = self
+                    .track
                     .candidate_cc_scores
                     .iter()
                     .enumerate()
@@ -1901,15 +1793,15 @@ impl AppState {
                     .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 {
                     let cur_val = cur_sc.unwrap_or(0.0);
-                    let clearly_better = best_i != self.active_candidate_idx
+                    let clearly_better = best_i != self.track.active_candidate_idx
                         && best_sc >= 0.30
                         && (cur_val < 0.12 || best_sc >= cur_val + 0.22);
                     if clearly_better && self.apply_online_candidate(best_i, false) {
-                        if !self.current_time_map.is_user_customized() {
-                            self.current_time_map = LyricTimeMap::default();
-                            self.current_offset_ms = 0;
+                        if !self.track.current_time_map.is_user_customized() {
+                            self.track.current_time_map = LyricTimeMap::default();
+                            self.track.current_offset_ms = 0;
                         }
-                        let prov = provider_display_name(&self.candidate_pool[best_i].provider);
+                        let prov = provider_display_name(&self.track.candidate_pool[best_i].provider);
                         self.show_toast(format!(
                             "✓ YT CC xác thực: chuyển sang {prov} (khớp {}%)",
                             (best_sc * 100.0).round() as i32
@@ -1920,14 +1812,19 @@ impl AppState {
         }
 
         // Recompute align_key AFTER Step A so any auto-switched candidate index is accurately cached!
-        let align_key = make_align_key(self.active_candidate_idx);
+        let align_key = make_align_key(self.track.active_candidate_idx);
 
-        let Some(active_cand) = self.candidate_pool.get(self.active_candidate_idx).cloned() else {
+        let Some(active_cand) = self
+            .track
+            .candidate_pool
+            .get(self.track.active_candidate_idx)
+            .cloned()
+        else {
             return false;
         };
 
         // Step B: Plain lyrics -> upgrade to full SyncedLyrics via YouTube CC Forced Alignment!
-        let user_customized = self.current_time_map.is_user_customized();
+        let user_customized = self.track.current_time_map.is_user_customized();
         if active_cand.is_plain {
             if self.cfg.auto_sync_with_cc && (!user_customized || force_resync) {
                 if let (Some(ref cc), Some(ref prep)) = (&matching_cc, &prepared_cc) {
@@ -1952,29 +1849,32 @@ impl AppState {
                             info.total_lines,
                             info.median_residual_sec
                         ));
-                        self.bubbles = synced.bubbles;
-                        self.lines = synced.lines;
-                        self.plain_upgraded_by_cc = true;
+                        self.track.bubbles = synced.bubbles;
+                        self.track.lines = synced.lines;
+                        self.track.plain_upgraded_by_cc = true;
                         self.renderer.clear_word_cache();
-                        self.source_badge =
-                            format_display_badge(&active_cand, self.has_manual_override, true);
-                        self.sync_status_badge = info.summary_label.clone();
-                        self.current_time_map = info.time_map;
-                        self.current_offset_ms = self.current_time_map.offset_ms;
+                        self.track.source_badge = format_display_badge(
+                            &active_cand,
+                            self.track.has_manual_override,
+                            true,
+                        );
+                        self.track.sync_status_badge = info.summary_label.clone();
+                        self.track.current_time_map = info.time_map;
+                        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
                         self.persist_current_time_map();
-                        self.last_auto_aligned_key = align_key;
+                        self.track.last_auto_aligned_key = align_key;
                         self.show_toast(info.summary_label);
                         self.ensure_pacer();
                         return true;
                     }
                 }
             }
-            self.sync_status_badge = if self.cc_fetch_state == "pot_gated" {
+            self.track.sync_status_badge = if self.track.cc_fetch_state == "pot_gated" {
                 "⚠ Lời thuần · Bật CC YouTube 1s để tự tạo timestamp".to_string()
             } else {
                 "Lời thuần (ước lượng thời gian)".to_string()
             };
-            self.last_auto_aligned_key = align_key;
+            self.track.last_auto_aligned_key = align_key;
             return false;
         }
 
@@ -1982,7 +1882,7 @@ impl AppState {
         if self.cfg.auto_sync_with_cc {
             if let (Some(ref cc), Some(ref prep)) = (&matching_cc, &prepared_cc) {
                 if let Some(aln) =
-                    align_synced_to_cc_prepared(&self.lines, &cc.cues, prep, cc.is_asr)
+                    align_synced_to_cc_prepared(&self.track.lines, &cc.cues, prep, cc.is_asr)
                 {
                     logger::log_info(&format!(
                         "Auto-sync {:?}: {} (overlap={:.0}%, {}/{} lines, res={:.2}s)",
@@ -1994,23 +1894,23 @@ impl AppState {
                         aln.median_residual_sec
                     ));
                     if !user_customized || force_resync {
-                        let changed = self.current_time_map != aln.time_map;
-                        self.current_time_map = aln.time_map;
-                        self.current_offset_ms = self.current_time_map.offset_ms;
+                        let changed = self.track.current_time_map != aln.time_map;
+                        self.track.current_time_map = aln.time_map;
+                        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
                         self.persist_current_time_map();
-                        self.sync_status_badge = aln.summary_label.clone();
-                        self.last_auto_aligned_key = align_key;
+                        self.track.sync_status_badge = aln.summary_label.clone();
+                        self.track.last_auto_aligned_key = align_key;
                         if changed || force_resync {
                             self.show_toast(aln.summary_label);
                         }
                         self.ensure_pacer();
                         return true;
                     } else {
-                        self.sync_status_badge = format!(
+                        self.track.sync_status_badge = format!(
                             "✓ Khớp CC ({} câu) · Đang giữ chỉnh tay",
                             aln.matched_lines
                         );
-                        self.last_auto_aligned_key = align_key;
+                        self.track.last_auto_aligned_key = align_key;
                         return true;
                     }
                 }
@@ -2018,15 +1918,15 @@ impl AppState {
         }
 
         // Step D: Fallback when YT CC isn't available/compatible -> Cross-Provider Calibration & status.
-        // Never overwrite persisted user offset when an explicit `force_resync` (CMD_RESYNC_CC) found no YT CC!
+        // Never overwrite persisted user offset when an explicit `force_resync` (resync_with_cc) found no YT CC!
         if !force_resync {
-            if let Some(hint) = self.pending_provider_sync_hint.clone() {
+            if let Some(hint) = self.track.pending_provider_sync_hint.clone() {
                 if !user_customized {
-                    self.current_time_map = hint.time_map;
-                    self.current_offset_ms = self.current_time_map.offset_ms;
+                    self.track.current_time_map = hint.time_map;
+                    self.track.current_offset_ms = self.track.current_time_map.offset_ms;
                     self.persist_current_time_map();
-                    self.sync_status_badge = hint.summary_label;
-                    self.last_auto_aligned_key = align_key;
+                    self.track.sync_status_badge = hint.summary_label;
+                    self.track.last_auto_aligned_key = align_key;
                     self.ensure_pacer();
                     return false;
                 }
@@ -2034,52 +1934,52 @@ impl AppState {
         }
 
         if active_cand.consensus_count >= 1 {
-            self.sync_status_badge =
+            self.track.sync_status_badge =
                 format!("✓ Đồng thuận {} nguồn", active_cand.consensus_count + 1);
-        } else if !self.last_ext_video_id.is_empty()
+        } else if !self.source.last_ext_video_id.is_empty()
             && self.cfg.auto_sync_with_cc
-            && self.cc_fetch_state == "pot_gated"
+            && self.track.cc_fetch_state == "pot_gated"
             && matching_cc.is_none()
         {
-            self.sync_status_badge = "⚠ Bật nút CC trên YouTube 1s để tự căn giờ".to_string();
+            self.track.sync_status_badge = "⚠ Bật nút CC trên YouTube 1s để tự căn giờ".to_string();
         } else {
-            self.sync_status_badge.clear();
+            self.track.sync_status_badge.clear();
         }
-        self.last_auto_aligned_key = align_key;
+        self.track.last_auto_aligned_key = align_key;
         false
     }
 
     pub fn select_candidate_by_index(&mut self, idx: usize) {
-        if idx >= self.candidate_pool.len() || self.showcase_active {
+        if idx >= self.track.candidate_pool.len() || self.source.showcase_active {
             return;
         }
-        self.user_picked_candidate = true;
+        self.track.user_picked_candidate = true;
         if self.apply_online_candidate(idx, false) {
-            self.plain_upgraded_by_cc = false;
+            self.track.plain_upgraded_by_cc = false;
             self.reset_audio_dsp_session();
-            if !self.current_time_map.is_user_customized() {
-                self.current_time_map = LyricTimeMap::default();
-                self.current_offset_ms = 0;
+            if !self.track.current_time_map.is_user_customized() {
+                self.track.current_time_map = LyricTimeMap::default();
+                self.track.current_offset_ms = 0;
             }
-            self.last_auto_aligned_key.clear();
+            self.track.last_auto_aligned_key.clear();
             self.reconcile_lyrics_and_cc(false);
-            let prov = provider_display_name(&self.candidate_pool[idx].provider);
+            let prov = provider_display_name(&self.track.candidate_pool[idx].provider);
             self.show_toast(format!("Đã chuyển sang bản lời: {prov}"));
             self.ensure_pacer();
         }
     }
 
     pub fn trigger_update_check(&mut self, user_initiated: bool) {
-        if self.update_status.stage == UpdateStage::Checking {
+        if self.updater.status.stage == UpdateStage::Checking {
             return;
         }
         // Cancel any pending 4s startup check so we never run duplicate concurrent checks
-        if let Some(h) = self.startup_update_abort.take() {
+        if let Some(h) = self.updater.startup_abort.take() {
             h.abort();
         }
-        self.update_check_user_initiated = user_initiated;
-        self.update_status.stage = UpdateStage::Checking;
-        self.update_status.message = "Đang kiểm tra bản mới trên GitHub...".to_string();
+        self.updater.user_initiated = user_initiated;
+        self.updater.status.stage = UpdateStage::Checking;
+        self.updater.status.message = "Đang kiểm tra bản mới trên GitHub...".to_string();
         if user_initiated {
             self.show_toast("Đang kiểm tra cập nhật mới...");
         }
@@ -2094,10 +1994,11 @@ impl AppState {
         let mut actions = Vec::new();
         let fallback = format!("https://github.com/{GITHUB_REPO}/releases/latest");
         let candidate = self
+            .updater
             .pending_release
             .as_ref()
             .map(|r| r.html_url.as_str())
-            .or(self.update_status.release_url.as_deref())
+            .or(self.updater.status.release_url.as_deref())
             .unwrap_or(&fallback);
         let url = if updater::is_allowed_release_page_url(candidate) {
             candidate.trim().to_string()
@@ -2138,18 +2039,20 @@ impl AppState {
         // Smart Extension Watchdog:
         // If Chrome throttles a background YouTube tab past 5.2s while SMTC STILL shows Playing,
         // hand off smoothly to SMTC instead of leaving lyrics blank/stuck!
-        if !self.showcase_active && self.ext_driving {
+        if !self.source.showcase_active && self.source.ext_driving {
             let stale = self
+                .source
                 .last_ext_update
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(EXT_WATCHDOG_MS));
             if stale {
                 let was_playing = self.clock.is_playing;
-                let was_yt_tracklist = self.last_ext_video_id.starts_with("yttrk:");
-                self.ext_driving = false;
-                self.last_ext_update = None;
-                self.active_ext_tab_id = None;
-                self.active_ext_playing_at = None;
+                let was_yt_tracklist = self.source.last_ext_video_id.starts_with("yttrk:");
+                self.source.ext_driving = false;
+                self.source.last_ext_update = None;
+                self.source.active_ext_tab_id = None;
+                self.source.active_ext_playing_at = None;
                 if let Some(smtc_snap) = self
+                    .source
                     .latest_smtc_snapshot
                     .clone()
                     .filter(|s| s.is_playing && !s.is_stopped)
@@ -2157,29 +2060,29 @@ impl AppState {
                     let smtc_sig = track_signature(&smtc_snap.title, &smtc_snap.artist);
                     let from_browser = is_browser_smtc_app(&smtc_snap.source_app_id);
                     let same_browser_tracklist =
-                        was_yt_tracklist && !self.bubbles.is_empty() && from_browser;
-                    let same_browser_online_lyrics = self.has_online_lyrics
-                        && !self.bubbles.is_empty()
+                        was_yt_tracklist && !self.track.bubbles.is_empty() && from_browser;
+                    let same_browser_online_lyrics = self.track.has_online_lyrics
+                        && !self.track.bubbles.is_empty()
                         && from_browser
-                        && (smtc_sig == self.track_sig
-                            || token_similarity(&smtc_snap.title, &self.track_title) >= 0.60
-                            || (!self.resolved_title.is_empty()
-                                && token_similarity(&smtc_snap.title, &self.resolved_title)
+                        && (smtc_sig == self.track.sig
+                            || token_similarity(&smtc_snap.title, &self.track.title) >= 0.60
+                            || (!self.track.resolved_title.is_empty()
+                                && token_similarity(&smtc_snap.title, &self.track.resolved_title)
                                     >= 0.60));
                     if same_browser_tracklist {
                         // Throttled background YouTube mix tab: preserve active tracklist song & block SMTC clobber!
-                        self.browser_bg_protected = true;
-                        self.browser_bg_protected_sig = smtc_sig.clone();
-                        self.browser_bg_protected_title = smtc_snap.title.clone();
+                        self.source.browser_bg_protected = true;
+                        self.source.browser_bg_protected_sig = smtc_sig.clone();
+                        self.source.browser_bg_protected_title = smtc_snap.title.clone();
                         self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
                     } else if same_browser_online_lyrics
-                        || (smtc_sig == self.track_sig && !self.bubbles.is_empty())
+                        || (smtc_sig == self.track.sig && !self.track.bubbles.is_empty())
                     {
-                        // Same song still playing in throttled browser tab -> keep AI/ContentID lyrics & sync from SMTC!
-                        self.browser_bg_protected = from_browser;
-                        self.browser_bg_protected_sig = smtc_sig.clone();
-                        self.browser_bg_protected_title = smtc_snap.title.clone();
+                        // Same song still playing in throttled browser tab -> keep ContentID lyrics & sync from SMTC!
+                        self.source.browser_bg_protected = from_browser;
+                        self.source.browser_bg_protected_sig = smtc_sig.clone();
+                        self.source.browser_bg_protected_title = smtc_snap.title.clone();
                         self.clock.set_playing(true);
                         self.clock.set_playback_rate(smtc_snap.playback_rate);
                         if smtc_snap.last_updated_unix_ms > 0 {
@@ -2190,9 +2093,9 @@ impl AppState {
                             );
                         }
                     } else {
-                        self.browser_bg_protected = false;
-                        self.browser_bg_protected_sig.clear();
-                        self.browser_bg_protected_title.clear();
+                        self.source.browser_bg_protected = false;
+                        self.source.browser_bg_protected_sig.clear();
+                        self.source.browser_bg_protected_title.clear();
                         self.apply_smtc_snapshot(smtc_snap);
                     }
                 } else if was_playing {
@@ -2202,54 +2105,55 @@ impl AppState {
         }
 
         // Loop showcase preview seamlessly
-        if self.showcase_active && self.clock.is_playing && self.clock.current_time() >= 34.5 {
+        if self.source.showcase_active && self.clock.is_playing && self.clock.current_time() >= 34.5
+        {
             self.clock.reset(0.0, true, 35.0, 1.0);
             self.renderer.clear_word_cache();
         }
 
         // Expire toast
-        if let Some(until) = self.toast_until {
+        if let Some(until) = self.ui.toast_until {
             if now >= until {
-                self.toast_text.clear();
-                self.toast_until = None;
+                self.ui.toast_text.clear();
+                self.ui.toast_until = None;
             }
         }
 
         // Periodic Exclusive + Borderless Fullscreen detection (every 1.2s)
-        if self.cfg.auto_hide_fullscreen && !self.in_size_move {
-            if self.last_fs_check.elapsed() >= Duration::from_millis(1200) {
-                self.last_fs_check = now;
-                self.in_fullscreen_app = is_fullscreen_app_active(self.hwnd);
+        if self.cfg.auto_hide_fullscreen && !self.ui.in_size_move {
+            if self.ui.last_fs_check.elapsed() >= Duration::from_millis(1200) {
+                self.ui.last_fs_check = now;
+                self.ui.in_fullscreen_app = is_fullscreen_app_active(self.hwnd);
             }
         } else {
-            self.in_fullscreen_app = false;
+            self.ui.in_fullscreen_app = false;
         }
 
         // True HWND hide when a fullscreen game/video is active (even if unlocked!) so toasts
         // never paint over games and DComp stops presenting. Poll via TIMER_FS_POLL while hidden.
         let want_fs_hide =
-            self.cfg.auto_hide_fullscreen && self.in_fullscreen_app && !self.in_size_move;
-        if want_fs_hide != self.fullscreen_hidden {
-            self.fullscreen_hidden = want_fs_hide;
+            self.cfg.auto_hide_fullscreen && self.ui.in_fullscreen_app && !self.ui.in_size_move;
+        if want_fs_hide != self.ui.fullscreen_hidden {
+            self.ui.fullscreen_hidden = want_fs_hide;
             actions.push(WindowAction::SetFsPollTimer(want_fs_hide));
             if self.visible {
                 actions.push(WindowAction::SetVisible(!want_fs_hide));
             }
             if want_fs_hide {
                 actions.extend(self.refresh_audio_dsp_state());
-                if self.idle_poll_timer_armed {
-                    self.idle_poll_timer_armed = false;
+                if self.ui.idle_poll_timer_armed {
+                    self.ui.idle_poll_timer_armed = false;
                     actions.push(WindowAction::SetIdlePollTimer(false));
                 }
                 self.stop_pacer();
-                if !self.was_idle_trimmed {
+                if !self.ui.was_idle_trimmed {
                     self.renderer.trim_gpu_memory();
-                    self.was_idle_trimmed = true;
+                    self.ui.was_idle_trimmed = true;
                 }
                 return actions;
             }
             self.ensure_pacer();
-        } else if self.fullscreen_hidden {
+        } else if self.ui.fullscreen_hidden {
             actions.extend(self.refresh_audio_dsp_state());
             self.stop_pacer();
             return actions;
@@ -2257,13 +2161,13 @@ impl AppState {
 
         // Reconcile Audio DSP capture lifecycle & periodic clock sync
         actions.extend(self.refresh_audio_dsp_state());
-        if !self.dsp_active_session_key.is_empty()
+        if !self.dsp.active_session_key.is_empty()
             && self.clock.is_playing
-            && self.dsp_last_clock_sync.elapsed() >= Duration::from_secs(2)
+            && self.dsp.last_clock_sync.elapsed() >= Duration::from_secs(2)
         {
-            self.dsp_last_clock_sync = now;
+            self.dsp.last_clock_sync = now;
             self.audio_ctrl.sync_clock(
-                self.dsp_track_gen,
+                self.dsp.track_gen,
                 self.clock.current_time(),
                 self.clock.playback_rate(),
                 false,
@@ -2271,54 +2175,54 @@ impl AppState {
         }
 
         // Smoothly decay visual offset easing bias without ever rewinding lyric time backward!
-        if self.dsp_visual_offset_bias_sec.abs() > 0.001 {
-            self.dsp_visual_offset_bias_sec =
-                advance_visual_offset_bias(self.dsp_visual_offset_bias_sec, dt as f64);
+        if self.dsp.visual_offset_bias_sec.abs() > 0.001 {
+            self.dsp.visual_offset_bias_sec =
+                advance_visual_offset_bias(self.dsp.visual_offset_bias_sec, dt as f64);
         }
 
         // Smooth auto-hide fade when paused or stopped (arms a 1-shot Win32 timer for the 1.8s
         // pause delay so CPU stays 0% while waiting and still fades out reliably on SMTC players!)
         let paused_fade_target: f32;
-        if self.playback_stopped {
-            if self.pause_fade_timer_armed {
-                self.pause_fade_timer_armed = false;
+        if self.source.playback_stopped {
+            if self.ui.pause_fade_timer_armed {
+                self.ui.pause_fade_timer_armed = false;
                 actions.push(WindowAction::SetPauseFadeTimer(false));
             }
             paused_fade_target = 0.0;
-            self.paused_fade_alpha = (self.paused_fade_alpha - dt * 4.2).max(0.0);
+            self.ui.paused_fade_alpha = (self.ui.paused_fade_alpha - dt * 4.2).max(0.0);
         } else if self.clock.is_playing {
-            self.paused_since = None;
-            if self.pause_fade_timer_armed {
-                self.pause_fade_timer_armed = false;
+            self.ui.paused_since = None;
+            if self.ui.pause_fade_timer_armed {
+                self.ui.pause_fade_timer_armed = false;
                 actions.push(WindowAction::SetPauseFadeTimer(false));
             }
             paused_fade_target = 1.0;
-            self.paused_fade_alpha = (self.paused_fade_alpha + dt * 4.5).min(1.0);
+            self.ui.paused_fade_alpha = (self.ui.paused_fade_alpha + dt * 4.5).min(1.0);
         } else {
-            let ps = *self.paused_since.get_or_insert(now);
+            let ps = *self.ui.paused_since.get_or_insert(now);
             if self.cfg.auto_hide_when_paused {
                 if ps.elapsed() > Duration::from_millis(1800) {
-                    if self.pause_fade_timer_armed {
-                        self.pause_fade_timer_armed = false;
+                    if self.ui.pause_fade_timer_armed {
+                        self.ui.pause_fade_timer_armed = false;
                         actions.push(WindowAction::SetPauseFadeTimer(false));
                     }
                     paused_fade_target = 0.0;
-                    self.paused_fade_alpha = (self.paused_fade_alpha - dt * 2.5).max(0.0);
+                    self.ui.paused_fade_alpha = (self.ui.paused_fade_alpha - dt * 2.5).max(0.0);
                 } else {
                     paused_fade_target = 1.0;
-                    self.paused_fade_alpha = 1.0;
-                    if !self.pause_fade_timer_armed {
-                        self.pause_fade_timer_armed = true;
+                    self.ui.paused_fade_alpha = 1.0;
+                    if !self.ui.pause_fade_timer_armed {
+                        self.ui.pause_fade_timer_armed = true;
                         actions.push(WindowAction::SetPauseFadeTimer(true));
                     }
                 }
             } else {
-                if self.pause_fade_timer_armed {
-                    self.pause_fade_timer_armed = false;
+                if self.ui.pause_fade_timer_armed {
+                    self.ui.pause_fade_timer_armed = false;
                     actions.push(WindowAction::SetPauseFadeTimer(false));
                 }
                 paused_fade_target = 1.0;
-                self.paused_fade_alpha = 1.0;
+                self.ui.paused_fade_alpha = 1.0;
             }
         }
 
@@ -2331,16 +2235,17 @@ impl AppState {
         } else {
             1.0
         };
-        self.hover_dim_alpha += (hover_dim_target - self.hover_dim_alpha) * (dt * 7.5).min(1.0);
-        if (self.hover_dim_alpha - hover_dim_target).abs() < 0.005 {
-            self.hover_dim_alpha = hover_dim_target;
+        self.ui.hover_dim_alpha +=
+            (hover_dim_target - self.ui.hover_dim_alpha) * (dt * 7.5).min(1.0);
+        if (self.ui.hover_dim_alpha - hover_dim_target).abs() < 0.005 {
+            self.ui.hover_dim_alpha = hover_dim_target;
         }
 
         let effective_time = self.effective_lyric_time();
 
         let live_vocal_energy = if self.cfg.fx_enabled
             && self.clock.is_playing
-            && matches!(self.dsp_capture_state, AudioCaptureState::Listening { .. })
+            && matches!(self.dsp.capture_state, AudioCaptureState::Listening { .. })
         {
             load_vocal_energy(&self.shared_vocal_energy)
         } else {
@@ -2348,21 +2253,21 @@ impl AppState {
         };
 
         let snap = RenderSnapshot {
-            bubbles: &self.bubbles,
-            lines: &self.lines,
-            is_live_wall_mode: self.is_live_wall_mode,
-            track_title: &self.track_title,
-            track_artist: &self.track_artist,
-            source_badge: &self.source_badge,
-            status_hint: &self.status_hint,
-            toast_text: &self.toast_text,
+            bubbles: &self.track.bubbles,
+            lines: &self.track.lines,
+            is_live_wall_mode: self.track.is_live_wall_mode,
+            track_title: &self.track.title,
+            track_artist: &self.track.artist,
+            source_badge: &self.track.source_badge,
+            status_hint: &self.track.status_hint,
+            toast_text: &self.ui.toast_text,
             effective_time,
             now_sec,
             dt,
             is_playing: self.clock.is_playing,
-            paused_fade_alpha: self.paused_fade_alpha,
+            paused_fade_alpha: self.ui.paused_fade_alpha,
             paused_fade_target,
-            hover_dim_alpha: self.hover_dim_alpha,
+            hover_dim_alpha: self.ui.hover_dim_alpha,
             hover_dim_target,
             vocal_energy: live_vocal_energy,
             cfg: &self.cfg,
@@ -2372,25 +2277,25 @@ impl AppState {
         self.pacer.set_cap_60fps(self.renderer.is_using_warp());
         if !needs_more {
             self.stop_pacer();
-            if !self.was_idle_trimmed {
+            if !self.ui.was_idle_trimmed {
                 self.renderer.trim_gpu_memory();
-                self.was_idle_trimmed = true;
+                self.ui.was_idle_trimmed = true;
             }
             // When paused with lyrics kept visible on screen, arm a lightweight 250ms Win32 timer
             // (0% GPU) solely to detect locked hover-dim or fullscreen game entry.
             let want_idle_poll = self.visible
-                && !self.fullscreen_hidden
-                && self.paused_fade_alpha > 0.005
+                && !self.ui.fullscreen_hidden
+                && self.ui.paused_fade_alpha > 0.005
                 && ((self.cfg.locked && self.cfg.fade_on_hover_locked)
                     || self.cfg.auto_hide_fullscreen);
-            if want_idle_poll != self.idle_poll_timer_armed {
-                self.idle_poll_timer_armed = want_idle_poll;
+            if want_idle_poll != self.ui.idle_poll_timer_armed {
+                self.ui.idle_poll_timer_armed = want_idle_poll;
                 actions.push(WindowAction::SetIdlePollTimer(want_idle_poll));
             }
         } else {
-            self.was_idle_trimmed = false;
-            if self.idle_poll_timer_armed {
-                self.idle_poll_timer_armed = false;
+            self.ui.was_idle_trimmed = false;
+            if self.ui.idle_poll_timer_armed {
+                self.ui.idle_poll_timer_armed = false;
                 actions.push(WindowAction::SetIdlePollTimer(false));
             }
         }
@@ -2401,9 +2306,9 @@ impl AppState {
     /// Lightweight idle-only check triggered every 250ms while paused & visible.
     /// Does ZERO Direct2D rendering unless hover state or fullscreen state actually changes.
     pub fn poll_idle_state(&mut self) -> Vec<WindowAction> {
-        if !self.visible || self.fullscreen_hidden || self.clock.is_playing {
-            if self.idle_poll_timer_armed {
-                self.idle_poll_timer_armed = false;
+        if !self.visible || self.ui.fullscreen_hidden || self.clock.is_playing {
+            if self.ui.idle_poll_timer_armed {
+                self.ui.idle_poll_timer_armed = false;
                 return vec![WindowAction::SetIdlePollTimer(false)];
             }
             return Vec::new();
@@ -2416,15 +2321,15 @@ impl AppState {
         } else {
             1.0
         };
-        let hover_changed = (hover_target - self.hover_dim_alpha).abs() > 0.005;
+        let hover_changed = (hover_target - self.ui.hover_dim_alpha).abs() > 0.005;
         let fs_changed = if self.cfg.auto_hide_fullscreen
-            && !self.in_size_move
-            && self.last_fs_check.elapsed() >= Duration::from_millis(1200)
+            && !self.ui.in_size_move
+            && self.ui.last_fs_check.elapsed() >= Duration::from_millis(1200)
         {
-            self.last_fs_check = Instant::now();
+            self.ui.last_fs_check = Instant::now();
             let now_fs = is_fullscreen_app_active(self.hwnd);
-            if now_fs != self.in_fullscreen_app {
-                self.in_fullscreen_app = now_fs;
+            if now_fs != self.ui.in_fullscreen_app {
+                self.ui.in_fullscreen_app = now_fs;
                 true
             } else {
                 false
@@ -3903,5 +3808,51 @@ mod tests {
             ),
             Some(String::new())
         );
+    }
+
+    #[test]
+    fn test_track_and_dsp_substruct_resets_leave_no_stale_state() {
+        let mut track = TrackSessionState::new(String::new());
+        track.has_online_lyrics = true;
+        track.user_picked_candidate = true;
+        track.plain_upgraded_by_cc = true;
+        track.sync_status_badge = "🎧 DSP: Lock".to_string();
+        track.ref_cc = Some(ReferenceCc {
+            video_id: "vid1".to_string(),
+            cues: Vec::new(),
+            lang: Some("en".to_string()),
+            is_asr: false,
+        });
+        track.reset_lyric_state(false);
+        assert!(!track.has_online_lyrics);
+        assert!(!track.user_picked_candidate);
+        assert!(!track.plain_upgraded_by_cc);
+        assert!(track.ref_cc.is_some());
+        track.reset_lyric_state(true);
+        assert!(track.ref_cc.is_none());
+
+        let mut dsp = DspSessionState::new(Instant::now());
+        dsp.track_gen = 3;
+        dsp.active_session_key = "k".to_string();
+        dsp.pause_hold_sec = Some(12.0);
+        dsp.plain_pos = Some(5.0);
+        dsp.visual_offset_bias_sec = -0.3;
+        dsp.worker_audible_sec = 4.5;
+        dsp.reset_session();
+        assert_eq!(dsp.track_gen, 4);
+        assert!(dsp.active_session_key.is_empty());
+        assert!(dsp.pause_hold_sec.is_none());
+        assert!(dsp.plain_pos.is_none());
+        assert_eq!(dsp.visual_offset_bias_sec, 0.0);
+        assert!((dsp.session_audible_sec - 4.5).abs() < 1e-6);
+        assert_eq!(dsp.worker_audible_sec, 0.0);
+
+        dsp.word_cache_key = "wc".to_string();
+        dsp.word_cache_complete = true;
+        dsp.applied_word_timings = true;
+        dsp.reset_word_cache_state();
+        assert!(dsp.word_cache_key.is_empty());
+        assert!(!dsp.word_cache_complete);
+        assert!(!dsp.applied_word_timings);
     }
 }

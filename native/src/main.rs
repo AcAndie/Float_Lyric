@@ -18,17 +18,18 @@ mod updater;
 mod window;
 
 use bridge_http::{BridgeControlRequest, DiagnosticsResponse, ExtensionMediaPacket};
-use clock::{LyricTimeMap, MediaClock};
+use clock::MediaClock;
 use config::{
     is_autostart_enabled, load_config, prune_disk_cache, prune_dsp_word_cache, prune_resolve_cache,
 };
 use lyrics::LyricsFetcher;
-use providers::metadata::TrackContext;
-use providers::VersionKind;
 use renderer::Direct2DRenderer;
 use smtc::SmtcSnapshot;
-use state::{AppState, LyricsReadyMsg};
-use updater::{UpdateEvent, UpdateStatus};
+use state::{
+    AppState, DspSessionState, LyricsReadyMsg, OverlayUiState, SourceArbitrationState,
+    TrackSessionState, UpdateCheckState,
+};
+use updater::UpdateEvent;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -310,80 +311,6 @@ fn main() -> windows::core::Result<()> {
             clock: MediaClock::new(),
             start_instant: now,
             last_frame_instant: now,
-            track_title: String::new(),
-            track_artist: String::new(),
-            track_sig: String::new(),
-            resolved_title: String::new(),
-            resolved_artist: String::new(),
-            resolved_source: String::new(),
-            resolved_providers: Vec::new(),
-            resolved_iso_lang: String::new(),
-            matched_title: String::new(),
-            matched_artist: String::new(),
-            current_track_ctx: TrackContext::default(),
-            pending_fallback_cc: None,
-            ref_cc: None,
-            cc_fetch_state: String::new(),
-            candidate_pool: Vec::new(),
-            candidate_cc_scores: Vec::new(),
-            active_candidate_idx: 0,
-            user_picked_candidate: false,
-            pending_provider_sync_hint: None,
-            sync_status_badge: String::new(),
-            last_auto_aligned_key: String::new(),
-            has_online_lyrics: false,
-            suppress_cc_for_video: String::new(),
-            source_badge: String::new(),
-            status_hint:
-                "Đang chờ nhạc từ YouTube / Spotify...\nChuột phải để chạy thử hoặc tùy chỉnh"
-                    .to_string(),
-            bubbles: Vec::new(),
-            lines: Vec::new(),
-            is_live_wall_mode: false,
-            live_seq: 0,
-            last_live_caption: String::new(),
-            current_offset_ms: 0,
-            current_time_map: LyricTimeMap::default(),
-            current_version_kind: VersionKind::Original,
-            is_reference_fallback: false,
-            reference_orig_duration: None,
-            lookup_token: 0,
-            active_lookup_handle: None,
-            lookup_in_flight: false,
-            lookup_started_at: None,
-            showcase_active: false,
-            showcase_prev_video_id: String::new(),
-            showcase_prev_sig: String::new(),
-            has_manual_override: false,
-            playback_stopped: true,
-            last_ext_update: None,
-            last_ext_video_id: String::new(),
-            ext_driving: false,
-            browser_bg_protected: false,
-            browser_bg_protected_sig: String::new(),
-            browser_bg_protected_title: String::new(),
-            active_ext_tab_id: None,
-            active_ext_playing_at: None,
-            ext_has_captions: false,
-            ext_cc_user_enabled: false,
-            was_in_ad: false,
-            latest_smtc_snapshot: None,
-            current_smtc_app_id: String::new(),
-            menu_smtc_apps: Vec::new(),
-            autostart_enabled: is_autostart_enabled(),
-            paused_since: None,
-            pause_fade_timer_armed: false,
-            idle_poll_timer_armed: false,
-            config_save_pending: false,
-            paused_fade_alpha: 1.0,
-            hover_dim_alpha: 1.0,
-            last_fs_check: now,
-            in_fullscreen_app: false,
-            fullscreen_hidden: false,
-            in_size_move: false,
-            was_idle_trimmed: false,
-            toast_text: String::new(),
-            toast_until: None,
             rt: rt_handle,
             _rt_shutdown: Some(rt_shutdown),
             fetcher,
@@ -392,28 +319,6 @@ fn main() -> windows::core::Result<()> {
             audio_ctrl,
             dsp_rx,
             shared_vocal_energy,
-            dsp_capture_state: audio_capture::AudioCaptureState::Idle,
-            dsp_track_gen: 0,
-            dsp_active_session_key: String::new(),
-            dsp_cc_grace_started_at: None,
-            dsp_grace_timer_armed: false,
-            dsp_session_time_map: None,
-            dsp_pause_hold_sec: None,
-            dsp_plain_pos: None,
-            dsp_visual_offset_bias_sec: 0.0,
-            dsp_last_lock_kind: None,
-            dsp_last_clock_sync: now,
-            plain_upgraded_by_cc: false,
-            dsp_word_cache_key: String::new(),
-            dsp_word_cache_complete: false,
-            dsp_learned_from_cache: false,
-            dsp_applied_word_timings: false,
-            dsp_eligible_line_count: 0,
-            dsp_learned_confidences: std::collections::HashMap::new(),
-            dsp_session_learned_words: std::collections::HashMap::new(),
-            dsp_session_audible_sec: 0.0,
-            dsp_worker_audible_sec: 0.0,
-            dsp_word_attempt_recorded: false,
             ext_rx,
             control_rx,
             diag_rx,
@@ -422,12 +327,16 @@ fn main() -> windows::core::Result<()> {
             lyrics_tx,
             lyrics_rx,
             notice_rx,
-            update_status: UpdateStatus::initial(),
-            pending_release: None,
-            update_check_user_initiated: false,
-            startup_update_abort,
             update_tx,
             update_rx,
+            track: TrackSessionState::new(
+                "Đang chờ nhạc từ YouTube / Spotify...\nChuột phải để chạy thử hoặc tùy chỉnh"
+                    .to_string(),
+            ),
+            dsp: DspSessionState::new(now),
+            source: SourceArbitrationState::new(),
+            ui: OverlayUiState::new(now, is_autostart_enabled()),
+            updater: UpdateCheckState::new(startup_update_abort),
         };
         if !failed_hotkeys.is_empty() {
             state.show_toast(format!(
@@ -441,7 +350,7 @@ fn main() -> windows::core::Result<()> {
         ));
         state.ensure_pacer();
         let init_actions = state.tick_and_render();
-        let should_show = state.visible && !state.fullscreen_hidden;
+        let should_show = state.visible && !state.ui.fullscreen_hidden;
 
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
