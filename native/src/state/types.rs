@@ -142,6 +142,8 @@ impl TrackSessionState {
         self.suppress_cc_for_video.clear();
         self.is_reference_fallback = false;
         self.reference_orig_duration = None;
+        self.is_live_wall_mode = false;
+        self.last_live_caption.clear();
         self.bubbles.clear();
         self.lines.clear();
     }

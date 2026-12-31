@@ -3816,6 +3816,8 @@ mod tests {
         track.has_online_lyrics = true;
         track.user_picked_candidate = true;
         track.plain_upgraded_by_cc = true;
+        track.is_live_wall_mode = true;
+        track.last_live_caption = "stale live caption".to_string();
         track.sync_status_badge = "🎧 DSP: Lock".to_string();
         track.ref_cc = Some(ReferenceCc {
             video_id: "vid1".to_string(),
@@ -3827,6 +3829,8 @@ mod tests {
         assert!(!track.has_online_lyrics);
         assert!(!track.user_picked_candidate);
         assert!(!track.plain_upgraded_by_cc);
+        assert!(!track.is_live_wall_mode);
+        assert!(track.last_live_caption.is_empty());
         assert!(track.ref_cc.is_some());
         track.reset_lyric_state(true);
         assert!(track.ref_cc.is_none());
