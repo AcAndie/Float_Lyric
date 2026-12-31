@@ -44,6 +44,61 @@ jobs:
           cargo test --manifest-path native/Cargo.toml
           cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings
 
+      - name: Verify Chrome extension syntax, manifest, and DOM integrity
+        shell: pwsh
+        run: |
+          foreach ($f in @('background.js','content.js','injected.js','popup.js')) {
+            node --check "youtube-extension/$f"
+            if ($LASTEXITCODE -ne 0) { throw "node --check failed on $f" }
+          }
+          @'
+          const fs = require('fs');
+          const vm = require('vm');
+          const manifest = JSON.parse(fs.readFileSync('youtube-extension/manifest.json', 'utf8'));
+          if (JSON.stringify(manifest.permissions) !== JSON.stringify(['storage','activeTab','scripting'])) {
+            throw new Error('Unexpected permissions: ' + JSON.stringify(manifest.permissions));
+          }
+          if (manifest.optional_host_permissions || manifest.commands) {
+            throw new Error('Removed manifest keys still present');
+          }
+          if (fs.existsSync('youtube-extension/reader_inject.js')) {
+            throw new Error('reader_inject.js still exists');
+          }
+          const html = fs.readFileSync('youtube-extension/popup.html', 'utf8');
+          const js = fs.readFileSync('youtube-extension/popup.js', 'utf8');
+          const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+          const missing = [...js.matchAll(/getElementById\(['"]([^'"]+)['"]\)/g)]
+            .map(m => m[1])
+            .filter(id => !htmlIds.has(id));
+          if (missing.length) {
+            throw new Error('Missing HTML IDs referenced by popup.js: ' + [...new Set(missing)].join(', '));
+          }
+          const forbidden = /(reader_inject|chrome\.tts|ai-tracklist|ai-models|videoFrameJpeg|install_update|btnReloadExt|pageReader|tabReader)/;
+          for (const name of ['manifest.json','background.js','content.js','injected.js','popup.html','popup.js']) {
+            const m = fs.readFileSync('youtube-extension/' + name, 'utf8').match(forbidden);
+            if (m) throw new Error('Residual forbidden token ' + m[0] + ' in ' + name);
+          }
+          const fnMatch = js.match(/function isAllowedReleaseUrl\(url\) \{[\s\S]*?\n  \}/);
+          if (!fnMatch) throw new Error('isAllowedReleaseUrl not found');
+          const ctx = { URL };
+          vm.runInNewContext(fnMatch[0], ctx);
+          for (const [u, exp] of [
+            ['https://github.com/AcAndie/Float_Lyric/releases/tag/v0.6.0', true],
+            ['https://github.com/acandie/float_lyric/releases/latest', true],
+            ['https://github.com:8443/AcAndie/Float_Lyric/releases/latest', false],
+            ['https://github.com/AcAndie/Float_Lyric/releases/%2e%2e/evil', false],
+            ['https://github.com/AcAndie/Float_Lyric/releases/../evil', false],
+            ['https://user:pass@github.com/AcAndie/Float_Lyric/releases/latest', false],
+            ['http://github.com/AcAndie/Float_Lyric/releases/latest', false],
+          ]) {
+            if (ctx.isAllowedReleaseUrl(u) !== exp) {
+              throw new Error('isAllowedReleaseUrl mismatch for ' + u);
+            }
+          }
+          console.log('Extension verification PASSED');
+          '@ | node
+          if ($LASTEXITCODE -ne 0) { throw "Extension verification failed" }
+
       - name: Build & Package Release ZIP
         shell: pwsh
         run: |

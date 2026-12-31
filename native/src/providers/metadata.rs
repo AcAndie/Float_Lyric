@@ -44,7 +44,6 @@ pub enum ProviderId {
     QqMusic,
     Netease,
     Kugou,
-    YoutubeCc,
 }
 
 impl ProviderId {
@@ -56,19 +55,7 @@ impl ProviderId {
             "qq" | "qqmusic" | "qq_music" => Some(Self::QqMusic),
             "netease" | "netease_yrc" | "ncm" | "163" => Some(Self::Netease),
             "kugou" | "kugou_krc" => Some(Self::Kugou),
-            "youtube_cc" | "youtube" | "cc" | "captions" => Some(Self::YoutubeCc),
             _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Amll => "amll",
-            Self::Lrclib => "lrclib",
-            Self::QqMusic => "qqmusic",
-            Self::Netease => "netease",
-            Self::Kugou => "kugou",
-            Self::YoutubeCc => "youtube_cc",
         }
     }
 }

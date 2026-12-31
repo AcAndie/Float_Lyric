@@ -183,41 +183,8 @@ impl AppState {
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
                 UpdateEvent::CheckDone(res) => {
-                    self.updater.startup_abort = None;
-                    match res {
-                        Ok(Some(rel)) => {
-                            let ver = rel.version.clone();
-                            self.updater.status.stage = UpdateStage::Available;
-                            self.updater.status.latest_version = Some(ver.clone());
-                            self.updater.status.release_url = Some(rel.html_url.clone());
-                            self.updater.status.release_notes = rel.notes.clone();
-                            self.updater.status.message = format!("Có bản mới v{ver}");
-                            self.updater.pending_release = Some(rel);
-                            self.show_toast(format!(
-                                "⬆ Có bản Float Lyric mới v{ver} · Mở Popup hoặc chuột phải để tải"
-                            ));
-                        }
-                        Ok(None) => {
-                            self.updater.status.stage = UpdateStage::UpToDate;
-                            self.updater.status.latest_version = Some(CURRENT_VERSION.to_string());
-                            self.updater.status.message =
-                                format!("Đang dùng bản mới nhất (v{CURRENT_VERSION})");
-                            if self.updater.user_initiated {
-                                self.show_toast(format!(
-                                    "✓ Đang ở bản mới nhất (v{CURRENT_VERSION})"
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            if self.updater.user_initiated {
-                                self.updater.status.stage = UpdateStage::Error;
-                                self.updater.status.message = e.clone();
-                                self.show_toast(e);
-                            } else {
-                                self.updater.status.stage = UpdateStage::Idle;
-                                self.updater.status.message.clear();
-                            }
-                        }
+                    if let Some(toast) = self.updater.apply_check_done(res) {
+                        self.show_toast(toast);
                     }
                 }
             }
@@ -245,13 +212,11 @@ impl AppState {
                 continue;
             }
             self.track.lookup_in_flight = false;
-            self.track.lookup_started_at = None;
             self.track.active_lookup_handle = None;
             let outcome = msg.outcome;
             self.track.resolved_title = outcome.resolved_title;
             self.track.resolved_artist = outcome.resolved_artist;
             self.track.resolved_source = outcome.resolved_source;
-            self.track.resolved_providers = outcome.resolved_providers;
             self.track.resolved_iso_lang = outcome.resolved_iso_lang;
 
             if !self.track.resolved_iso_lang.is_empty() && !self.source.last_ext_video_id.is_empty()
@@ -497,8 +462,6 @@ impl AppState {
             self.source.ext_has_captions = false;
             self.source.ext_cc_user_enabled = pkt.cc_user_enabled;
             self.track.cc_fetch_state = pkt.cc_fetch_state.clone().unwrap_or_default();
-            self.track.last_live_caption.clear();
-            self.track.is_live_wall_mode = false;
             self.track.title = pkt.title.clone();
             self.track.artist = pkt.artist.clone();
             self.track.sig = track_signature(&pkt.title, &pkt.artist);

@@ -20,7 +20,7 @@ mod window;
 use bridge_http::{BridgeControlRequest, DiagnosticsResponse, ExtensionMediaPacket};
 use clock::MediaClock;
 use config::{
-    is_autostart_enabled, load_config, prune_disk_cache, prune_dsp_word_cache, prune_resolve_cache,
+    load_config, prune_disk_cache, prune_dsp_word_cache, prune_resolve_cache,
 };
 use lyrics::LyricsFetcher;
 use renderer::Direct2DRenderer;
@@ -335,7 +335,7 @@ fn main() -> windows::core::Result<()> {
             ),
             dsp: DspSessionState::new(now),
             source: SourceArbitrationState::new(),
-            ui: OverlayUiState::new(now, is_autostart_enabled()),
+            ui: OverlayUiState::new(now),
             updater: UpdateCheckState::new(startup_update_abort),
         };
         if !failed_hotkeys.is_empty() {

@@ -185,10 +185,8 @@ impl AppState {
                     self.delete_current_dsp_word_cache();
                     self.reset_dsp_word_cache_state();
                     clear_cached_entry_for_ctx(&ctx, dur, self.cfg.provider_config());
+                    self.reset_track_lyric_state(false);
                     self.source.ext_has_captions = false;
-                    self.track.has_online_lyrics = false;
-                    self.track.is_live_wall_mode = false;
-                    self.track.pending_fallback_cc = None;
                     if !self.source.last_ext_video_id.is_empty() {
                         self.track.suppress_cc_for_video = self.source.last_ext_video_id.clone();
                     }
@@ -205,7 +203,8 @@ impl AppState {
                         dur,
                     );
                     self.track.has_manual_override = false;
-                    self.track.has_online_lyrics = false;
+                    self.reset_track_lyric_state(false);
+                    self.source.ext_has_captions = false;
                     let mut ctx = self.track.ctx.clone();
                     if ctx.title.is_empty() {
                         ctx.title = self.track.title.clone();

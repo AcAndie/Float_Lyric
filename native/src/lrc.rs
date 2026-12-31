@@ -2173,7 +2173,7 @@ mod tests {
     }
 
     #[test]
-    fn test_long_tts_story_sentence_preserves_full_duration() {
+    fn test_long_spoken_caption_sentence_preserves_full_duration() {
         let cues = vec![
             YoutubeCaptionCue {
                 start_ms: 0.0,
@@ -2192,7 +2192,7 @@ mod tests {
         assert_eq!(synced.lines.len(), 2);
         assert!(
             synced.lines[0].end_time >= 10.5,
-            "Long TTS sentence should not be clamped to 6s, got {:.2}s",
+            "Long spoken caption sentence should not be clamped to 6s, got {:.2}s",
             synced.lines[0].end_time
         );
     }

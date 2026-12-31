@@ -13,7 +13,7 @@
 ## Điểm nổi bật (Highlights)
 
 - **Siêu nhẹ & Mượt chuẩn VSync (0% CPU khi dừng nhạc)**:
-  - Chuyển nóng ngay trong menu / popup giữa **Tiết kiệm RAM (CPU/WARP ~60 FPS — không nạp driver iGPU, chỉ ~20–35 MB RAM)** và **GPU phần cứng (60/120/144/165Hz · ~0.3% CPU)**. *(Lưu ý: chuyển ngược từ GPU phần cứng sang WARP dừng dựng hình GPU ngay lập tức; để Windows giải phóng hoàn toàn DLL driver GPU khỏi RAM cần mở lại app.)*
+  - Chuyển nóng ngay trong Popup Extension giữa **Tiết kiệm RAM (CPU/WARP ~60 FPS — không nạp driver iGPU, chỉ ~20–35 MB RAM)** và **GPU phần cứng (60/120/144/165Hz · ~0.3% CPU)**. *(Lưu ý: chuyển ngược từ GPU phần cứng sang WARP dừng dựng hình GPU ngay lập tức; để Windows giải phóng hoàn toàn DLL driver GPU khỏi RAM cần mở lại app.)*
   - Đồng bộ nhịp quét màn hình qua **`DCompositionWaitForCompositorClock`** (tự fallback **`DwmFlush`** và tự chống vòng lặp bận khi khóa máy / tắt màn hình), ngủ trên `Condvar` (**0% CPU**) khi tạm dừng, tự mờ ẩn khi dừng nhạc, giới hạn trần texture Direct2D (6 MB) và tự `Trim()` GPU khi nghỉ.
   - Tự phục hồi sau Sleep / Hibernate (`WM_POWERBROADCAST` tự đánh thức SMTC), thay đổi màn hình (`WM_DISPLAYCHANGE` tự cập nhật DPI & hít lại góc ghim) hoặc mất GPU device (`DXGI_ERROR_DEVICE_REMOVED`/`RESET`/`HUNG`/`DRIVER_INTERNAL_ERROR`, hỗ trợ Feature Level 11.0/10.1/10.0), hỗ trợ DPI đa màn hình, Single-Instance Guard.
 
@@ -95,7 +95,7 @@
 Yêu cầu: Rust toolchain (`stable-x86_64-pc-windows-msvc`) và Visual Studio Build Tools (C++).
 
 ```powershell
-# Chạy toàn bộ unit test (167 tests)
+# Chạy toàn bộ unit test (169 tests)
 cargo test --manifest-path native/Cargo.toml
 
 # Kiểm tra Clippy nghiêm ngặt (khớp CI)

@@ -168,7 +168,6 @@ pub struct AppRemoteState {
     pub resolved_title: String,
     pub resolved_artist: String,
     pub resolved_source: String,
-    pub resolved_providers: Vec<String>,
     pub matched_title: String,
     pub matched_artist: String,
     pub has_query_override: bool,
@@ -270,7 +269,7 @@ pub fn is_allowed_origin(origin: &str) -> bool {
 
 /// Lightweight per-session Extension Origin pin (compatible with Load unpacked):
 /// pins the first valid companion extension Origin seen on the bridge and rejects any *different*
-/// extension's Origin from calling privileged routes (`/diagnostics`, `/ai-*`, privileged `/control`).
+/// extension's Origin from calling privileged routes (`/diagnostics`, privileged `/control`).
 #[derive(Default)]
 pub(crate) struct ExtensionOriginPin(Mutex<Option<String>>);
 
@@ -325,7 +324,6 @@ pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool
             "open_data_dir"
                 | "clear_cache"
                 | "check_update"
-                | "open_release_page"
                 | "save_warped_override"
                 | "clear_override"
                 | "refetch_lyrics"
@@ -1041,9 +1039,9 @@ mod tests {
             RequestValidation::Control { content_length: 24 }
         );
 
-        let ctrl_frame_ok = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: application/json\r\nContent-Length: 64000";
+        let ctrl_large_ok = "POST /control HTTP/1.1\r\nHost: 127.0.0.1:18973\r\nContent-Type: application/json\r\nContent-Length: 64000";
         assert_eq!(
-            validate_http_headers(ctrl_frame_ok),
+            validate_http_headers(ctrl_large_ok),
             RequestValidation::Control {
                 content_length: 64000
             }
@@ -1118,7 +1116,7 @@ mod tests {
             ..Default::default()
         }));
         assert!(requires_extension_origin_for_control(&RemoteControlPatch {
-            action: Some("open_release_page".into()),
+            action: Some("check_update".into()),
             ..Default::default()
         }));
         assert!(!requires_extension_origin_for_control(&RemoteControlPatch {

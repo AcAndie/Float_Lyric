@@ -154,7 +154,6 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             .menu_smtc_apps
             .truncate(CMD_SMTC_PIN_MAX - CMD_SMTC_PIN_BASE);
 
-        self.ui.autostart_enabled = is_autostart_enabled();
         MenuSnapshot {
             locked: self.cfg.locked,
             display_mode: self.cfg.display_mode,
@@ -172,15 +171,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             has_manual_override: self.track.has_manual_override,
             current_smtc_app_id: self.source.current_smtc_app_id.clone(),
             menu_smtc_apps: self.source.menu_smtc_apps.clone(),
-            update_latest_version: if matches!(
-                self.updater.status.stage,
-                UpdateStage::Available | UpdateStage::Error
-            ) && self.updater.pending_release.is_some()
-            {
-                self.updater.status.latest_version.clone()
-            } else {
-                None
-            },
+            update_latest_version: self.updater.menu_update_version(),
         }
     }
 
@@ -292,7 +283,6 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             resolved_title: self.track.resolved_title.clone(),
             resolved_artist: self.track.resolved_artist.clone(),
             resolved_source: self.track.resolved_source.clone(),
-            resolved_providers: self.track.resolved_providers.clone(),
             matched_title: self.track.matched_title.clone(),
             matched_artist: self.track.matched_artist.clone(),
             has_query_override: self
@@ -518,12 +508,9 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         if let Some(v) = patch.autostart {
             let live = is_autostart_enabled();
             if v != live {
-                match set_autostart_enabled(v) {
-                    Ok(()) => self.ui.autostart_enabled = v,
-                    Err(e) => logger::log_warn(&format!("Remote autostart toggle failed: {e}")),
+                if let Err(e) = set_autostart_enabled(v) {
+                    logger::log_warn(&format!("Remote autostart toggle failed: {e}"));
                 }
-            } else {
-                self.ui.autostart_enabled = live;
             }
         }
         if let Some(v) = patch.auto_check_updates {
@@ -598,10 +585,8 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 self.cfg
                     .set_track_query_override(&key, trimmed_t.clone(), trimmed_a.clone());
                 config_dirty = true;
+                self.reset_track_lyric_state(false);
                 self.source.ext_has_captions = false;
-                self.track.has_online_lyrics = false;
-                self.track.is_live_wall_mode = false;
-                self.track.pending_fallback_cc = None;
                 if !self.source.last_ext_video_id.is_empty() {
                     self.track.suppress_cc_for_video = self.source.last_ext_video_id.clone();
                 }
@@ -632,12 +617,13 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 "save_warped_override" => self.save_warped_override(),
                 "resync_with_cc" => self.resync_with_cc(),
                 "check_update" => self.trigger_update_check(true),
-                "open_release_page" => actions.extend(self.open_release_page()),
                 "clear_query_override" => {
                     let key = self.current_query_override_key();
                     self.cfg.clear_track_query_override(&key);
                     config_dirty = true;
                     if !self.track.title.is_empty() && !self.source.showcase_active {
+                        self.reset_track_lyric_state(false);
+                        self.source.ext_has_captions = false;
                         self.track.ctx.manual_override = None;
                         let ctx = self.track.ctx.clone();
                         self.trigger_async_lyrics_lookup(ctx, true);

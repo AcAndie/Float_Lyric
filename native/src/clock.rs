@@ -373,7 +373,7 @@ impl LyricTimeMap {
 }
 
 /// High-precision media playback clock with `playbackRate` support and strictly monotonic
-/// PLL (phase-locked) drift smoothing so live TTS/SMTC/CC sync never jerks words backward.
+/// PLL (phase-locked) drift smoothing so live SMTC/CC sync never jerks words backward.
 pub struct MediaClock {
     base_pos: f64,
     anchor: Instant,
@@ -592,7 +592,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
 
         let before = clock.current_time();
-        // Simulate a lagging TTS sentence start (-0.25s behind current clock) without force_snap
+        // Simulate a lagging live caption timestamp (-0.25s behind current clock) without force_snap
         clock.sync_position(before - 0.25, None, false);
         let immediately_after = clock.current_time();
         assert!(

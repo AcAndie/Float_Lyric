@@ -206,29 +206,22 @@ async fn fetch_netease_lyric_resp(client: &reqwest::Client, song_id: u64) -> Opt
 
 /// Searches NetEase Cloud Music (with `/api/cloudsearch/pc` fallback + top-3 candidate probing),
 /// fetches word-level **YRC** + filtered bilingual `tlyric` / `romalrc`, and validates lyric language!
-/// When `query_override` is provided (e.g. an AI `search_keyword` like `"Idol YOASOBI"`), the API is
-/// queried with `query_override` while candidates are still scored against canonical `(title, artist)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn search(
     client: reqwest::Client,
     title: String,
     artist: String,
-    query_override: Option<String>,
     target_dur: Option<f64>,
     query_tags: HashSet<&'static str>,
     artist_trusted: bool,
     expected_lang: ScriptLang,
     expected_iso_lang: String,
 ) -> (bool, Option<MatchedLyrics>) {
-    let query = query_override
-        .filter(|q| !q.trim().is_empty())
-        .unwrap_or_else(|| {
-            if artist.is_empty() {
-                title.clone()
-            } else {
-                format!("{title} {artist}")
-            }
-        });
+    let query = if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{title} {artist}")
+    };
 
     let (ok, songs) = fetch_netease_songs(&client, &query).await;
     if !ok || songs.is_empty() {

@@ -63,22 +63,17 @@ pub async fn search(
     client: reqwest::Client,
     title: String,
     artist: String,
-    query_override: Option<String>,
     target_dur: Option<f64>,
     query_tags: HashSet<&'static str>,
     artist_trusted: bool,
     expected_lang: ScriptLang,
     expected_iso_lang: String,
 ) -> (bool, Option<MatchedLyrics>) {
-    let keyword = query_override
-        .filter(|q| !q.trim().is_empty())
-        .unwrap_or_else(|| {
-            if artist.is_empty() {
-                title.clone()
-            } else {
-                format!("{artist} - {title}")
-            }
-        });
+    let keyword = if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{artist} - {title}")
+    };
     let dur_ms = (target_dur.unwrap_or(180.0) * 1000.0).round() as i64;
 
     let search_res = match client

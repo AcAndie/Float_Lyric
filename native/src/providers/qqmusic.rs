@@ -215,22 +215,17 @@ pub async fn search(
     client: reqwest::Client,
     title: String,
     artist: String,
-    query_override: Option<String>,
     target_dur: Option<f64>,
     query_tags: HashSet<&'static str>,
     artist_trusted: bool,
     expected_lang: ScriptLang,
     expected_iso_lang: String,
 ) -> (bool, Option<MatchedLyrics>) {
-    let query = query_override
-        .filter(|q| !q.trim().is_empty())
-        .unwrap_or_else(|| {
-            if artist.is_empty() {
-                title.clone()
-            } else {
-                format!("{title} {artist}")
-            }
-        });
+    let query = if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{title} {artist}")
+    };
 
     let body = serde_json::json!({
         "comm": { "ct": 24, "cv": 0 },

@@ -399,7 +399,7 @@ fn should_keep_browser_bg_protection(
 }
 
 /// Checks whether a YouTube CC language code (e.g. `"en"`, `"en-US"`) conflicts with the
-/// expected song language (e.g. `"fr"` from AI). Returns `false` if they conflict!
+/// expected song language (e.g. `"fr"` from resolved metadata). Returns `false` if they conflict!
 fn cc_lang_matches_expected(cc_lang: Option<&str>, expected_iso_lang: &str) -> bool {
     let exp = expected_iso_lang.trim().to_ascii_lowercase();
     if exp.is_empty() {
@@ -604,15 +604,12 @@ impl AppState {
         self.source.browser_bg_protected_title.clear();
         self.source.active_ext_tab_id = None;
         self.source.active_ext_playing_at = None;
-        self.track.last_live_caption.clear();
         self.audio_ctrl.stop_capture();
         self.dsp.capture_state = AudioCaptureState::Idle;
-        self.reset_audio_dsp_session();
         self.source.ext_has_captions = false;
         self.source.ext_cc_user_enabled = false;
         self.source.was_in_ad = false;
         self.track.has_manual_override = false;
-        self.track.is_live_wall_mode = false;
         self.track.current_offset_ms = 0;
         self.track.current_time_map = LyricTimeMap::default();
         self.track.current_version_kind = VersionKind::Original;
@@ -649,7 +646,6 @@ impl AppState {
             self.track.current_version_kind = classify_version_kind(&detect_version_tags(
                 &format!("{} {}", snap.title, snap.artist),
             ));
-            self.track.is_live_wall_mode = false;
             self.source.ext_has_captions = false;
             self.source.ext_cc_user_enabled = false;
             self.track.has_manual_override = has_manual_override(&sig, snap.duration);
@@ -657,8 +653,6 @@ impl AppState {
             self.set_active_caption_video("");
             self.track.current_time_map = self.cfg.get_track_time_map(&sig, snap.duration);
             self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-            self.track.lines.clear();
-            self.renderer.clear_word_cache();
             self.track.source_badge = friendly_app_label(&snap.source_app_id);
             self.clock
                 .reset(snap.position, snap.is_playing, snap.duration, snap.playback_rate);
@@ -1349,19 +1343,11 @@ impl AppState {
             dur,
             &warped_lrc,
         );
-        self.track.candidate_pool.clear();
-        self.track.candidate_cc_scores.clear();
-        self.track.sync_status_badge.clear();
-        self.track.last_auto_aligned_key.clear();
-        self.track.current_time_map = LyricTimeMap::default();
-        self.track.current_offset_ms = 0;
+        apply_saved_warped_override_reset(&mut self.track, &mut self.dsp);
         self.persist_current_time_map();
         let parsed = parse_lrc_full(&warped_lrc, if dur > 5.0 { dur } else { 180.0 });
         self.track.bubbles = parsed.bubbles;
         self.track.lines = parsed.lines;
-        self.track.has_manual_override = true;
-        self.track.has_online_lyrics = false;
-        self.track.is_reference_fallback = false;
         if !self.source.last_ext_video_id.is_empty() {
             self.set_active_caption_video(&self.source.last_ext_video_id);
         }
@@ -1448,7 +1434,6 @@ impl AppState {
         self.track.status_hint = format!("Đang tìm lời: {}...", ctx.title);
 
         self.track.lookup_in_flight = true;
-        self.track.lookup_started_at = Some(Instant::now());
         let handle = self.rt.spawn(async move {
             let outcome = fetcher
                 .match_track_with_context(ctx, bypass_cache, pcfg)
@@ -2782,6 +2767,27 @@ pub(crate) fn is_effective_plain(
     cand_is_plain && !plain_upgraded_by_cc && auto_sync_source != AutoSyncSource::YoutubeCc
 }
 
+pub(crate) fn apply_saved_warped_override_reset(
+    track: &mut TrackSessionState,
+    dsp: &mut DspSessionState,
+) {
+    dsp.reset_session();
+    track.candidate_pool.clear();
+    track.candidate_cc_scores.clear();
+    track.active_candidate_idx = 0;
+    track.user_picked_candidate = false;
+    track.plain_upgraded_by_cc = false;
+    track.pending_provider_sync_hint = None;
+    track.sync_status_badge.clear();
+    track.last_auto_aligned_key.clear();
+    track.current_time_map = LyricTimeMap::default();
+    track.current_offset_ms = 0;
+    track.has_manual_override = true;
+    track.has_online_lyrics = false;
+    track.is_reference_fallback = false;
+    track.reference_orig_duration = None;
+}
+
 pub(crate) fn dsp_can_own_status_badge(badge: &str) -> bool {
     badge.is_empty()
         || badge.starts_with("🎧 DSP:")
@@ -3858,5 +3864,91 @@ mod tests {
         assert!(dsp.word_cache_key.is_empty());
         assert!(!dsp.word_cache_complete);
         assert!(!dsp.applied_word_timings);
+    }
+
+    #[test]
+    fn test_saved_warped_override_clears_dsp_session_time_map_and_candidate_flags() {
+        let mut track = TrackSessionState::new(String::new());
+        track.title = "Song".to_string();
+        track.sig = "artist|song".to_string();
+        track.has_online_lyrics = true;
+        track.is_reference_fallback = true;
+        track.user_picked_candidate = true;
+        track.plain_upgraded_by_cc = true;
+        track.active_candidate_idx = 2;
+        track.sync_status_badge = "🎧 DSP: khóa -2.00s".to_string();
+        track.last_auto_aligned_key = "k".to_string();
+        track.current_offset_ms = -2000;
+        track.current_time_map.set_offset_ms(-2000);
+        track.ref_cc = Some(ReferenceCc {
+            video_id: "vid1".to_string(),
+            cues: Vec::new(),
+            lang: Some("en".to_string()),
+            is_asr: false,
+        });
+
+        let mut dsp = DspSessionState::new(Instant::now());
+        dsp.track_gen = 7;
+        dsp.active_session_key = "active-sess".to_string();
+        dsp.visual_offset_bias_sec = 0.45;
+        dsp.last_lock_kind = Some(DspLockKind::IntroLock);
+        let mut sess_map = LyricTimeMap::default();
+        sess_map.add_session_drop_anchor_pair(30.0, 42.0, 30.0);
+        dsp.session_time_map = Some(sess_map);
+
+        apply_saved_warped_override_reset(&mut track, &mut dsp);
+
+        assert!(track.has_manual_override);
+        assert!(!track.has_online_lyrics);
+        assert!(!track.is_reference_fallback);
+        assert!(!track.user_picked_candidate);
+        assert!(!track.plain_upgraded_by_cc);
+        assert_eq!(track.active_candidate_idx, 0);
+        assert!(track.candidate_pool.is_empty());
+        assert!(track.current_time_map.is_identity());
+        assert_eq!(track.current_offset_ms, 0);
+        assert!(track.sync_status_badge.is_empty());
+        assert!(track.ref_cc.is_some());
+        // Critical regression guard: stale DSP session_time_map MUST NOT double-warp saved .lrc!
+        assert!(dsp.session_time_map.is_none());
+        assert_eq!(dsp.visual_offset_bias_sec, 0.0);
+        assert!(dsp.active_session_key.is_empty());
+        assert!(dsp.last_lock_kind.is_none());
+        assert_eq!(dsp.track_gen, 8);
+    }
+
+    #[test]
+    fn test_updater_state_clears_pending_release_on_up_to_date_and_hides_menu_on_error() {
+        let mut up = UpdateCheckState::new(None);
+        let rel = updater::ReleaseInfo {
+            version: "0.6.0".to_string(),
+            tag_name: "v0.6.0".to_string(),
+            html_url: "https://github.com/AcAndie/Float_Lyric/releases/tag/v0.6.0".to_string(),
+            notes: "Changelog".to_string(),
+        };
+
+        let toast = up.apply_check_done(Ok(Some(rel.clone())));
+        assert!(toast.is_some());
+        assert_eq!(up.status.stage, UpdateStage::Available);
+        assert_eq!(up.menu_update_version().as_deref(), Some("0.6.0"));
+
+        // A subsequent failed manual check MUST NOT leave Tray Menu claiming Available while Popup shows Error!
+        up.user_initiated = true;
+        let err_toast = up.apply_check_done(Err("Network down".to_string()));
+        assert_eq!(err_toast.as_deref(), Some("Network down"));
+        assert_eq!(up.status.stage, UpdateStage::Error);
+        assert_eq!(up.menu_update_version(), None);
+
+        // Re-seed Available then transition to UpToDate -> pending_release & release_url MUST clear!
+        up.apply_check_done(Ok(Some(rel)));
+        assert_eq!(up.menu_update_version().as_deref(), Some("0.6.0"));
+        up.user_initiated = true;
+        let ok_toast = up.apply_check_done(Ok(None));
+        assert!(ok_toast.is_some());
+        assert_eq!(up.status.stage, UpdateStage::UpToDate);
+        assert!(up.pending_release.is_none());
+        assert!(up.status.release_url.is_none());
+        assert!(up.status.release_notes.is_empty());
+        assert_eq!(up.menu_update_version(), None);
     }
 }

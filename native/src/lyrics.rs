@@ -74,8 +74,6 @@ pub struct MatchedLyrics {
     #[serde(default)]
     pub resolved_source: String,
     #[serde(default)]
-    pub resolved_providers: Vec<String>,
-    #[serde(default)]
     pub resolved_iso_lang: String,
 }
 
@@ -91,7 +89,6 @@ pub struct MatchOutcome {
     pub resolved_title: String,
     pub resolved_artist: String,
     pub resolved_source: String,
-    pub resolved_providers: Vec<String>,
     pub resolved_iso_lang: String,
 }
 
@@ -268,7 +265,7 @@ fn scoped_cache_sig_for_ctx(ctx: &TrackContext, base_sig: &str) -> String {
         base_sig.to_string()
     };
     // Scope long YouTube compilations & vague/artistless YouTube uploads by video_id
-    // with an aligned 2-minute (120s) bucket matching `ai_song` cache keys!
+    // with a 2-minute (120s) position bucket for multi-song mixes.
     let clean_vid = ctx.video_id.trim();
     if !clean_vid.is_empty()
         && !clean_vid.starts_with("ytm:")
@@ -712,11 +709,6 @@ fn annotate_resolved(mut m: MatchedLyrics, resolved: &ResolvedTrack) -> MatchedL
     m.resolved_title = resolved.canonical_title.clone();
     m.resolved_artist = resolved.canonical_artist.clone();
     m.resolved_source = resolved.resolve_source.clone();
-    m.resolved_providers = resolved
-        .provider_priority
-        .iter()
-        .map(|p| p.as_str().to_string())
-        .collect();
     m.resolved_iso_lang = resolved.expected_iso_lang.clone();
     m
 }
@@ -914,37 +906,29 @@ impl LyricsFetcher {
             }
         }
 
-        // Primary search targets for NetEase / QQ / Kugou:
-        // Each tuple is `(score_title, score_artist, api_query_override)`.
-        let mut asian_targets: Vec<(String, String, Option<String>)> = Vec::new();
+        // Primary search targets for NetEase / QQ / Kugou: `(title, artist)`.
+        let mut asian_targets: Vec<(String, String)> = Vec::new();
         if let Some((rt, ra)) = resolved.remix_hyps.first() {
-            asian_targets.push((rt.clone(), ra.clone(), None));
+            asian_targets.push((rt.clone(), ra.clone()));
         }
         if let Some((bt0, ba0)) = resolved.base_hyps.first() {
-            if !asian_targets
-                .iter()
-                .any(|(t, a, q)| q.is_none() && t == bt0 && a == ba0)
-            {
-                asian_targets.push((bt0.clone(), ba0.clone(), None));
+            if !asian_targets.iter().any(|(t, a)| t == bt0 && a == ba0) {
+                asian_targets.push((bt0.clone(), ba0.clone()));
             }
         }
         if !artist_trusted {
             if let Some((bt1, ba1)) = resolved.base_hyps.get(1) {
-                if !asian_targets
-                    .iter()
-                    .any(|(t, a, q)| q.is_none() && t == bt1 && a == ba1)
-                {
-                    asian_targets.push((bt1.clone(), ba1.clone(), None));
+                if !asian_targets.iter().any(|(t, a)| t == bt1 && a == ba1) {
+                    asian_targets.push((bt1.clone(), ba1.clone()));
                 }
             }
         }
 
-        for (ht, ha, q_override) in asian_targets {
+        for (ht, ha) in asian_targets {
             if pcfg.enable_netease {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
-                let qo = q_override.clone();
                 let tags = query_tags.clone();
                 let iso = expected_iso_lang.clone();
                 set.spawn(async move {
@@ -952,7 +936,6 @@ impl LyricsFetcher {
                         c,
                         t,
                         a,
-                        qo,
                         target_dur,
                         tags,
                         artist_trusted,
@@ -967,7 +950,6 @@ impl LyricsFetcher {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
-                let qo = q_override.clone();
                 let tags = query_tags.clone();
                 let iso = expected_iso_lang.clone();
                 set.spawn(async move {
@@ -975,7 +957,6 @@ impl LyricsFetcher {
                         c,
                         t,
                         a,
-                        qo,
                         target_dur,
                         tags,
                         artist_trusted,
@@ -990,7 +971,6 @@ impl LyricsFetcher {
                 let c = client.clone();
                 let t = ht.clone();
                 let a = ha.clone();
-                let qo = q_override;
                 let tags = query_tags.clone();
                 let iso = expected_iso_lang.clone();
                 set.spawn(async move {
@@ -998,7 +978,6 @@ impl LyricsFetcher {
                         c,
                         t,
                         a,
-                        qo,
                         target_dur,
                         tags,
                         artist_trusted,
@@ -1201,7 +1180,6 @@ impl LyricsFetcher {
                         c,
                         t,
                         a,
-                        None,
                         target_dur,
                         tags,
                         false,
@@ -1223,7 +1201,6 @@ impl LyricsFetcher {
                         c,
                         t,
                         a,
-                        None,
                         target_dur,
                         tags,
                         false,
@@ -1245,7 +1222,6 @@ impl LyricsFetcher {
                         c,
                         t,
                         a,
-                        None,
                         target_dur,
                         tags,
                         false,
@@ -1441,7 +1417,6 @@ impl LyricsFetcher {
                     resolved_title: ctx.title,
                     resolved_artist: ctx.artist,
                     resolved_source: "Tệp .lrc cục bộ".to_string(),
-                    resolved_providers: Vec::new(),
                     resolved_iso_lang: String::new(),
                     candidates: vec![ov.clone()],
                     auto_sync_hint: None,
@@ -1479,7 +1454,6 @@ impl LyricsFetcher {
                         } else {
                             cached.resolved_source.clone()
                         },
-                        resolved_providers: cached.resolved_providers.clone(),
                         resolved_iso_lang: cached.resolved_iso_lang.clone(),
                         candidates: cached_cands,
                         auto_sync_hint: timing_hint,
@@ -1493,11 +1467,6 @@ impl LyricsFetcher {
                         resolved_title: local.canonical_title,
                         resolved_artist: local.canonical_artist,
                         resolved_source: local.resolve_source,
-                        resolved_providers: local
-                            .provider_priority
-                            .iter()
-                            .map(|p| p.as_str().to_string())
-                            .collect(),
                         resolved_iso_lang: local.expected_iso_lang,
                         candidates: Vec::new(),
                         auto_sync_hint: None,
@@ -1514,12 +1483,6 @@ impl LyricsFetcher {
         let race = self
             .run_provider_race(&client, &resolved, ctx.duration, pcfg)
             .await;
-
-        let resolved_providers: Vec<String> = resolved
-            .provider_priority
-            .iter()
-            .map(|p| p.as_str().to_string())
-            .collect();
 
         if let Some(m) = race.winner {
             let annotated = annotate_resolved(m, &resolved);
@@ -1539,7 +1502,6 @@ impl LyricsFetcher {
                 resolved_title: resolved.canonical_title,
                 resolved_artist: resolved.canonical_artist,
                 resolved_source: resolved.resolve_source,
-                resolved_providers,
                 resolved_iso_lang: resolved.expected_iso_lang,
                 candidates: annotated_cands,
                 auto_sync_hint: race.timing_hint,
@@ -1560,7 +1522,6 @@ impl LyricsFetcher {
             resolved_title: resolved.canonical_title,
             resolved_artist: resolved.canonical_artist,
             resolved_source: resolved.resolve_source,
-            resolved_providers,
             resolved_iso_lang: resolved.expected_iso_lang,
             candidates: Vec::new(),
             auto_sync_hint: None,
@@ -2440,6 +2401,7 @@ Cảm ơn mọi người đã xem!";
                 "rawLrc": "[00:01.00]Hello world",
                 "duration": 180.0,
                 "provider": "lrclib_exact",
+                "resolvedProviders": ["lrclib", "amll"],
                 "resolvedKeywords": ["hello world"],
                 "aiReason": "legacy",
                 "aiOcrText": "legacy"
@@ -2453,5 +2415,6 @@ Cảm ơn mọi người đã xem!";
         let resaved = serde_json::to_string(&entry).unwrap();
         assert!(!resaved.contains("aiTried"));
         assert!(!resaved.contains("aiReason"));
+        assert!(!resaved.contains("resolvedProviders"));
     }
 }

@@ -563,7 +563,7 @@ pub fn prune_disk_cache(max_age_days: u64, max_files: usize) {
     prune_dir_entries(cache_dir(), max_age_days, max_files);
 }
 
-/// Prunes old `resolve_cache` entries (iTunes/Deezer/AI resolution cache) to prevent unbounded growth.
+/// Prunes old `resolve_cache` entries (iTunes/Deezer catalog resolution cache) to prevent unbounded growth.
 pub fn prune_resolve_cache(max_age_days: u64, max_files: usize) {
     prune_dir_entries(resolve_cache_dir(), max_age_days, max_files);
 }

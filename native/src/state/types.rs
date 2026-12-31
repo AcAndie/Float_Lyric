@@ -19,7 +19,6 @@ pub struct TrackSessionState {
     pub resolved_title: String,
     pub resolved_artist: String,
     pub resolved_source: String,
-    pub resolved_providers: Vec<String>,
     pub resolved_iso_lang: String,
     pub matched_title: String,
     pub matched_artist: String,
@@ -57,7 +56,6 @@ pub struct TrackSessionState {
     pub lookup_token: u64,
     pub active_lookup_handle: Option<tokio::task::JoinHandle<()>>,
     pub lookup_in_flight: bool,
-    pub lookup_started_at: Option<Instant>,
 }
 
 impl TrackSessionState {
@@ -69,7 +67,6 @@ impl TrackSessionState {
             resolved_title: String::new(),
             resolved_artist: String::new(),
             resolved_source: String::new(),
-            resolved_providers: Vec::new(),
             resolved_iso_lang: String::new(),
             matched_title: String::new(),
             matched_artist: String::new(),
@@ -103,14 +100,12 @@ impl TrackSessionState {
             lookup_token: 0,
             active_lookup_handle: None,
             lookup_in_flight: false,
-            lookup_started_at: None,
         }
     }
 
     pub fn cancel_active_lookup(&mut self) {
         self.lookup_token += 1;
         self.lookup_in_flight = false;
-        self.lookup_started_at = None;
         if let Some(handle) = self.active_lookup_handle.take() {
             handle.abort();
         }
@@ -121,7 +116,6 @@ impl TrackSessionState {
         self.resolved_title.clear();
         self.resolved_artist.clear();
         self.resolved_source.clear();
-        self.resolved_providers.clear();
         self.resolved_iso_lang.clear();
         self.matched_title.clear();
         self.matched_artist.clear();
@@ -292,11 +286,10 @@ pub struct OverlayUiState {
     pub was_idle_trimmed: bool,
     pub toast_text: String,
     pub toast_until: Option<Instant>,
-    pub autostart_enabled: bool,
 }
 
 impl OverlayUiState {
-    pub fn new(now: Instant, autostart_enabled: bool) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             paused_since: None,
             pause_fade_timer_armed: false,
@@ -311,7 +304,6 @@ impl OverlayUiState {
             was_idle_trimmed: false,
             toast_text: String::new(),
             toast_until: None,
-            autostart_enabled,
         }
     }
 }
@@ -330,6 +322,66 @@ impl UpdateCheckState {
             pending_release: None,
             user_initiated: false,
             startup_abort,
+        }
+    }
+
+    /// Applies the result of a GitHub Releases check, returning an optional user-facing toast message.
+    pub fn apply_check_done(&mut self, res: Result<Option<ReleaseInfo>, String>) -> Option<String> {
+        self.startup_abort = None;
+        match res {
+            Ok(Some(rel)) => {
+                let ver = rel.version.clone();
+                self.status.stage = crate::updater::UpdateStage::Available;
+                self.status.latest_version = Some(ver.clone());
+                self.status.release_url = Some(rel.html_url.clone());
+                self.status.release_notes = rel.notes.clone();
+                self.status.message = format!("Có bản mới v{ver}");
+                self.pending_release = Some(rel);
+                Some(format!(
+                    "⬆ Có bản Float Lyric mới v{ver} · Mở Popup hoặc chuột phải để tải"
+                ))
+            }
+            Ok(None) => {
+                self.status.stage = crate::updater::UpdateStage::UpToDate;
+                self.status.latest_version = Some(crate::updater::CURRENT_VERSION.to_string());
+                self.status.release_url = None;
+                self.status.release_notes.clear();
+                self.status.message = format!(
+                    "Đang dùng bản mới nhất (v{})",
+                    crate::updater::CURRENT_VERSION
+                );
+                self.pending_release = None;
+                if self.user_initiated {
+                    Some(format!(
+                        "✓ Đang ở bản mới nhất (v{})",
+                        crate::updater::CURRENT_VERSION
+                    ))
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                if self.user_initiated {
+                    self.status.stage = crate::updater::UpdateStage::Error;
+                    self.status.message = e.clone();
+                    Some(e)
+                } else {
+                    self.status.stage = crate::updater::UpdateStage::Idle;
+                    self.status.message.clear();
+                    None
+                }
+            }
+        }
+    }
+
+    /// Version label to display in the Tray Menu update item (matches Popup's `stage === "available"`).
+    pub fn menu_update_version(&self) -> Option<String> {
+        if self.status.stage == crate::updater::UpdateStage::Available
+            && self.pending_release.is_some()
+        {
+            self.status.latest_version.clone()
+        } else {
+            None
         }
     }
 }

@@ -165,15 +165,29 @@
 
   function isAllowedReleaseUrl(url) {
     if (typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (!trimmed || trimmed.includes('\\') || /[\x00-\x20\x7f]/.test(trimmed)) {
+      return false;
+    }
     try {
-      const u = new URL(url.trim());
-      return (
-        u.protocol === 'https:' &&
-        u.hostname.toLowerCase() === 'github.com' &&
-        /^\/AcAndie\/Float_Lyric\/releases(?:\/.*)?$/.test(u.pathname) &&
-        !u.username &&
-        !u.password
-      );
+      const u = new URL(trimmed);
+      if (u.protocol !== 'https:' || u.username || u.password || u.port) {
+        return false;
+      }
+      if (u.hostname.toLowerCase() !== 'github.com') {
+        return false;
+      }
+      const rawLower = trimmed.toLowerCase();
+      const pathLower = u.pathname.toLowerCase();
+      if (
+        rawLower.includes('..') ||
+        rawLower.includes('%2e') ||
+        rawLower.includes('%2f') ||
+        rawLower.includes('%5c')
+      ) {
+        return false;
+      }
+      return pathLower.startsWith('/acandie/float_lyric/releases/');
     } catch {
       return false;
     }
@@ -224,7 +238,7 @@
     }
   }
 
-  function setPage(page, persist = true) {
+  function setPage(page, persist = true, skipFetch = false) {
     currentPage = normalizePage(page);
     syncVisiblePage();
     if (contentScroll) contentScroll.scrollTop = 0;
@@ -237,7 +251,9 @@
       }
     }
 
-    void fetchAppState();
+    if (!skipFetch) {
+      void fetchAppState();
+    }
     if (currentPage === 'music') {
       void refreshYtTracklist();
     }
@@ -1264,11 +1280,11 @@
     }
 
     if (connected && isMediaSite) {
-      setPage('music', false);
+      setPage('music', false, true);
     } else if (savedPage === 'app' || VALID_PAGES.has(savedPage)) {
-      setPage(normalizePage(savedPage), false);
+      setPage(normalizePage(savedPage), false, true);
     } else {
-      setPage('music', false);
+      setPage('music', false, true);
     }
   }
 
