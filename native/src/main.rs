@@ -90,35 +90,21 @@ fn main() -> windows::core::Result<()> {
 
         let class_name = w!("FloatLyricNativeD2DWindow");
 
-        // Single-instance guard with `--relaunch` handoff retry so self-updates restart cleanly!
-        // Also treats `ERROR_ACCESS_DENIED` as an existing elevated instance rather than spawning a duplicate.
-        let is_relaunch = std::env::args().any(|a| a == "--relaunch");
-        let max_attempts = if is_relaunch { 45 } else { 1 };
-        let mut instance_mutex = MutexHandleGuard(None);
-        for attempt in 0..max_attempts {
-            let h = CreateMutexW(None, false, w!("Local\\FloatLyricSingleInstanceMutex"));
-            let last_err = GetLastError();
-            let already_running = last_err == ERROR_ALREADY_EXISTS
-                || (h.is_err() && last_err == ERROR_ACCESS_DENIED);
-            if already_running {
-                if let Ok(handle) = h {
-                    let _ = CloseHandle(handle);
-                }
-                if attempt + 1 < max_attempts {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                if let Ok(existing) = FindWindowW(class_name, PCWSTR::null()) {
-                    let _ = PostMessageW(existing, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0));
-                }
-                return Ok(());
+        // Single-instance guard (also treats `ERROR_ACCESS_DENIED` as an existing elevated instance).
+        let h = CreateMutexW(None, false, w!("Local\\FloatLyricSingleInstanceMutex"));
+        let last_err = GetLastError();
+        let already_running = last_err == ERROR_ALREADY_EXISTS
+            || (h.is_err() && last_err == ERROR_ACCESS_DENIED);
+        if already_running {
+            if let Ok(handle) = h {
+                let _ = CloseHandle(handle);
             }
-            instance_mutex.0 = h.ok();
-            break;
+            if let Ok(existing) = FindWindowW(class_name, PCWSTR::null()) {
+                let _ = PostMessageW(existing, WM_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
         }
-
-        // Run AFTER `--relaunch` mutex handoff so the previous instance has finished exiting.
-        updater::cleanup_old_exe_on_startup();
+        let _instance_mutex = MutexHandleGuard(h.ok());
 
         TASKBAR_CREATED_MSG.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),

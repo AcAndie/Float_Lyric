@@ -454,8 +454,8 @@ impl AppState {
             CMD_CHECK_UPDATE => {
                 self.trigger_update_check(true);
             }
-            CMD_INSTALL_UPDATE => {
-                actions.extend(self.trigger_update_install());
+            CMD_OPEN_RELEASE => {
+                actions.extend(self.open_release_page());
             }
             CMD_QUIT => {
                 actions.push(WindowAction::DestroyWindow);

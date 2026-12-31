@@ -165,15 +165,11 @@ impl AppState {
             }
         }
 
-        // 0.25. Drain background self-updater check / install completions
+        // 0.25. Drain background GitHub Releases update check completions
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
                 UpdateEvent::CheckDone(res) => {
                     self.startup_update_abort = None;
-                    // Never clobber an active download or pending restart with a delayed check!
-                    if !should_apply_update_check_result(&self.update_status.stage) {
-                        continue;
-                    }
                     match res {
                         Ok(Some(rel)) => {
                             let ver = rel.version.clone();
@@ -181,12 +177,10 @@ impl AppState {
                             self.update_status.latest_version = Some(ver.clone());
                             self.update_status.release_url = Some(rel.html_url.clone());
                             self.update_status.release_notes = rel.notes.clone();
-                            self.update_status.can_self_update =
-                                updater::is_current_exe_dir_writable();
                             self.update_status.message = format!("Có bản mới v{ver}");
                             self.pending_release = Some(rel);
                             self.show_toast(format!(
-                                "⬆ Có bản Float Lyric mới v{ver} · Mở Popup hoặc chuột phải để cập nhật"
+                                "⬆ Có bản Float Lyric mới v{ver} · Mở Popup hoặc chuột phải để tải"
                             ));
                         }
                         Ok(None) => {
@@ -211,28 +205,6 @@ impl AppState {
                             }
                         }
                     }
-                }
-                UpdateEvent::InstallDone(Ok(outcome)) => {
-                    self.update_status.stage = UpdateStage::ReadyToRestart;
-                    self.update_status.latest_version = Some(outcome.new_version.clone());
-                    self.update_status.extension_updated = outcome.extension_updated;
-                    self.update_status.message = format!(
-                        "Đã cài v{} · Đang khởi động lại...",
-                        outcome.new_version
-                    );
-                    if outcome.relaunched {
-                        actions.push(WindowAction::DestroyWindow);
-                    } else {
-                        self.show_toast(format!(
-                            "Đã cài v{} — hãy mở lại float-lyric.exe!",
-                            outcome.new_version
-                        ));
-                    }
-                }
-                UpdateEvent::InstallDone(Err(e)) => {
-                    self.update_status.stage = UpdateStage::Error;
-                    self.update_status.message = e.clone();
-                    self.show_toast(format!("Cập nhật thất bại: {e}"));
                 }
             }
         }

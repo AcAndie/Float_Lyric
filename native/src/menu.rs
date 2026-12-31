@@ -72,7 +72,7 @@ pub const CMD_REMIX_SAVE_LRC: usize = 1090;
 pub const CMD_TOGGLE_AUTO_SYNC_CC: usize = 1091;
 pub const CMD_RESYNC_CC: usize = 1092;
 pub const CMD_CHECK_UPDATE: usize = 1093;
-pub const CMD_INSTALL_UPDATE: usize = 1094;
+pub const CMD_OPEN_RELEASE: usize = 1094;
 pub const CMD_TOGGLE_AUTO_CHECK_UPDATES: usize = 1095;
 pub const CMD_TOGGLE_AUTO_SYNC_AUDIO: usize = 1096;
 pub const CMD_QUIT: usize = 1099;
@@ -126,8 +126,8 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
     };
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(status_line));
     if let Some(ref latest) = snap.update_latest_version {
-        let up_lbl = format!("⬆ Cập nhật lên v{latest} ngay");
-        let _ = AppendMenuW(menu, MF_STRING, CMD_INSTALL_UPDATE, &HSTRING::from(up_lbl));
+        let up_lbl = format!("⬆ Có bản mới v{latest} — Mở trang tải");
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_RELEASE, &HSTRING::from(up_lbl));
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 

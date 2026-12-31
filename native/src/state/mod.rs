@@ -41,7 +41,7 @@ use crate::lyrics::{
 use crate::menu::{
     MenuSnapshot, CMD_BG_0, CMD_BG_20, CMD_BG_40, CMD_CHECK_UPDATE, CMD_CLEAR_CACHE,
     CMD_CLEAR_OVERRIDE, CMD_CORNER_BL, CMD_CORNER_BR, CMD_CORNER_TL, CMD_CORNER_TR,
-    CMD_INSTALL_UPDATE, CMD_MODE_KARAOKE,
+    CMD_OPEN_RELEASE, CMD_MODE_KARAOKE,
     CMD_MODE_KINETIC, CMD_MODE_SCROLL, CMD_OFFSET_M100, CMD_OFFSET_M1000, CMD_OFFSET_M250,
     CMD_OFFSET_M5000, CMD_OFFSET_P100, CMD_OFFSET_P1000, CMD_OFFSET_P250, CMD_OFFSET_P5000,
     CMD_OFFSET_ZERO, CMD_OPEN_DATA_DIR, CMD_PROV_AMLL, CMD_PROV_KUGOU, CMD_PROV_LRCLIB,
@@ -2305,10 +2305,7 @@ impl AppState {
     }
 
     pub fn trigger_update_check(&mut self, user_initiated: bool) {
-        if matches!(
-            self.update_status.stage,
-            UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::ReadyToRestart
-        ) {
+        if self.update_status.stage == UpdateStage::Checking {
             return;
         }
         // Cancel any pending 4s startup check so we never run duplicate concurrent checks
@@ -2328,46 +2325,23 @@ impl AppState {
         });
     }
 
-    pub fn trigger_update_install(&mut self) -> Vec<WindowAction> {
+    pub fn open_release_page(&mut self) -> Vec<WindowAction> {
         let mut actions = Vec::new();
-        if matches!(
-            self.update_status.stage,
-            UpdateStage::Downloading | UpdateStage::ReadyToRestart
-        ) {
-            return actions;
-        }
-        let Some(rel) = self.pending_release.clone() else {
-            self.trigger_update_check(true);
-            return actions;
-        };
-        if !self.update_status.can_self_update {
-            if let Some(act) = self.open_github_url_action(&rel.html_url) {
-                actions.push(act);
-            }
-            self.show_toast("Đã mở trang tải cập nhật trên GitHub (thư mục app chỉ đọc)");
-            return actions;
-        }
-        self.update_status.stage = UpdateStage::Downloading;
-        self.update_status.message = format!("Đang tải & cài đặt v{}...", rel.version);
-        self.show_toast(format!("⬇ Đang tải Float Lyric v{}...", rel.version));
-        let tx = self.update_tx.clone();
-        self.rt.spawn(async move {
-            let res = updater::download_and_install_release(rel).await;
-            let _ = tx.send(UpdateEvent::InstallDone(res));
-        });
-        actions
-    }
-
-    fn open_github_url_action(&self, url: &str) -> Option<WindowAction> {
-        let trimmed = url.trim();
-        let low = trimmed.to_ascii_lowercase();
-        if low == "https://github.com/acandie/float_lyric"
-            || low.starts_with("https://github.com/acandie/float_lyric/")
-        {
-            Some(WindowAction::OpenShell(trimmed.to_string()))
+        let fallback = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+        let candidate = self
+            .pending_release
+            .as_ref()
+            .map(|r| r.html_url.as_str())
+            .or(self.update_status.release_url.as_deref())
+            .unwrap_or(&fallback);
+        let url = if updater::is_allowed_release_page_url(candidate) {
+            candidate.trim().to_string()
         } else {
-            None
-        }
+            fallback
+        };
+        actions.push(WindowAction::OpenShell(url));
+        self.show_toast("Đã mở trang tải bản mới trên GitHub");
+        actions
     }
 
     fn is_cursor_inside_window(&self) -> bool {
@@ -2722,10 +2696,6 @@ fn apply_manual_ai_video_frame(
             current_ctx.video_frame_jpeg = Some(frame.to_string());
         }
     }
-}
-
-fn should_apply_update_check_result(stage: &UpdateStage) -> bool {
-    !matches!(stage, UpdateStage::Downloading | UpdateStage::ReadyToRestart)
 }
 
 const DSP_CC_GRACE_MS: u64 = 2_500;
@@ -3471,18 +3441,6 @@ mod tests {
         apply_manual_ai_video_frame(&mut ctx, &mut current, true, Some("base64jpegdata"));
         assert_eq!(ctx.video_frame_jpeg.as_deref(), Some("base64jpegdata"));
         assert_eq!(current.video_frame_jpeg.as_deref(), Some("base64jpegdata"));
-    }
-
-    #[test]
-    fn test_update_check_done_ignored_during_download_or_restart() {
-        assert!(should_apply_update_check_result(&UpdateStage::Idle));
-        assert!(should_apply_update_check_result(&UpdateStage::Checking));
-        assert!(should_apply_update_check_result(&UpdateStage::Available));
-        assert!(should_apply_update_check_result(&UpdateStage::Error));
-        assert!(!should_apply_update_check_result(&UpdateStage::Downloading));
-        assert!(!should_apply_update_check_result(
-            &UpdateStage::ReadyToRestart
-        ));
     }
 
     #[test]

@@ -638,17 +638,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                     actions.extend(self.handle_menu_command(CMD_RESYNC_CC));
                 }
                 "check_update" => self.trigger_update_check(true),
-                "install_update" => actions.extend(self.trigger_update_install()),
-                "open_release_page" => {
-                    let url = self
-                        .update_status
-                        .release_url
-                        .clone()
-                        .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases"));
-                    if let Some(act) = self.open_github_url_action(&url) {
-                        actions.push(act);
-                    }
-                }
+                "open_release_page" => actions.extend(self.open_release_page()),
                 "trigger_ai_identify" => {
                     if !self.cfg.ai_config().is_ready() {
                         self.show_toast("Chưa bật AI hoặc thiếu API key (Cài đặt AI trong Popup)");

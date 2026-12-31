@@ -458,8 +458,7 @@ pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool
     matches!(
         patch.action.as_deref(),
         Some(
-            "install_update"
-                | "open_data_dir"
+            "open_data_dir"
                 | "clear_cache"
                 | "check_update"
                 | "trigger_ai_identify"
@@ -1529,7 +1528,7 @@ mod tests {
             ..Default::default()
         }));
         assert!(requires_extension_origin_for_control(&RemoteControlPatch {
-            action: Some("install_update".into()),
+            action: Some("open_release_page".into()),
             ..Default::default()
         }));
         assert!(!requires_extension_origin_for_control(&RemoteControlPatch {
