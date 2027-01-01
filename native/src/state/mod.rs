@@ -1,3 +1,5 @@
+mod alignment;
+pub use alignment::AlignmentWorker;
 mod events;
 mod menu_actions;
 mod remote;
@@ -6,7 +8,7 @@ mod types;
 pub use types::*;
 
 use crate::align::{
-    align_plain_to_cc_prepared, align_synced_to_cc_prepared, score_candidate_against_cc_prepared,
+    align_synced_to_cc_prepared, score_candidate_against_cc_prepared,
     PreparedCcIndex,
 };
 use crate::audio_capture::{
@@ -474,6 +476,7 @@ fn is_browser_smtc_app(app_id: &str) -> bool {
 }
 
 pub struct AppState {
+    pub alignment: AlignmentWorker,
     pub hwnd: HWND,
     pub hinstance: HINSTANCE,
     pub cfg: AppConfig,
@@ -579,6 +582,7 @@ impl AppState {
     fn reset_track_lyric_state(&mut self, clear_ref_cc: bool) {
         self.flush_dsp_word_cache();
         self.dsp.reset_word_cache_state();
+        self.alignment.invalidate();
         self.track.reset_lyric_state(clear_ref_cc);
         self.reset_audio_dsp_session();
         self.renderer.clear_word_cache();
@@ -758,7 +762,8 @@ impl AppState {
         else {
             return false;
         };
-        cand.format == LyricFormat::Lrc
+        self.track.cc_sources.is_empty()
+            && cand.format == LyricFormat::Lrc
             && !cand.is_plain
             && cand.provider != "override"
             && !self.track.has_manual_override
@@ -776,7 +781,7 @@ impl AppState {
             &self.track.sig,
             self.clock.duration,
             &cand.provider,
-            &cand.raw_lrc,
+            &format!("v2|{}|{:?}|{}", self.track.last_auto_aligned_key, self.track.current_time_map, cand.raw_lrc),
         ))
     }
 
@@ -1052,7 +1057,7 @@ impl AppState {
                         mode,
                         self.track.current_time_map.effective_auto_sync_source(),
                         self.track.current_offset_ms,
-                        self.track.current_time_map.anchors.len(),
+                        self.track.last_auto_aligned_key,
                         self.track.current_time_map.lyric_rate,
                         self.source.ext_driving,
                         self.source.current_smtc_app_id
@@ -1164,6 +1169,7 @@ impl AppState {
         if enabled == self.cfg.auto_sync_with_cc {
             return Vec::new();
         }
+        self.alignment.invalidate();
         self.cfg.auto_sync_with_cc = enabled;
         save_config(&self.cfg);
         self.track.last_auto_aligned_key.clear();
@@ -1174,7 +1180,9 @@ impl AppState {
             AutoSyncSource::YoutubeCc,
         ) {
             self.track.current_offset_ms = 0;
-            self.persist_current_time_map();
+            self.reset_audio_dsp_session();
+            self.apply_online_candidate(self.track.active_candidate_idx, false);
+            self.apply_dsp_word_cache_if_eligible();
             if !self.track.sync_status_badge.starts_with("🎧 DSP:") {
                 self.track.sync_status_badge.clear();
             }
@@ -1210,8 +1218,18 @@ impl AppState {
             && !self.source.showcase_active
             && self.track.sig != "showcase"
         {
+            let mut scope = self.source.last_ext_video_id.clone();
+            if self.track.current_time_map.effective_auto_sync_source() == AutoSyncSource::YoutubeCc {
+                if !self.track.cc_sources.is_empty() || !self.track.last_auto_aligned_key.starts_with("cc2|") {
+                    return;
+                }
+                scope = self.track.last_auto_aligned_key.clone();
+            }
+            if self.cfg.track_time_maps.get(&format!("vid:{scope}")) == Some(&self.track.current_time_map) {
+                return;
+            }
             self.cfg.set_track_time_map_for(
-                &self.source.last_ext_video_id,
+                &scope,
                 &self.track.sig,
                 self.clock.duration,
                 &self.track.current_time_map,
@@ -1708,6 +1726,8 @@ impl AppState {
         }
         self.flush_dsp_word_cache();
         self.reset_dsp_word_cache_state();
+        self.track.cc_sources.clear();
+        self.track.plain_upgraded_by_cc = forced_cc_aligned;
         self.track.active_candidate_idx = idx;
         self.track.pending_fallback_cc = None;
         self.source.ext_has_captions = false;
@@ -1724,20 +1744,10 @@ impl AppState {
         self.track.source_badge =
             format_display_badge(&m, self.track.has_manual_override, forced_cc_aligned);
         self.track.status_hint.clear();
-        self.apply_dsp_word_cache_if_eligible();
         true
     }
 
-    /// Unified bidirectional reconciliation between Online Lyrics (`candidate_pool`) and
-    /// YouTube CC Reference (`ref_cc`), plus Cross-Provider Timing Calibration for Spotify/SMTC:
-    /// - Runs identically whether CC arrives BEFORE online lyrics OR online lyrics arrive FIRST from cache!
-    /// - Automatically switches to a better-matching candidate in `candidate_pool` if YT CC proves the
-    ///   initial pick had wrong text.
-    /// - Upgrades `Plain` lyrics to synced lyrics via Forced Alignment (`align_plain_to_cc`).
-    /// - Aligns `Synced` lyrics (`TTML`/`YRC`/`KRC`/`LRC`) onto YT CC via `LyricTimeMap` while
-    ///   preserving 100% of word-level karaoke timing AND respecting user manual adjustments!
-    ///
-    /// Returns `true` when YouTube CC alignment successfully matched & applied.
+    /// Queue caption work, retaining the current presentation until a complete decision arrives.
     pub fn reconcile_lyrics_and_cc(&mut self, force_resync: bool) -> bool {
         if self.source.showcase_active
             || self.track.is_live_wall_mode
@@ -1759,198 +1769,28 @@ impl AppState {
             })
             .cloned();
 
-        let key_vid = self.source.last_ext_video_id.clone();
-        let key_auto = self.cfg.auto_sync_with_cc;
-        let key_cc_len = matching_cc.as_ref().map(|c| c.cues.len()).unwrap_or(0);
-        let key_is_asr = matching_cc.as_ref().is_some_and(|c| c.is_asr);
-        let make_align_key = |cand_idx: usize| -> String {
-            format!(
-                "{key_vid}|cand:{cand_idx}|cc:{key_cc_len}|asr:{key_is_asr}|auto:{key_auto}|force:{force_resync}"
-            )
-        };
-        let initial_align_key = make_align_key(self.track.active_candidate_idx);
-        if !force_resync && self.track.last_auto_aligned_key == initial_align_key {
-            return false;
-        }
-
-        // Build the CC token stream + inverted index ONCE and share it across all candidate scoring + alignment!
-        let prepared_cc = matching_cc
-            .as_ref()
-            .and_then(|cc| PreparedCcIndex::build(&cc.cues));
-
-        // Step A: Score all pooled candidates against YouTube CC for text verification
-        if let (Some(ref cc), Some(ref prep)) = (&matching_cc, &prepared_cc) {
-            if self.track.candidate_cc_scores.len() != self.track.candidate_pool.len()
-                || self.track.candidate_cc_scores.iter().all(Option::is_none)
-                || force_resync
-            {
-                self.track.candidate_cc_scores = self
-                    .track
-                    .candidate_pool
-                    .iter()
-                    .enumerate().map(|(idx,cand)| {
-                        let active=self.track.active_candidate_idx;
-                        if idx!=active && idx>=if active<5 {5}else{4} {return None;}
-                        score_candidate_against_cc_prepared(cand, &cc.cues, prep, cc.is_asr)
-                    })
-                    .collect();
-            }
-
-            // If user didn't manually lock a candidate, check if another pooled candidate matches CC far better!
-            if !self.track.user_picked_candidate && !self.track.current_time_map.is_user_customized() && self.track.candidate_pool.len() > 1 {
-                let cur_sc = self
-                    .track
-                    .candidate_cc_scores
-                    .get(self.track.active_candidate_idx)
-                    .copied()
-                    .flatten();
-                if let Some((best_i, best_sc)) = self
-                    .track
-                    .candidate_cc_scores
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| s.map(|v| (i, v)))
-                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                {
-                    let cur_val = cur_sc.unwrap_or(0.0);
-                    let clearly_better = best_i != self.track.active_candidate_idx
-                        && best_sc >= 0.60
-                        && best_sc >= cur_val + 0.12;
-                    if clearly_better && self.apply_online_candidate(best_i, false) {
-                        if !self.track.current_time_map.is_user_customized() {
-                            self.track.current_time_map = LyricTimeMap::default();
-                            self.track.current_offset_ms = 0;
-                        }
-                        let prov = provider_display_name(&self.track.candidate_pool[best_i].provider);
-                        self.show_toast(format!(
-                            "✓ YT CC xác thực: chuyển sang {prov} (khớp {}%)",
-                            (best_sc * 100.0).round() as i32
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Recompute align_key AFTER Step A so any auto-switched candidate index is accurately cached!
-        let align_key = make_align_key(self.track.active_candidate_idx);
-
-        let Some(active_cand) = self
-            .track
-            .candidate_pool
-            .get(self.track.active_candidate_idx)
-            .cloned()
-        else {
-            return false;
-        };
-
-        // Step B: Plain lyrics -> upgrade to full SyncedLyrics via YouTube CC Forced Alignment!
         let user_customized = self.track.current_time_map.is_user_customized();
-        if active_cand.is_plain {
-            if self.cfg.auto_sync_with_cc && (!user_customized || force_resync) {
-                if let (Some(ref cc), Some(ref prep)) = (&matching_cc, &prepared_cc) {
-                    let dur = if self.clock.duration > 5.0 {
-                        self.clock.duration
-                    } else {
-                        active_cand.duration
-                    };
-                    if let Some((synced, info)) = align_plain_to_cc_prepared(
-                        &active_cand.raw_lrc,
-                        &cc.cues,
-                        prep,
-                        cc.is_asr,
-                        dur,
-                    ) {
-                        logger::log_info(&format!(
-                            "Auto-sync {:?}: {} (overlap={:.0}%, {}/{} lines, res={:.2}s)",
-                            info.mode,
-                            info.summary_label,
-                            info.text_overlap_ratio * 100.0,
-                            info.matched_lines,
-                            info.total_lines,
-                            info.median_residual_sec
-                        ));
-                        self.track.bubbles = synced.bubbles;
-                        self.track.lines = synced.lines;
-                        self.track.plain_upgraded_by_cc = true;
-                        self.renderer.clear_word_cache();
-                        self.track.source_badge = format_display_badge(
-                            &active_cand,
-                            self.track.has_manual_override,
-                            true,
-                        );
-                        self.track.sync_status_badge = info.summary_label.clone();
-                        self.track.current_time_map = info.time_map;
-                        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-                        self.persist_current_time_map();
-                        self.track.last_auto_aligned_key = align_key;
-                        self.show_toast(info.summary_label);
-                        self.ensure_pacer();
-                        return true;
-                    }
-                }
+        if user_customized { return false; }
+        if force_resync || self.cfg.auto_sync_with_cc {
+            if let Some(cc) = matching_cc {
+                return self.enqueue_alignment(cc, force_resync);
             }
-            self.track.sync_status_badge = if self.track.cc_fetch_state == "pot_gated" {
-                "⚠ Lời thuần · Bật CC YouTube 1s để tự tạo timestamp".to_string()
-            } else {
-                "Lời thuần (ước lượng thời gian)".to_string()
-            };
-            self.track.last_auto_aligned_key = align_key;
+        }
+        if force_resync { return false; }
+        let align_key = String::new();
+        let active_cand = &self.track.candidate_pool[self.track.active_candidate_idx];
+        if active_cand.is_plain {
+            self.track.sync_status_badge = "Lời thuần (ước lượng thời gian)".into();
             return false;
         }
-
-        // Step C: Synced lyrics <-> YouTube CC Geometric Alignment (preserves word-level timing!)
-        if self.cfg.auto_sync_with_cc {
-            if let (Some(ref cc), Some(ref prep)) = (&matching_cc, &prepared_cc) {
-                if let Some(aln) =
-                    align_synced_to_cc_prepared(&self.track.lines, &cc.cues, prep, cc.is_asr)
-                {
-                    logger::log_info(&format!(
-                        "Auto-sync {:?}: {} (overlap={:.0}%, {}/{} lines, res={:.2}s)",
-                        aln.mode,
-                        aln.summary_label,
-                        aln.text_overlap_ratio * 100.0,
-                        aln.matched_lines,
-                        aln.total_lines,
-                        aln.median_residual_sec
-                    ));
-                    if !user_customized || force_resync {
-                        let changed = self.track.current_time_map != aln.time_map;
-                        self.track.current_time_map = aln.time_map;
-                        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-                        self.persist_current_time_map();
-                        self.track.sync_status_badge = aln.summary_label.clone();
-                        self.track.last_auto_aligned_key = align_key;
-                        if changed || force_resync {
-                            self.show_toast(aln.summary_label);
-                        }
-                        self.ensure_pacer();
-                        return true;
-                    } else {
-                        self.track.sync_status_badge = format!(
-                            "✓ Khớp CC ({} câu) · Đang giữ chỉnh tay",
-                            aln.matched_lines
-                        );
-                        self.track.last_auto_aligned_key = align_key;
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // Step D: Fallback when YT CC isn't available/compatible -> Cross-Provider Calibration & status.
-        // Never overwrite persisted user offset when an explicit `force_resync` (resync_with_cc) found no YT CC!
-        if !force_resync {
-            if let Some(hint) = self.track.pending_provider_sync_hint.clone() {
-                if !user_customized {
-                    self.track.current_time_map = hint.time_map;
-                    self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-                    self.persist_current_time_map();
-                    self.track.sync_status_badge = hint.summary_label;
-                    self.track.last_auto_aligned_key = align_key;
-                    self.ensure_pacer();
-                    return false;
-                }
-            }
+        if let Some(hint) = self.track.pending_provider_sync_hint.clone() {
+            self.track.current_time_map = hint.time_map;
+            self.track.current_offset_ms = self.track.current_time_map.offset_ms;
+            self.persist_current_time_map();
+            self.track.sync_status_badge = hint.summary_label;
+            self.track.last_auto_aligned_key = align_key;
+            self.ensure_pacer();
+            return false;
         }
 
         if active_cand.consensus_count >= 1 {
@@ -1982,7 +1822,10 @@ impl AppState {
                 self.track.current_offset_ms = 0;
             }
             self.track.last_auto_aligned_key.clear();
-            self.reconcile_lyrics_and_cc(false);
+            self.track.pending_provider_sync_hint = None;
+            if !self.reconcile_lyrics_and_cc(false) {
+                self.apply_dsp_word_cache_if_eligible();
+            }
             let prov = provider_display_name(&self.track.candidate_pool[idx].provider);
             self.show_toast(format!("Đã chuyển sang bản lời: {prov}"));
             self.ensure_pacer();
@@ -2845,6 +2688,7 @@ pub(crate) fn apply_saved_warped_override_reset(
     track.plain_upgraded_by_cc = false;
     track.pending_provider_sync_hint = None;
     track.sync_status_badge.clear();
+    track.cc_sources.clear();
     track.last_auto_aligned_key.clear();
     track.current_time_map = LyricTimeMap::default();
     track.current_offset_ms = 0;

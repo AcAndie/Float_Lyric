@@ -11,6 +11,7 @@ impl AppState {
         self.drain_lyrics_ready();
         self.drain_extension_packets();
         self.drain_smtc_events();
+        self.drain_alignment(&mut actions);
         actions
     }
 
@@ -257,6 +258,8 @@ impl AppState {
                     } else {
                         outcome.candidates
                     };
+                    self.track.cc_sources.clear();
+                    self.track.plain_upgraded_by_cc = false;
                     self.track.candidate_pool = pool;
                     self.track.candidate_cc_scores = vec![None; self.track.candidate_pool.len()];
                     self.track.active_candidate_idx = 0;
@@ -283,10 +286,12 @@ impl AppState {
                         format_display_badge(&m, self.track.has_manual_override, false);
                     self.track.status_hint.clear();
 
-                    self.reconcile_lyrics_and_cc(false);
-                    self.apply_dsp_word_cache_if_eligible();
+                    let pending = self.reconcile_lyrics_and_cc(false);
+                    if !pending {
+                        self.apply_dsp_word_cache_if_eligible();
+                    }
 
-                    if m.is_reference_fallback
+                    if !pending && m.is_reference_fallback
                         && !self.track.has_manual_override
                         && self.track.current_time_map.is_identity()
                     {
@@ -617,7 +622,11 @@ impl AppState {
                         &pkt.video_id,
                         pkt.cc_is_asr,
                         cues.len(),
-                    );
+                    ) || self.track.ref_cc.as_ref().is_some_and(|old| {
+                        old.is_asr == pkt.cc_is_asr && cues.len() >= old.cues.len()
+                            && alignment::fingerprint(&old.cues, old.lang.as_deref(), old.is_asr)
+                            != alignment::fingerprint(cues, pkt.captions_lang.as_deref(), pkt.cc_is_asr)
+                    });
                     if upgraded {
                         self.track.ref_cc = Some(ReferenceCc {
                             video_id: pkt.video_id.clone(),

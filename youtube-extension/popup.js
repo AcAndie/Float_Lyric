@@ -613,7 +613,7 @@
     renderRemixUi(st);
     const isCcSource = Boolean(st.sourceBadge && st.sourceBadge.startsWith('YouTube CC'));
     btnAppResyncCc.disabled =
-      !st.trackTitle || Boolean(st.showcaseActive) || isCcSource || st.bubblesCount === 0;
+      !st.trackTitle || Boolean(st.showcaseActive) || isCcSource || Boolean(st.hasManualOverride) || st.bubblesCount === 0;
     btnAppRefetch.disabled = !st.trackTitle || Boolean(st.showcaseActive);
     btnAppClearOverride.classList.toggle('hidden', !st.hasManualOverride);
 

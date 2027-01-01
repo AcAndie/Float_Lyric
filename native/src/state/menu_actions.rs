@@ -25,21 +25,10 @@ impl AppState {
             self.show_toast("Chưa có lời bài hát để căn giờ tự động");
             return;
         }
-        let prev_auto = self.cfg.auto_sync_with_cc;
-        let prev_map = self.track.current_time_map.clone();
-        let prev_offset = self.track.current_offset_ms;
-        self.cfg.auto_sync_with_cc = true;
-        self.track.last_auto_aligned_key.clear();
-        self.track.current_time_map = LyricTimeMap::default();
-        self.track.current_offset_ms = 0;
-        let matched_cc = self.reconcile_lyrics_and_cc(true);
-        self.cfg.auto_sync_with_cc = prev_auto;
-        if !matched_cc {
-            self.track.current_time_map = prev_map;
-            self.track.current_offset_ms = prev_offset;
-            self.show_toast(
-                "Chưa có phụ đề YouTube CC khớp ngôn ngữ · Hãy bật nút CC trên YouTube 1s",
-            );
+        if self.track.current_time_map.is_user_customized() || self.track.has_manual_override {
+            self.show_toast("Đang giữ chỉnh tay · Đặt lại trước khi tự căn");
+        } else if !self.reconcile_lyrics_and_cc(true) {
+            self.show_toast("Chưa có phụ đề phù hợp · Hãy bật CC trên YouTube");
         }
     }
 

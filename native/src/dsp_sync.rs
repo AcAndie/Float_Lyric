@@ -1310,7 +1310,7 @@ impl PlainVocalPacer {
 // 4. Syllable Estimator, Chorus Key & Independent dsp_word_cache
 // ================================================================
 
-pub const DSP_WORD_CACHE_VERSION: u8 = 1;
+pub const DSP_WORD_CACHE_VERSION: u8 = 2;
 pub const DSP_WORD_CACHE_TTL_SECS: i64 = 90 * 24 * 3600;
 pub const DSP_WORD_CACHE_MAX_ATTEMPTS: u8 = 3;
 pub const DSP_WORD_CACHE_COMPLETE_PCT: usize = 80;
@@ -3056,7 +3056,7 @@ mod tests {
 
         let mut entry = DspWordCacheEntry::default();
         assert!(entry.merge_session(&batch10, 45.0, 32));
-        assert_eq!(entry.version, 1);
+        assert_eq!(entry.version, 2);
         assert_eq!(entry.attempts, 1);
         assert_eq!(entry.eligible_lines, 32);
         assert!(!entry.complete);
@@ -3160,7 +3160,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         save_dsp_word_cache_in(&dir, &k1, &entry);
         let loaded = load_dsp_word_cache_in(&dir, &k1).expect("saved entry should load");
-        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.version, 2);
         assert_eq!(loaded.lines.len(), 26);
         assert!(loaded.complete);
         assert_eq!(loaded.chorus_templates["minh cung di qua bao giong"].words, vec![(20, 320), (320, 720)]);
@@ -3173,7 +3173,7 @@ mod tests {
 
         // Invalid version rejected
         let mut bad_ver = entry.clone();
-        bad_ver.version = 2;
+        bad_ver.version = 1;
         save_dsp_word_cache_in(&dir, &k3, &bad_ver);
         assert!(load_dsp_word_cache_in(&dir, &k3).is_none());
 

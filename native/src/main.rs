@@ -303,6 +303,7 @@ fn main() -> windows::core::Result<()> {
 
         let now = Instant::now();
         let mut state = AppState {
+            alignment: state::AlignmentWorker::new(hwnd),
             hwnd,
             hinstance,
             cfg,

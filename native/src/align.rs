@@ -29,7 +29,8 @@ pub enum SyncMethod {
     YtCcGlobalOffset,
     YtCcTempoWarp,
     YtCcPiecewise,
-    YtCcPlainForced,
+    HybridCc,
+    TimedCc,
     CrossProviderMedian,
 }
 
@@ -1496,7 +1497,7 @@ pub fn align_synced_to_cc_prepared(
             "🎯 Tự căn theo đoạn {cc_tag} ({} neo · {matched_lines} câu)",
             time_map.anchors.len()
         ),
-        SyncMethod::YtCcPlainForced | SyncMethod::CrossProviderMedian => {
+        SyncMethod::HybridCc | SyncMethod::TimedCc | SyncMethod::CrossProviderMedian => {
             format!("🎯 Tự căn {cc_tag}")
         }
     };
@@ -1532,6 +1533,7 @@ pub fn align_plain_to_cc(
 
 /// Reuses a pre-built `PreparedCcIndex` for plain-lyrics forced alignment without rebuilding
 /// the CC token stream and inverted index a second time.
+#[cfg(test)]
 pub fn align_plain_to_cc_prepared(
     plain_text: &str,
     cc_cues: &[YoutubeCaptionCue],
@@ -1546,9 +1548,9 @@ pub fn align_plain_to_cc_prepared(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineTimingSource {
-    CcWordOffsets,
-    CcLine,
-    CcFallback,
+    WordOffsets,
+    Cue,
+    Fallback,
 }
 pub struct HybridAlignment {
     pub synced: SyncedLyrics,
@@ -1709,11 +1711,11 @@ pub fn hybrid_cc(
             });
             matched += usize::from(online.is_some());
             sources.push(if online.is_none() {
-                LineTimingSource::CcFallback
+                LineTimingSource::Fallback
             } else if word_offsets {
-                LineTimingSource::CcWordOffsets
+                LineTimingSource::WordOffsets
             } else {
-                LineTimingSource::CcLine
+                LineTimingSource::Cue
             });
         }
         start = end;
@@ -1732,7 +1734,7 @@ pub fn hybrid_cc(
     };
     let info = AlignmentResult {
         time_map,
-        mode: SyncMethod::YtCcPlainForced,
+        mode: if matched > 0 { SyncMethod::HybridCc } else { SyncMethod::TimedCc },
         text_overlap_ratio: matched as f64 / total as f64,
         matched_lines: matched,
         total_lines: total,
@@ -2200,7 +2202,7 @@ Dải ánh sáng trượt nhẹ qua từng chữ";
 
         let (synced, info) = align_plain_to_cc(plain, &cc, false, 45.0)
             .expect("should force-align plain lyrics onto YT CC");
-        assert_eq!(info.mode, SyncMethod::YtCcPlainForced);
+        assert_eq!(info.mode, SyncMethod::HybridCc);
         assert_eq!(synced.lines.len(), 4);
         assert!((synced.lines[0].start_time - 12.0).abs() < 0.2);
         assert!((synced.lines[1].start_time - 18.0).abs() < 0.2);
@@ -2217,7 +2219,7 @@ Dải ánh sáng trượt nhẹ qua từng chữ";
         cues.push(make_cue(120.,2.,"[Music]"));
         let h=hybrid_cc(&lines,&cues,&PreparedCcIndex::build(&cues).unwrap(),true).unwrap();
         assert_eq!(h.sources.len(),4);
-        assert_eq!(h.sources[1],LineTimingSource::CcFallback);
+        assert_eq!(h.sources[1],LineTimingSource::Fallback);
         assert_eq!(h.synced.lines[0].secondary.as_deref(),Some("translation"));
         assert_eq!(h.synced.lines[0].start_time,20.);
         assert!(h.info.time_map.is_identity());

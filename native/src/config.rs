@@ -310,12 +310,21 @@ impl AppConfig {
         }
     }
 
+    // Automatic YouTube maps require fresh CC verification. Legacy maps lack a fingerprint.
+    fn unverified_map(m: &LyricTimeMap) -> LyricTimeMap {
+        if m.effective_auto_sync_source() == crate::clock::AutoSyncSource::YoutubeCc {
+            LyricTimeMap::default()
+        } else {
+            m.clone()
+        }
+    }
+
     pub fn get_track_time_map_for(&self, video_id: &str, sig: &str, duration: f64) -> LyricTimeMap {
         let vid = video_id.trim();
         if !vid.is_empty() && !vid.starts_with("ytm:") {
             let key = format!("vid:{vid}");
             if let Some(m) = self.track_time_maps.get(&key) {
-                return m.clone();
+                return Self::unverified_map(m);
             }
             return LyricTimeMap::default();
         }
@@ -355,10 +364,10 @@ impl AppConfig {
         }
         let scoped = track_offset_key(sig, duration);
         if let Some(m) = self.track_time_maps.get(&scoped) {
-            return m.clone();
+            return Self::unverified_map(m);
         }
         if let Some(m) = self.track_time_maps.get(sig) {
-            return m.clone();
+            return Self::unverified_map(m);
         }
         // Read-only migration fallback from legacy `track_offsets` saved by older versions
         let legacy_off = self.get_legacy_track_offset(sig, duration);
@@ -687,6 +696,18 @@ mod tests {
         assert!((pal.accent_rgb[1] - 0.502).abs() < 0.01);
         assert!(pal.accent_rgb[2] < 0.01);
         assert!(pal.orb_core[0] >= 0.99 && pal.orb_core[2] >= 0.84);
+    }
+
+    #[test]
+    fn quarantine_legacy_youtube_map_without_discarding_manual_or_dsp() {
+        let mut cfg = AppConfig::default();
+        let mut map = LyricTimeMap::default();
+        map.set_offset_ms(3500);
+        for source in [crate::clock::AutoSyncSource::None, crate::clock::AutoSyncSource::YoutubeCc, crate::clock::AutoSyncSource::AudioDsp] {
+            map.set_auto_synced(source);
+            cfg.set_track_time_map_for("chapter", "song", 180., &map);
+            assert_eq!(cfg.get_track_time_map_for("chapter", "song", 180.).is_identity(), source == crate::clock::AutoSyncSource::YoutubeCc);
+        }
     }
 
     #[test]
