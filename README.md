@@ -1,6 +1,6 @@
 # Float Lyric — Native Windows Floating Lyrics Overlay (Rust + Direct2D)
 
-> **~2.23 MB single `.exe`** · **~20–35 MB RAM (WARP low-RAM mode)** · **0% CPU when paused** · **Zero Electron / Zero WebView2 / Zero .NET Runtime**
+> **~2.24 MiB single `.exe`** · **~20–35 MB RAM (WARP low-RAM mode)** · **0% CPU when paused** · **Zero Electron / Zero WebView2 / Zero .NET Runtime**
 
 Ứng dụng hiển thị lời bài hát & phụ đề nổi theo thời gian thực ở một góc màn hình Windows, viết thuần **Rust + Direct2D / DirectWrite / DirectComposition + Windows SMTC**, tối ưu đặc biệt cho cả máy yếu CPU/iGPU lẫn màn hình tần số quét cao 60/120/144/165Hz.
 
@@ -25,7 +25,8 @@
 - **Đồng bộ nhạc toàn Windows + Tự căn nhịp Âm thanh DSP (0% AI) + YouTube CC + Remix Sync**:
   - **Windows SMTC (Event-driven)**: Tự động bắt mọi trình phát nhạc (Spotify, Apple Music, YouTube trên Chrome/Edge/Brave/Opera/Vivaldi, Zing MP3, SoundCloud, VLC, PotPlayer, foobar2000...), hỗ trợ `playbackRate`, ghim / bỏ qua từng ứng dụng.
   - **Động cơ Đồng bộ Âm thanh Thuần DSP (Zero-AI, WASAPI Process Loopback)**:
-    - Tự động thu âm thanh riêng biệt từ chính trình phát nhạc (không dùng micro, không gửi dữ liệu ra ngoài), lọc giọng hát bằng FFT + 3-bin Log SuperFlux để tự khóa lệch intro MV (tới ±30s), giữ nhịp khi gặp DJ drop / nhạc dạo, và **tự học timestamp từng từ + lan truyền trực tiếp sang các câu điệp khúc lặp lại** cho file LRC cấp câu (lưu cache cục bộ `%APPDATA%\FloatLyric\dsp_word_cache\` để các lần nghe sau tốn 0% CPU). Có thể bật/tắt nhanh trong Popup Extension.
+    - Tự động thu âm thanh riêng biệt từ chính trình phát nhạc (không dùng micro, không gửi dữ liệu ra ngoài), lọc giọng hát bằng FFT + 3-bin Log SuperFlux để tự khóa lệch intro MV (tới ±30s), giữ nhịp khi gặp DJ drop / nhạc dạo, và **tự học timestamp từng từ + lan truyền trực tiếp sang các câu điệp khúc lặp lại** cho file LRC cấp câu (lưu cache cục bộ `%APPDATA%\FloatLyric\dsp_word_cache\` để không phải học lại khi cache đã đầy đủ). Có thể bật/tắt nhanh trong Popup Extension.
+    - **Nhịp điệu & nhấn nhá theo giọng nói** (Giao diện) dùng DSP cục bộ để ước lượng lực nhấn, cao độ, nhịp âm tiết và khoảng nghỉ cho cả ba kiểu hiển thị, kể cả YouTube CC. Không tải mô hình và không chỉnh thời gian phụ đề. Khi bật, ứng dụng vẫn phân tích âm thanh dù đã có cache. Windows thu theo cây tiến trình nên âm thanh từ tab khác trong cùng trình duyệt có thể ảnh hưởng hiệu ứng. Tắt Audio DSP trong Cài đặt để ngừng thu.
   - **Động cơ Tự căn nhịp YouTube CC & Đồng thuận đa nguồn (`Auto-Sync`)**:
     - Dùng phụ đề YouTube CC / Auto-ASR làm mốc căn nhịp tự động: ước lượng độ lệch intro MV, tốc độ tuyến tính (RANSAC tempo warp cho Speed Up / Slowed), tự tách đoạn thoại dài giữa MV (piecewise unit-rate), forced-alignment cho lời thuần (`Plain`), và đồng thuận chéo giữa nhiều nguồn lời.
     - Cho phép chuyển nhanh 1-click giữa tối đa **5 ứng viên nguồn lời** ngay trên popup Extension khi một nguồn không khớp ý muốn.
@@ -95,13 +96,13 @@
 Yêu cầu: Rust toolchain (`stable-x86_64-pc-windows-msvc`) và Visual Studio Build Tools (C++).
 
 ```powershell
-# Chạy toàn bộ unit test (169 tests)
+# Chạy toàn bộ unit test (182 tests)
 cargo test --manifest-path native/Cargo.toml
 
 # Kiểm tra Clippy nghiêm ngặt (khớp CI)
 cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings
 
-# Build bản release gọn nhẹ (~2.23 MB, LTO + strip)
+# Build bản release gọn nhẹ (~2.24 MiB, LTO + strip)
 cargo build --release --manifest-path native/Cargo.toml
 
 # Hoặc build + đóng gói ZIP + SHA256SUMS.txt sẵn sàng phát hành

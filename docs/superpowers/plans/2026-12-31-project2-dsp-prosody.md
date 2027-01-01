@@ -10,6 +10,16 @@
 
 **Spec:** [2026-12-31-project2-dsp-prosody-design.md](../specs/2026-12-31-project2-dsp-prosody-design.md)
 
+## Implementation record (2027-01-01)
+
+Tasks 1–4 shipped together in local commit 0cead56 to keep the snapshot API and its consumers buildable. Task 5 contains the popup, CI and documentation changes. Checkmarks indicate completed functionality and verification. Tests were run against the implementation, without separate failing-stub runs.
+
+- Music bypasses the side FFT only for exact mono to preserve near-mono side power. Speech uses the 5% threshold. Fast pitch re-centering is speech-only.
+- All channels decay by 0.65 per silent hop. Packet starvation clears output at 200 ms. Delayed live captions skip per-word effects.
+- The short bimodal loudness fixture converges to 0.34 with the specified rolling median and MAD. A separate 1.5 s sustained phrase checks stress above 0.55 after a 4.5 s baseline.
+- Kinetic fits rotated bounds even below scale 0.45. Scroll computes padding from available width.
+- Verified 182 Rust tests, strict Clippy, release build (2,348,544 bytes), extension checks and six popup state combinations. Live capture, frame pacing and CPU consumption still require hardware observation.
+
 ## Global Constraints
 
 - Platform: Windows 10 Build >= 19041 / Windows 11 (`stable-x86_64-pc-windows-msvc`), Rust edition 2021; older Windows 10 builds stay `StandbyUnsupportedOs` with default `ProsodySnapshot`.
@@ -41,7 +51,7 @@
   - `VocalFrame` with added fields `pub raw_vocal_prob: f32`, `pub vocal_rms: f32`, `pub f0_hz: Option<f32>` (default `0.0` / `0.0` / `None`)
   - `VocalFrontEnd::new_with_mode(sample_rate: u32, speech_mode: bool) -> Self` (`VocalFrontEnd::new(sr)` calls `new_with_mode(sr, false)`)
 
-- [ ] **Step 1: Write failing unit tests for deep male harmonic-dominant F0, unpitched rejection, and speech-mode off-center tolerance (Review Focus #1)**
+- [x] **Step 1: Write unit tests for deep male harmonic-dominant F0, unpitched rejection, and speech-mode off-center tolerance (Review Focus #1)**
 
 In `native/src/dsp_sync.rs` (`mod tests`), add:
 ```rust
@@ -136,12 +146,12 @@ fn test_vocal_frontend_speech_mode_preserves_offcenter_speaker() {
 }
 ```
 
-- [ ] **Step 2: Run the new test to verify it fails**
+- [skipped] **Step 2: Run the new test to verify it fails**
 
 Run: `cargo test --manifest-path native/Cargo.toml test_vocal_frontend_extracts_accurate_yin_f0`
 Expected: FAIL (`new_with_mode`, `f0_hz`, `vocal_rms`, `raw_vocal_prob` do not exist).
 
-- [ ] **Step 3: Implement `new_with_mode`, mono side-FFT skip, raw vocal telemetry, and 75 Hz speech-mode YIN F0 in `native/src/dsp_sync.rs`**
+- [x] **Step 3: Implement `new_with_mode`, mono side-FFT skip, raw vocal telemetry, and 75 Hz speech-mode YIN F0 in `native/src/dsp_sync.rs`**
 
 - Add `pub raw_vocal_prob: f32`, `pub vocal_rms: f32`, `pub f0_hz: Option<f32>` to `VocalFrame` (zero/`None` on silent early return).
 - Add `speech_mode: bool` and preallocated `yin_cmndf: Vec<f32>` (`vec![1.0; YIN_BUF_LEN / 2 + 2]`) to `VocalFrontEnd`.
@@ -156,12 +166,12 @@ Expected: FAIL (`new_with_mode`, `f0_hz`, `vocal_rms`, `raw_vocal_prob` do not e
   - Select F0 period via YIN first local minimum `< 0.25` (walking down until `yin_cmndf[tau + 1] >= yin_cmndf[tau]`), falling back to `best_tau` only when `min_cmndf < 0.35`.
   - Refine via 3-point parabolic interpolation (delta clamped `[-0.5, 0.5]`) and return `Some(f0)` iff `(85.0..=900.0).contains(&f0)`.
 
-- [ ] **Step 4: Run `dsp_sync` tests and Clippy**
+- [x] **Step 4: Run `dsp_sync` tests and Clippy**
 
 Run: `cargo test --manifest-path native/Cargo.toml dsp_sync::tests; cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings`
 Expected: All `dsp_sync::tests` (old + 2 new) PASS, Clippy exits 0 with 0 warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add native/src/dsp_sync.rs
@@ -186,7 +196,7 @@ git commit -m "feat(dsp): add speech-mode 75Hz YIN F0, raw vocal telemetry, and 
   - `pub fn load_prosody(slot: &AtomicU64) -> ProsodySnapshot`
   - `pub struct ProsodyTracker` with `pub fn new() -> Self`, `pub fn reset(&mut self)`, `pub fn update(&mut self, frame: VocalFrame) -> ProsodySnapshot`
 
-- [ ] **Step 1: Create `native/src/prosody.rs` with stub API + failing unit & end-to-end PCM tests (Review Focus #2 & #3)**
+- [x] **Step 1: Create `native/src/prosody.rs` with API + unit & end-to-end PCM tests (Review Focus #2 & #3)**
 
 Declare `mod prosody;` in `native/src/main.rs`. In `native/src/prosody.rs`, define `ProsodySnapshot`, `ProsodyTracker` stubs, and 5 tests:
 - `test_prosody_pack_unpack_roundtrip_and_zero_safety`:
@@ -213,12 +223,12 @@ Declare `mod prosody;` in `native/src/main.rs`. In `native/src/prosody.rs`, defi
   - Feed 10 silent frames (`is_audible_audio: false`, 200 ms) -> assert all 4 channels `< 0.02`.
   - Feed 5 normal baseline frames (`vocal_rms = 0.15`, `f0_hz = Some(180.0)`, `onset_flux = 0.015`) -> assert `stress < 0.25` and `pitch_rel.abs() < 0.15`.
 
-- [ ] **Step 2: Run the new prosody tests to verify they fail**
+- [skipped] **Step 2: Run the new prosody tests to verify they fail**
 
 Run: `cargo test --manifest-path native/Cargo.toml prosody::tests`
 Expected: FAIL against stub implementation.
 
-- [ ] **Step 3: Implement `pack_prosody`, `unpack_prosody`, `store_prosody`, `load_prosody`, and `ProsodyTracker` in `native/src/prosody.rs`**
+- [x] **Step 3: Implement `pack_prosody`, `unpack_prosody`, `store_prosody`, `load_prosody`, and `ProsodyTracker` in `native/src/prosody.rs`**
 
 Implement the exact bit-packing layout and zero-allocation 50 Hz `ProsodyTracker` algorithm from Spec Section 6.2:
 - `loudness_ring: [f32; 300]` (~6 s active), exact stack-sorted median + MAD (`(1.4826 * mad).clamp(2.5, 5.0)`), deterministic startup ramp (`n / 12.0` for `n >= 4`, `0.0` for `n < 4`).
@@ -226,12 +236,12 @@ Implement the exact bit-packing layout and zero-allocation 50 Hz `ProsodyTracker
 - Single-stage `speech_energy` EMA (attack `0.45`, release `0.24`) using `raw_vocal_prob` + `vocal_rms` (never re-smoothing `frame.vocal_energy`).
 - `pitch_ring: [f32; 150]` with 2-frame octave-glitch confirmation (`> 10` st), **3-point median pre-filter** (`pitch_med3_buf: [f32; 3]`, cleared on silence/reset and re-seeded on speaker shift), 12-frame sustained speaker-shift fast re-centering (`|filtered_st - med_st| > 5.5` st), and tonal-friendly EMA (`alpha = 0.22`).
 
-- [ ] **Step 4: Run full Rust test suite and Clippy**
+- [x] **Step 4: Run full Rust test suite and Clippy**
 
 Run: `cargo test --manifest-path native/Cargo.toml; cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings`
 Expected: All tests (including all 5 `prosody::tests`) PASS, Clippy exits 0 with 0 warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add native/src/prosody.rs native/src/main.rs
@@ -262,7 +272,7 @@ git commit -m "feat(prosody): add robust pure-DSP ProsodyTracker and lock-free A
   - `DspSessionState.active_session_mode: Option<DspSessionMode>`
   - `AppState.shared_prosody: Arc<AtomicU64>` (replaces `shared_vocal_energy: Arc<AtomicU32>`)
 
-- [ ] **Step 1: Write failing unit tests for `ProsodyOnly` lifecycle matrix, badge preservation, and legacy config default (Review Focus #4)**
+- [x] **Step 1: Write unit tests for `ProsodyOnly` lifecycle matrix, badge preservation, and legacy config default (Review Focus #4)**
 
 - In `native/src/config.rs` (`mod tests`), assert `test_legacy_v050_config_with_ai_dpapi_fields_loads_cleanly` (or a new `test_config_without_prosody_enabled_defaults_true`) deserializes `prosody_enabled == true` when absent and `false` when explicitly set `false`.
 - In `native/src/state/mod.rs` (`mod tests`), add:
@@ -279,12 +289,12 @@ git commit -m "feat(prosody): add robust pure-DSP ProsodyTracker and lock-free A
     - `is_prosody_only = true` with stale `current_badge = "🎧 DSP: đang lắng nghe..."` and no word cache -> `Some(String::new())`.
     - `is_prosody_only = true` with `word_cache_complete = true, applied_word_timings = true` -> `Some("🎧 DSP: từng từ (cache)")`.
 
-- [ ] **Step 2: Run the new tests to verify they fail**
+- [skipped] **Step 2: Run the new tests to verify they fail**
 
 Run: `cargo test --manifest-path native/Cargo.toml test_evaluate_audio_dsp_decision_enables_prosody_only`
 Expected: FAIL (`ProsodyOnly` and `prosody_enabled` do not exist).
 
-- [ ] **Step 3: Wire `prosody_enabled`, `ProsodyOnly`, `AtomicU64`, and `state/` lifecycle**
+- [x] **Step 3: Wire `prosody_enabled`, `ProsodyOnly`, `AtomicU64`, and `state/` lifecycle**
 
 - `native/src/config.rs`: add `#[serde(default = "default_true")] pub prosody_enabled: bool` (`true` in `Default`).
 - `native/src/bridge_http.rs`: add `pub prosody_enabled: bool` to `AppRemoteState` and `pub prosody_enabled: Option<bool>` to `RemoteControlPatch`.
@@ -301,12 +311,12 @@ Expected: FAIL (`ProsodyOnly` and `prosody_enabled` do not exist).
   - In `state/remote.rs`: wire `prosody_enabled` in `build_remote_state` and `apply_remote_control` (calling `actions.extend(self.refresh_audio_dsp_state())`).
   - In `state/mod.rs` (`tick_and_render`): temporarily feed `load_prosody(&self.shared_prosody).speech_energy` into `snap.vocal_energy` so Task 3 compiles cleanly before Task 4 updates `RenderSnapshot`.
 
-- [ ] **Step 4: Run full Rust test suite and Clippy**
+- [x] **Step 4: Run full Rust test suite and Clippy**
 
 Run: `cargo test --manifest-path native/Cargo.toml; cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings`
 Expected: All tests PASS, Clippy exits 0 with 0 warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add native/src/config.rs native/src/bridge_http.rs native/src/audio_capture.rs native/src/main.rs native/src/state/types.rs native/src/state/mod.rs native/src/state/remote.rs
@@ -333,7 +343,7 @@ git commit -m "feat(dsp,state): wire ProsodyOnly loopback mode, AtomicU64 teleme
   - `karaoke::KaraokeUtf16Cursor.active_word_dur`, `karaoke::KaraokeProsodyStyle`, `karaoke::compute_karaoke_prosody_style`
   - `scroll::ScrollProsodyStyle`, `scroll::compute_scroll_prosody_style`
 
-- [ ] **Step 1: Write failing unit tests for render smoothing, all 3 renderers' Mức 1 bounds, default parity, and airtight Kinetic zero-overlap (Review Focus #5)**
+- [x] **Step 1: Write unit tests for render smoothing, all 3 renderers' Mức 1 bounds, default parity, and airtight Kinetic zero-overlap (Review Focus #5)**
 
 - In `native/src/renderer/mod.rs` (`mod tests`), add `test_smooth_prosody_step_fps_independent_convergence` asserting `smooth_prosody_step` moves monotonically toward target at 60 Hz and 240 Hz without overshoot or NaN.
 - In `native/src/renderer/kinetic.rs` (`mod tests`), add:
@@ -360,12 +370,12 @@ git commit -m "feat(dsp,state): wire ProsodyOnly loopback mode, AtomicU64 teleme
   - Maximal prosody at `dist = 0.0` -> `scale_mult <= 1.035`, `glow_alpha <= 0.62`, `y_offset` in `-1.4..=1.4`.
   - At `dist = 0.35` and `dist = 1.0` -> `scale_mult == 1.0`, `glow_alpha == 0.36`, `y_offset == 0.0`.
 
-- [ ] **Step 2: Run the new renderer tests to verify they fail**
+- [skipped] **Step 2: Run the new renderer tests to verify they fail**
 
 Run: `cargo test --manifest-path native/Cargo.toml test_kinetic_prosody_bounds`
 Expected: FAIL (new helpers/types not defined).
 
-- [ ] **Step 3: Implement render-thread smoothing and Mức 1 modulation across `renderer/{mod,kinetic,karaoke,scroll}.rs` + `state/mod.rs`**
+- [x] **Step 3: Implement render-thread smoothing and Mức 1 modulation across `renderer/{mod,kinetic,karaoke,scroll}.rs` + `state/mod.rs`**
 
 - `native/src/renderer/mod.rs` & `native/src/state/mod.rs`:
   - Replace `pub vocal_energy: f32` with `pub prosody: ProsodySnapshot` and `pub prosody_active: bool` on `RenderSnapshot`.
@@ -383,12 +393,12 @@ Expected: FAIL (new helpers/types not defined).
 - `native/src/renderer/scroll.rs`:
   - Implement `ScrollProsodyStyle` & `compute_scroll_prosody_style` using `smoothed_prosody`; use `max_w = (dip_w - 34.0).max(80.0)` for `1.035x` edge safety; apply `scale * style.scale_mult`, `style.glow_alpha`, `y + style.y_offset`, and offset `tr_y` by `style.y_offset.max(0.0)`.
 
-- [ ] **Step 4: Run full Rust test suite and Clippy**
+- [x] **Step 4: Run full Rust test suite and Clippy**
 
 Run: `cargo test --manifest-path native/Cargo.toml; cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings`
 Expected: All tests PASS, Clippy exits 0 with 0 warnings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add native/src/renderer/mod.rs native/src/renderer/kinetic.rs native/src/renderer/karaoke.rs native/src/renderer/scroll.rs native/src/state/mod.rs
@@ -409,7 +419,7 @@ git commit -m "feat(renderer): add 120-240Hz smooth subtle prosody reactivity ac
 - Consumes: `AppRemoteState.prosodyEnabled`, `AppRemoteState.autoSyncWithAudio`, and `RemoteControlPatch.prosodyEnabled` from Task 3
 - Produces: Complete user-facing toggle in Popup Tab `Giao diện` + verified release package & accurate docs
 
-- [ ] **Step 1: Add `chkAppProsody` toggle to `youtube-extension/popup.html` and bind master-switch feedback in `youtube-extension/popup.js`**
+- [x] **Step 1: Add `chkAppProsody` toggle to `youtube-extension/popup.html` and bind master-switch feedback in `youtube-extension/popup.js`**
 
 - In `youtube-extension/popup.html`, inside `#pageStyle`'s Visual Element Toggles `.toggle-list` directly below `#chkAppFx`:
   ```html
@@ -432,14 +442,14 @@ git commit -m "feat(renderer): add 120-240Hz smooth subtle prosody reactivity ac
     ```
   - In `checkboxFieldMap`: `[chkAppProsody, 'prosodyEnabled'],`
 
-- [ ] **Step 2: Update `README.md` and `.github/workflows/release.yml`**
+- [x] **Step 2: Update `README.md` and `.github/workflows/release.yml`**
 
 - In `README.md`:
   - Update the **Audio DSP** highlight bullet to cover Pure-DSP Prosody (0 MB, real-time stress/pitch/pause rhythm reactivity across Kinetic/Karaoke/Scroll for both YouTube CC speeches and music, toggleable via `Nhịp điệu & nhấn nhá theo giọng nói` in Popup Tab `Giao diện`) and clarify that `dsp_word_cache` keeps repeat word-learning at 0% CPU (while lightweight `ProsodyOnly` runs if prosody reactivity is enabled).
   - Update unit test count and release `.exe` size after verifying in Step 3.
 - In `.github/workflows/release.yml`: add `if (!htmlIds.has('chkAppProsody') || !htmlIds.has('chkAppProsodySub')) throw new Error('Missing prosody toggle IDs');` to the extension verification step.
 
-- [ ] **Step 3: Run full end-to-end verification suite**
+- [x] **Step 3: Run full end-to-end verification suite**
 
 Run:
 ```powershell
@@ -468,7 +478,7 @@ Get-Item native\target\release\float-lyric.exe | Select-Object Name, Length
 ```
 Expected: All Rust unit tests PASS, Clippy exits 0 with 0 warnings, Release `.exe` compiles cleanly, all 4 JS files pass `node --check`, and `Extension verification PASSED`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```powershell
 git add youtube-extension/popup.html youtube-extension/popup.js .github/workflows/release.yml README.md

@@ -107,6 +107,8 @@
   const appBgRange = document.getElementById('appBgRange');
   const appBgLabel = document.getElementById('appBgLabel');
 
+  const chkAppProsody = document.getElementById('chkAppProsody');
+  const chkAppProsodySub = document.getElementById('chkAppProsodySub');
   const chkAppFx = document.getElementById('chkAppFx');
   const chkAppTrans = document.getElementById('chkAppTrans');
   const chkAppHeader = document.getElementById('chkAppHeader');
@@ -644,6 +646,11 @@
 
     // Checkboxes
     chkAppFx.checked = Boolean(st.fxEnabled);
+    chkAppProsody.checked = st.prosodyEnabled !== false;
+    chkAppProsody.disabled = st.autoSyncWithAudio === false;
+    chkAppProsodySub.textContent = chkAppProsody.disabled
+      ? 'Cần bật Audio DSP trong tab Cài đặt'
+      : 'Tinh tế theo lực nhấn & cao độ từ Audio DSP';
     chkAppTrans.checked = Boolean(st.showTranslation);
     chkAppHeader.checked = Boolean(st.showTrackHeader);
     chkAppAutoHide.checked = Boolean(st.autoHideWhenPaused);
@@ -1178,6 +1185,7 @@
   // Behavior & Provider checkboxes
   const checkboxFieldMap = [
     [chkAppFx, 'fxEnabled'],
+    [chkAppProsody, 'prosodyEnabled'],
     [chkAppTrans, 'showTranslation'],
     [chkAppHeader, 'showTrackHeader'],
     [chkAppAutoHide, 'autoHideWhenPaused'],

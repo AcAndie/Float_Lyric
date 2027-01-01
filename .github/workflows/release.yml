@@ -67,6 +67,7 @@ jobs:
           const html = fs.readFileSync('youtube-extension/popup.html', 'utf8');
           const js = fs.readFileSync('youtube-extension/popup.js', 'utf8');
           const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+          if (!htmlIds.has('chkAppProsody') || !htmlIds.has('chkAppProsodySub')) throw new Error('Missing prosody toggle IDs');
           const missing = [...js.matchAll(/getElementById\(['"]([^'"]+)['"]\)/g)]
             .map(m => m[1])
             .filter(id => !htmlIds.has(id));
