@@ -758,3 +758,25 @@ mod tests {
         assert_eq!(tm.effective_auto_sync_source(), AutoSyncSource::AudioDsp);
     }
 }
+
+#[cfg(test)]
+pub(crate) fn remix_regression_map() -> LyricTimeMap {
+    LyricTimeMap {
+        lyric_rate: 1.694,
+        anchors: [
+            (35.050, 13.105320), (43.470, 28.750000), (50.390, 42.210000),
+            (129.022, 161.492080), (137.662, 176.128240), (163.7315556, 230.650000),
+            (173.682, 247.5060529), (177.242, 255.724400),
+        ].into_iter().map(|(media_sec, lyric_sec)| TimeAnchor { media_sec, lyric_sec }).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn document_old_remix_discontinuity() {
+    let map = remix_regression_map();
+    let t = map.anchors[5].media_sec;
+    let jump = map.media_to_lyric(t) - map.media_to_lyric(t - 0.001);
+    assert!((jump - 10.36).abs() < 0.01);
+    assert_eq!(map.media_to_lyric(20.0), 0.0);
+}
