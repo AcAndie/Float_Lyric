@@ -92,6 +92,7 @@ impl ScrollState {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw(
         &self,
+        p: super::ProsodySnapshot,
         ctx: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
         text_cache: &mut TextLayoutCache,
@@ -147,7 +148,11 @@ impl ScrollState {
         let center_y = top_bar_h + usable_h * (0.48 - 0.04 * tr_b);
         let base_step = usable_h * (0.28 + 0.03 * tr_b) * (0.85 + 0.15 * font_scale_factor);
         let row_step = base_step.clamp(32.0, (usable_h * 0.44).max(34.0));
-        let max_w = (dip_w - 28.0).max(80.0);
+        let max_w = if snap.prosody_active {
+            (dip_w - 28.).min((dip_w - 8.) / 1.035).max(1.)
+        } else {
+            (dip_w - 28.).max(80.)
+        };
         let box_h = (row_step * 0.96).max(24.0);
         let [ar, ag, ab] = accent_rgb;
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP;
@@ -158,6 +163,7 @@ impl ScrollState {
         for (idx, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
             let offset = idx as f32 - self.pos;
             let dist = offset.abs();
+            let (scale_mult, glow, dy) = scroll_style(p, dist);
             if dist > 1.55 {
                 continue;
             }
@@ -173,7 +179,7 @@ impl ScrollState {
                 0.0
             };
             let y = center_y + offset * row_step + tr_extra_gap;
-            let scale = 1.0 - (dist * 0.14).min(0.22);
+            let scale = (1.0 - (dist * 0.14).min(0.22)) * scale_mult;
             let is_center = dist < 0.35;
 
             let mut actual_text_h = box_h * 0.55;
@@ -181,7 +187,7 @@ impl ScrollState {
                 text_cache.get_or_create(TextStyleKind::Line, &line.text, max_w, box_h)
             {
                 actual_text_h = cached.height.min(box_h) * scale;
-                let mat = word_transform(max_w * 0.5, box_h * 0.5, scale, 0.0, dip_w * 0.5, y);
+                let mat = word_transform(max_w * 0.5, box_h * 0.5, scale, 0.0, dip_w * 0.5, y + dy);
                 ctx.SetTransform(&mat);
 
                 brush.SetColor(&rgba(0.0, 0.0, 0.0, alpha * 0.84));
@@ -195,7 +201,7 @@ impl ScrollState {
                 }
 
                 if is_center {
-                    brush.SetColor(&rgba(ar, ag, ab, alpha * 0.36));
+                    brush.SetColor(&rgba(ar, ag, ab, alpha * glow));
                     for &(ox, oy) in &[(-1.2, 0.0), (1.2, 0.0)] {
                         ctx.DrawTextLayout(
                             D2D_POINT_2F { x: ox, y: oy },
@@ -216,7 +222,7 @@ impl ScrollState {
                 if let Some(ref sec) = line.secondary {
                     let tr_alpha = (1.0 - dist / 0.48).clamp(0.0, 1.0) * alpha * 0.90;
                     if tr_alpha > 0.02 {
-                        let tr_y = y + (actual_text_h * 0.5) + 4.0;
+                        let tr_y = y + dy.max(0.) + (actual_text_h * 0.5) + 4.0;
                         let tr_h = (top_bar_h + usable_h - tr_y).clamp(16.0, 28.0);
                         ctx.SetTransform(&identity_matrix());
                         draw_sub_line_cached(
@@ -238,4 +244,25 @@ impl ScrollState {
         ctx.SetTransform(&identity_matrix());
         ctx.PopAxisAlignedClip();
     }
+}
+
+fn scroll_style(p: super::ProsodySnapshot, dist: f32) -> (f32, f32, f32) {
+    let focus = (1. - dist / 0.35).clamp(0., 1.);
+    (
+        (1. + focus * (0.025 * p.stress + 0.01 * p.onset_pulse)).min(1.035),
+        (0.36 + focus * (0.2 * p.stress + 0.06 * p.speech_energy)).min(0.62),
+        -focus * p.pitch_rel * (0.45 + 0.55 * p.stress) * 1.4,
+    )
+}
+#[test]
+fn scroll_tapers() {
+    let p = super::ProsodySnapshot {
+        speech_energy: 1.,
+        stress: 1.,
+        pitch_rel: -1.,
+        onset_pulse: 1.,
+    };
+    assert_eq!(scroll_style(p, 0.35), scroll_style(Default::default(), 0.));
+    let (s, g, y) = scroll_style(p, 0.);
+    assert!((s - 1.035).abs() < 1e-5 && (g - 0.62).abs() < 1e-5 && y == 1.4);
 }

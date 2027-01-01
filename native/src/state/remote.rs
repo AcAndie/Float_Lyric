@@ -16,11 +16,10 @@ impl AppState {
             "(không phải YouTube / SMTC)".to_string()
         };
 
-        let matching_cc = self
-            .track
-            .ref_cc
-            .as_ref()
-            .filter(|cc| !cc.video_id.is_empty() && cc.video_id == self.source.last_ext_video_id);
+        let matching_cc =
+            self.track.ref_cc.as_ref().filter(|cc| {
+                !cc.video_id.is_empty() && cc.video_id == self.source.last_ext_video_id
+            });
         let cc_desc = match matching_cc {
             Some(cc) => format!(
                 "{} ({} dòng, lang={})",
@@ -262,6 +261,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             float_speed: self.cfg.float_speed,
             backdrop_opacity: self.cfg.backdrop_opacity,
             fx_enabled: self.cfg.fx_enabled,
+            prosody_enabled: self.cfg.prosody_enabled,
             show_translation: self.cfg.show_translation,
             show_track_header: self.cfg.show_track_header,
             auto_hide_when_paused: self.cfg.auto_hide_when_paused,
@@ -454,6 +454,13 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             }
         }
 
+        if let Some(v) = patch.prosody_enabled {
+            if v != self.cfg.prosody_enabled {
+                self.cfg.prosody_enabled = v;
+                config_dirty = true;
+                actions.extend(self.refresh_audio_dsp_state());
+            }
+        }
         if let Some(v) = patch.fx_enabled {
             if v != self.cfg.fx_enabled {
                 self.cfg.fx_enabled = v;

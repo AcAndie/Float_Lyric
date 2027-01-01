@@ -8,8 +8,8 @@ use crate::logger;
 use crate::lrc::{LyricWordBubble, SyncedLine};
 use kinetic::KineticState;
 use scroll::ScrollState;
-use text_cache::{TextLayoutCache, TextStyleKind};
 use std::time::{Duration, Instant};
+use text_cache::{TextLayoutCache, TextStyleKind};
 use windows::core::Interface;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
@@ -58,6 +58,20 @@ use windows::Win32::Graphics::Dxgi::{
 /// kinetic lyrics never balloon System RAM on integrated GPUs.
 const MAX_D2D_TEXTURE_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
 
+use crate::prosody::ProsodySnapshot;
+fn smooth_prosody_step(a: ProsodySnapshot, b: ProsodySnapshot, dt: f32) -> ProsodySnapshot {
+    let alpha = 1. - (-22. * dt.clamp(0.001, 0.05)).exp();
+    let mix = |x: f32, y: f32| x + (y - x) * alpha;
+    ProsodySnapshot {
+        speech_energy: mix(a.speech_energy, b.speech_energy),
+        stress: mix(a.stress, b.stress),
+        pitch_rel: mix(a.pitch_rel, b.pitch_rel),
+        onset_pulse: mix(a.onset_pulse, b.onset_pulse),
+    }
+}
+pub(super) fn hold_glow(p: ProsodySnapshot, dur: f32, frac: f32) -> f32 {
+    ((dur - 0.45) / 0.85).clamp(0., 1.) * ((frac - 0.15) / 0.35).clamp(0., 1.) * p.speech_energy
+}
 pub struct RenderSnapshot<'a> {
     pub bubbles: &'a [LyricWordBubble],
     pub lines: &'a [SyncedLine],
@@ -76,8 +90,8 @@ pub struct RenderSnapshot<'a> {
     /// Smooth 0.16..1.0 dim factor when cursor hovers over a locked click-through overlay
     pub hover_dim_alpha: f32,
     pub hover_dim_target: f32,
-    /// Smoothed 0.0..1.0 live vocal energy from Audio DSP (0.0 when DSP inactive or FX disabled)
-    pub vocal_energy: f32,
+    pub prosody: ProsodySnapshot,
+    pub prosody_active: bool,
     pub cfg: &'a AppConfig,
 }
 
@@ -285,6 +299,7 @@ pub struct Direct2DRenderer {
     height: u32,
     dpi: f32,
     kinetic: KineticState,
+    smoothed_prosody: ProsodySnapshot,
     scroll: ScrollState,
     karaoke_hit_cache: karaoke::KaraokeHitCache,
     cached_whisper_key: (String, String),
@@ -437,6 +452,7 @@ impl Direct2DRenderer {
                     (safe_w as f32 / scale_dpi) * 0.5,
                     (safe_h as f32 / scale_dpi) * 0.72,
                 ),
+                smoothed_prosody: Default::default(),
                 scroll: ScrollState::new(),
                 karaoke_hit_cache: karaoke::KaraokeHitCache::default(),
                 cached_whisper_key: (String::new(), String::new()),
@@ -693,7 +709,12 @@ impl Direct2DRenderer {
         }
     }
 
+    pub fn reset_prosody(&mut self) {
+        self.smoothed_prosody = Default::default();
+        self.kinetic.reset_prosody();
+    }
     pub fn clear_word_cache(&mut self) {
+        self.reset_prosody();
         self.text_cache.clear();
         self.kinetic.clear();
         self.scroll.clear();
@@ -723,6 +744,11 @@ impl Direct2DRenderer {
         let cfg = snap.cfg;
         let palette = cfg.effective_palette();
         let dt = snap.dt.clamp(0.001, 0.05);
+        if snap.prosody_active && snap.is_playing {
+            self.smoothed_prosody = smooth_prosody_step(self.smoothed_prosody, snap.prosody, dt)
+        } else {
+            self.reset_prosody()
+        }
 
         let show_edit_chrome = !cfg.locked;
         let top_bar_h = if show_edit_chrome { 28.0 } else { 0.0 };
@@ -947,6 +973,7 @@ impl Direct2DRenderer {
                     }
                     DisplayMode::SoftScroll => {
                         self.scroll.draw(
+                            self.smoothed_prosody,
                             ctx,
                             brush,
                             &mut self.text_cache,
@@ -959,6 +986,7 @@ impl Direct2DRenderer {
                     }
                     DisplayMode::KaraokeLine => {
                         karaoke::draw_karaoke_stage(
+                            self.smoothed_prosody,
                             ctx,
                             brush,
                             &mut self.text_cache,
@@ -1129,4 +1157,25 @@ mod tests {
     fn test_instrumental_break_empty_lines_no_panic() {
         assert_eq!(instrumental_break_remaining(&[], 5.0), None);
     }
+}
+
+#[test]
+fn prosody_smoothing_matches_across_refresh_rates() {
+    let goal = ProsodySnapshot {
+        stress: 1.,
+        pitch_rel: -1.,
+        speech_energy: 1.,
+        onset_pulse: 1.,
+    };
+    for fps in [60, 120, 240] {
+        let mut p = ProsodySnapshot::default();
+        for _ in 0..fps / 10 {
+            let next = smooth_prosody_step(p, goal, 1. / fps as f32);
+            assert!(next.stress > p.stress && next.stress <= 1.);
+            p = next
+        }
+        assert!((p.stress - (1. - (-2.2f32).exp())).abs() < 1e-5);
+    }
+    assert_eq!(hold_glow(goal, 0., 0.8), 0.);
+    assert!(hold_glow(goal, 1.2, 0.6) > 0.8);
 }

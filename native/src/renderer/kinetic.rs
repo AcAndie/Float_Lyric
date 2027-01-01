@@ -41,6 +41,8 @@ struct BurstRipple {
 
 #[derive(Clone, Copy)]
 struct WordImpact {
+    latched_stress: f32,
+    latched_pitch: f32,
     /// Elapsed seconds since the glowing orb entered this word
     hit_age: f32,
 }
@@ -54,6 +56,8 @@ struct WordMotion {
 }
 
 pub struct ActiveWordPos {
+    pitch_y_offset: f32,
+    glow_boost: f32,
     pub id: u64,
     pub x: f32,
     pub y: f32,
@@ -83,6 +87,7 @@ pub struct PreparedKineticFrame {
 }
 
 pub struct KineticState {
+    pause_flow_mult: f32,
     orb_x: f32,
     orb_y: f32,
     last_active_id: u64,
@@ -112,23 +117,43 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
-pub(crate) fn apply_vocal_energy_modulation(
-    base_orb_scale: f32,
-    base_word_scale: f32,
-    vocal_energy: f32,
-    fx_enabled: bool,
-) -> (f32, f32) {
-    let e = if fx_enabled && vocal_energy.is_finite() {
-        vocal_energy.clamp(0.0, 1.0)
+fn pause_flow(p: super::ProsodySnapshot, active: bool) -> f32 {
+    if active {
+        0.78 + 0.22 * (p.speech_energy / 0.18).min(1.)
     } else {
-        0.0
-    };
-    (base_orb_scale * (1.0 + 0.22 * e), base_word_scale * (1.0 + 0.07 * e))
+        1.
+    }
+}
+fn apply_word_prosody(
+    pos: &mut ActiveWordPos,
+    impact: Option<&WordImpact>,
+    live: super::ProsodySnapshot,
+    dur: f32,
+    frac: f32,
+) {
+    let salience = 0.55 + 0.45 * ((pos.emphasis - 0.76) / 0.24).clamp(0., 1.);
+    let stress = impact.map_or(0., |w| w.latched_stress) * salience;
+    pos.pitch_y_offset = -impact.map_or(0., |w| w.latched_pitch) * (0.45 + 0.55 * stress) * 1.4;
+    let mut mult = 1. + 0.14 * stress * pos.orb_energy.clamp(0., 1.);
+    if pos.is_active {
+        mult *= 1. + 0.03 * live.speech_energy + 0.02 * live.onset_pulse;
+        pos.glow_boost =
+            (stress * 0.14 + live.onset_pulse * 0.06 + super::hold_glow(live, dur, frac) * 0.1)
+                .min(0.22)
+    } else {
+        pos.glow_boost = stress * 0.06
+    }
+    pos.scale = (pos.scale * mult).min(1.56);
+    pos.reserve_scale = pos
+        .scale
+        .max(pos.reserve_scale * (1. + 0.14 * stress))
+        .min(1.56);
 }
 
 impl KineticState {
     pub fn new(init_x: f32, init_y: f32) -> Self {
         Self {
+            pause_flow_mult: 1.,
             orb_x: init_x,
             orb_y: init_y,
             last_active_id: 0,
@@ -148,7 +173,15 @@ impl KineticState {
         }
     }
 
+    pub fn reset_prosody(&mut self) {
+        self.pause_flow_mult = 1.;
+        for w in self.word_impacts.values_mut() {
+            w.latched_stress = 0.;
+            w.latched_pitch = 0.;
+        }
+    }
     pub fn clear(&mut self) {
+        self.pause_flow_mult = 1.;
         self.last_active_id = 0;
         self.slide_progress = 1.0;
         self.impact_triggered_for_active = true;
@@ -500,6 +533,8 @@ impl KineticState {
         let reserve_scale = Self::target_post_hit_scale(w.emphasis);
 
         Some(ActiveWordPos {
+            pitch_y_offset: 0.,
+            glow_boost: 0.,
             id: w.id,
             x,
             y,
@@ -555,12 +590,14 @@ impl KineticState {
         //    reserving width for post-hit bloom so blooming words expand cleanly without clipping!
         for &i in &order {
             if sizes[i].0 > 1.0 {
-                let fit_max_scale = max_word_w / sizes[i].0;
+                let fit_max_scale = max_word_w
+                    / (2.
+                        * rotated_half_extents(sizes[i].0, sizes[i].1, 1., positions[i].rot_deg).0);
                 if positions[i].scale > fit_max_scale {
-                    positions[i].scale = fit_max_scale.max(0.45);
+                    positions[i].scale = fit_max_scale;
                 }
                 if positions[i].reserve_scale > fit_max_scale {
-                    positions[i].reserve_scale = fit_max_scale.max(0.45);
+                    positions[i].reserve_scale = fit_max_scale;
                 }
             }
             let eff_scale = positions[i].scale.max(positions[i].reserve_scale);
@@ -788,6 +825,13 @@ impl KineticState {
             }
         };
         self.last_ref_time = Some(ref_time);
+        if timeline_jumped || !snap.prosody_active {
+            self.pause_flow_mult = 1.;
+        } else {
+            self.pause_flow_mult +=
+                (pause_flow(snap.prosody, true) - self.pause_flow_mult) * (1. - (-dt * 10.).exp())
+        }
+        let dt_flow = dt_flow * self.pause_flow_mult;
         if timeline_jumped {
             self.word_motions.clear();
             self.word_impacts.clear();
@@ -878,9 +922,11 @@ impl KineticState {
             if rel_t < -0.02 {
                 self.word_impacts.remove(&w.id);
             } else if rel_t > 0.42 && active_word_idx != Some(idx) {
-                self.word_impacts
-                    .entry(w.id)
-                    .or_insert(WordImpact { hit_age: 1.0 });
+                self.word_impacts.entry(w.id).or_insert(WordImpact {
+                    latched_stress: 0.,
+                    latched_pitch: 0.,
+                    hit_age: 1.0,
+                });
             }
         }
 
@@ -896,7 +942,11 @@ impl KineticState {
                 if self.last_active_id != 0 && !self.impact_triggered_for_active {
                     self.word_impacts
                         .entry(self.last_active_id)
-                        .or_insert(WordImpact { hit_age: 0.0 });
+                        .or_insert(WordImpact {
+                            latched_stress: 0.,
+                            latched_pitch: 0.,
+                            hit_age: 0.0,
+                        });
                 }
                 self.slide_from_x = self.orb_x;
                 self.slide_from_y = self.orb_y;
@@ -917,9 +967,33 @@ impl KineticState {
 
             if !self.impact_triggered_for_active && self.slide_progress >= ORB_ENTRY_THRESHOLD {
                 self.impact_triggered_for_active = true;
-                self.word_impacts
-                    .insert(w.id, WordImpact { hit_age: 0.0 });
+                self.word_impacts.insert(
+                    w.id,
+                    WordImpact {
+                        latched_stress: 0.,
+                        latched_pitch: 0.,
+                        hit_age: 0.0,
+                    },
+                );
                 just_impacted_active = true;
+            }
+            if !snap.is_live_wall_mode
+                && snap.prosody_active
+                && snap.effective_time - w.start_time <= 0.42
+            {
+                if let Some(imp) = self
+                    .word_impacts
+                    .get_mut(&w.id)
+                    .filter(|i| i.hit_age < 0.22)
+                {
+                    imp.latched_stress = imp.latched_stress.max(snap.prosody.stress);
+                    imp.latched_pitch += (snap.prosody.pitch_rel - imp.latched_pitch)
+                        * if just_impacted_active {
+                            1.
+                        } else {
+                            (dt * 12.).min(1.)
+                        };
+                }
             }
         } else if self.slide_progress < 1.0 {
             // Settle in-flight orb progress even when paused/stopped/instrumental so
@@ -974,6 +1048,16 @@ impl KineticState {
                 // Start from gently decayed previous X offset for smooth relaxation when neighbors clear
                 let seeded_dx = prev_dx * (-dt * 2.2).exp();
                 pos.x += seeded_dx;
+                if !snap.is_live_wall_mode && snap.prosody_active {
+                    let dur = (w.end_time - w.start_time) as f32;
+                    apply_word_prosody(
+                        &mut pos,
+                        self.word_impacts.get(&w.id),
+                        snap.prosody,
+                        dur,
+                        (snap.effective_time - w.start_time) as f32 / dur.max(0.08),
+                    );
+                }
                 visible_positions.push(pos);
             }
         }
@@ -1246,13 +1330,13 @@ impl KineticState {
                 let base_r = if in_flight { 19.0 } else { 23.0 };
                 let flare_r = prepared.active_impact_flash * (14.0 + em_boost * 10.0);
                 let raw_halo_r = (base_r + flare_r) * fx_scale * pulse;
-                let (halo_r, _) =
-                    apply_vocal_energy_modulation(raw_halo_r, 1.0, snap.vocal_energy, cfg.fx_enabled);
-                let voice_e = if cfg.fx_enabled && snap.vocal_energy.is_finite() {
-                    snap.vocal_energy.clamp(0.0, 1.0)
+                let p = if cfg.fx_enabled {
+                    snap.prosody
                 } else {
-                    0.0
+                    Default::default()
                 };
+                let halo_r = raw_halo_r * (1. + 0.14 * p.speech_energy + 0.12 * p.onset_pulse);
+                let voice_e = p.speech_energy;
 
                 if let Some(rad_brush) = orb_brush {
                     rad_brush.SetCenter(D2D_POINT_2F {
@@ -1261,7 +1345,11 @@ impl KineticState {
                     });
                     rad_brush.SetRadiusX(halo_r);
                     rad_brush.SetRadiusY(halo_r);
-                    let halo_op = (0.78 + prepared.active_impact_flash * 0.22 + voice_e * 0.14).min(1.0);
+                    let halo_op = (0.78
+                        + prepared.active_impact_flash * 0.22
+                        + voice_e * 0.10
+                        + p.stress * 0.08)
+                        .min(1.0);
                     rad_brush.SetOpacity(master_alpha * halo_op);
                     ctx.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -1312,18 +1400,14 @@ impl KineticState {
                 continue;
             }
 
-            let draw_scale = if pos.is_active {
-                apply_vocal_energy_modulation(1.0, pos.scale, snap.vocal_energy, cfg.fx_enabled).1
-            } else {
-                pos.scale
-            };
+            let draw_scale = pos.scale;
             let mat = word_transform(
                 cached.left + cached.width * 0.5,
                 cached.top + cached.height * 0.5,
                 draw_scale,
                 pos.rot_deg,
                 pos.x,
-                pos.y,
+                pos.y + pos.pitch_y_offset,
             );
             ctx.SetTransform(&mat);
 
@@ -1349,6 +1433,7 @@ impl KineticState {
                 }
                 .min(0.82);
 
+                let glow_strength = (glow_strength + pos.glow_boost).min(0.85);
                 if glow_strength > 0.02 {
                     brush.SetColor(&rgba(ar, ag, ab, alpha * glow_strength));
                     let spread = 1.4 + pos.impact_flash * 0.8;
@@ -1507,6 +1592,8 @@ mod tests {
         // on a compact 390x235 window where horizontal separation alone CANNOT fit all 5 on one row!
         let mut pos = vec![
             ActiveWordPos {
+                pitch_y_offset: 0.,
+                glow_boost: 0.,
                 id: 1,
                 x: 100.0,
                 y: 110.0,
@@ -1523,6 +1610,8 @@ mod tests {
                 reserve_scale: 1.33,
             },
             ActiveWordPos {
+                pitch_y_offset: 0.,
+                glow_boost: 0.,
                 id: 2,
                 x: 160.0,
                 y: 116.0,
@@ -1539,6 +1628,8 @@ mod tests {
                 reserve_scale: 1.10,
             },
             ActiveWordPos {
+                pitch_y_offset: 0.,
+                glow_boost: 0.,
                 id: 3,
                 x: 200.0,
                 y: 122.0,
@@ -1555,6 +1646,8 @@ mod tests {
                 reserve_scale: 1.44,
             },
             ActiveWordPos {
+                pitch_y_offset: 0.,
+                glow_boost: 0.,
                 id: 4,
                 x: 240.0,
                 y: 126.0,
@@ -1571,6 +1664,8 @@ mod tests {
                 reserve_scale: 1.0,
             },
             ActiveWordPos {
+                pitch_y_offset: 0.,
+                glow_boost: 0.,
                 id: 5,
                 x: 14.0, // would clip left edge without reserve clamping
                 y: 130.0,
@@ -1668,7 +1763,8 @@ mod tests {
             paused_fade_target: 1.0,
             hover_dim_alpha: 1.0,
             hover_dim_target: 1.0,
-            vocal_energy: 0.0,
+            prosody: Default::default(),
+            prosody_active: false,
             cfg: &cfg,
         };
         for _ in 0..40 {
@@ -1742,7 +1838,8 @@ mod tests {
             paused_fade_target: 1.0,
             hover_dim_alpha: 1.0,
             hover_dim_target: 1.0,
-            vocal_energy: 0.0,
+            prosody: Default::default(),
+            prosody_active: false,
             cfg: &cfg,
         };
 
@@ -1777,16 +1874,85 @@ mod tests {
     }
 
     #[test]
-    fn test_vocal_energy_modulation_respects_fx_flag_and_bounds() {
-        assert_eq!(apply_vocal_energy_modulation(20.0, 1.0, 1.0, false), (20.0, 1.0));
-        let (orb, word) = apply_vocal_energy_modulation(20.0, 1.0, 1.0, true);
-        assert!((orb - 24.4).abs() < 1e-4, "Expected orb * 1.22 = 24.4, got {orb}");
-        assert!((word - 1.07).abs() < 1e-4, "Expected word * 1.07 = 1.07, got {word}");
-
-        let (orb_nan, word_nan) = apply_vocal_energy_modulation(20.0, 1.0, f32::NAN, true);
-        assert_eq!((orb_nan, word_nan), (20.0, 1.0));
-        let (orb_hi, word_hi) = apply_vocal_energy_modulation(20.0, 1.0, 5.0, true);
-        assert!((orb_hi - 24.4).abs() < 1e-4);
-        assert!((word_hi - 1.07).abs() < 1e-4);
+    fn prosody_bounds() {
+        let p = super::super::ProsodySnapshot {
+            speech_energy: 1.,
+            stress: 1.,
+            pitch_rel: 1.,
+            onset_pulse: 1.,
+        };
+        assert_eq!(pause_flow(Default::default(), true), 0.78);
+        assert_eq!(pause_flow(p, true), 1.);
+        let mut words: Vec<_> = (0..6)
+            .map(|i| {
+                let mut w = ActiveWordPos {
+                    id: i,
+                    x: 170.,
+                    y: 100.,
+                    opacity: 1.,
+                    scale: 1.,
+                    rot_deg: 12.,
+                    is_active: i == 0,
+                    emphasis: 1.,
+                    orb_energy: 1.,
+                    impact_flash: 0.,
+                    word_idx: i as usize,
+                    line_index: 0,
+                    base_x: 170.,
+                    reserve_scale: 1.,
+                    pitch_y_offset: 0.,
+                    glow_boost: 0.,
+                };
+                apply_word_prosody(
+                    &mut w,
+                    Some(&WordImpact {
+                        latched_stress: 1.,
+                        latched_pitch: if i % 2 == 0 { 1. } else { -1. },
+                        hit_age: 0.,
+                    }),
+                    p,
+                    1.2,
+                    0.6,
+                );
+                w
+            })
+            .collect();
+        let mut passing = ActiveWordPos { ..words[1] };
+        passing.emphasis = 0.76;
+        passing.scale = 1.;
+        apply_word_prosody(
+            &mut passing,
+            Some(&WordImpact {
+                hit_age: 0.,
+                latched_stress: 1.,
+                latched_pitch: 0.,
+            }),
+            p,
+            0.2,
+            0.,
+        );
+        assert!((passing.scale - 1.077).abs() < 1e-5 && (words[1].scale - 1.14).abs() < 1e-5);
+        let mut sizes = [(90., 30.); 6];
+        sizes[0] = (950., 45.);
+        KineticState::resolve_overlaps_2d(&mut words, &sizes, 340., 0., 210.);
+        let (s, c) = 12f32.to_radians().sin_cos();
+        let bounds: Vec<_> = words
+            .iter()
+            .zip(sizes)
+            .map(|(w, (a, b))| {
+                (
+                    w.x,
+                    w.y + w.pitch_y_offset,
+                    (a * c + b * s) * w.scale * 0.5,
+                    (a * s + b * c) * w.scale * 0.5,
+                )
+            })
+            .collect();
+        for (i, &(x, y, w, h)) in bounds.iter().enumerate() {
+            assert!(x - w >= 7.999 && x + w <= 332.001);
+            for &(u, v, r, t) in &bounds[..i] {
+                assert!((x - u).abs() >= w + r || (y - v).abs() >= h + t);
+            }
+        }
     }
 }

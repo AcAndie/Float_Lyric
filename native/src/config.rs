@@ -152,6 +152,8 @@ pub struct AppConfig {
     /// Automatically align lyric timing & vocal pacing using isolated Windows Process-Tree Loopback DSP
     #[serde(default = "default_true")]
     pub auto_sync_with_audio: bool,
+    #[serde(default = "default_true")]
+    pub prosody_enabled: bool,
     /// Silently check GitHub Releases 4 seconds after startup (user can disable for offline/privacy)
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -203,6 +205,7 @@ impl Default for AppConfig {
             enable_kugou: true,
             auto_sync_with_cc: true,
             auto_sync_with_audio: true,
+            prosody_enabled: true,
             auto_check_updates: true,
             theme: ThemeId::AuroraClassic,
             custom_accent_color: None,
@@ -743,6 +746,7 @@ mod tests {
         assert!(AppConfig::default().auto_sync_with_audio);
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(cfg.auto_sync_with_audio);
+        assert!(cfg.prosody_enabled);
         let off: AppConfig = serde_json::from_str(r#"{"auto_sync_with_audio":false}"#).unwrap();
         assert!(!off.auto_sync_with_audio);
     }

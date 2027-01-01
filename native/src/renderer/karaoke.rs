@@ -13,6 +13,7 @@ use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_HIT_TEST_M
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KaraokeUtf16Cursor {
+    pub active_word_dur: f32,
     /// Fully completed UTF-16 code units from index 0..full_len
     pub full_len: u32,
     /// Currently singing word slice `(start_utf16, len_utf16, frac 0..1)`
@@ -83,12 +84,14 @@ pub fn compute_karaoke_utf16_cursor(
     let total_u16 = line.text.encode_utf16().count() as u32;
     if total_u16 == 0 || t <= line.start_time {
         return KaraokeUtf16Cursor {
+            active_word_dur: 0.,
             full_len: 0,
             partial: None,
         };
     }
     if t >= line.end_time {
         return KaraokeUtf16Cursor {
+            active_word_dur: 0.,
             full_len: total_u16,
             partial: None,
         };
@@ -102,6 +105,7 @@ pub fn compute_karaoke_utf16_cursor(
         let span = (line.end_time - line.start_time).max(0.2);
         let frac = ((t - line.start_time) / span).clamp(0.0, 1.0) as f32;
         return KaraokeUtf16Cursor {
+            active_word_dur: 0.,
             full_len: 0,
             partial: Some((0, total_u16, frac)),
         };
@@ -140,11 +144,13 @@ pub fn compute_karaoke_utf16_cursor(
             let frac =
                 ((t - w.start_time) / (w.end_time - w.start_time).max(0.08)).clamp(0.0, 1.0) as f32;
             return KaraokeUtf16Cursor {
+                active_word_dur: (w.end_time - w.start_time) as f32,
                 full_len: start_u16,
                 partial: Some((start_u16, word_u16, frac)),
             };
         } else {
             return KaraokeUtf16Cursor {
+                active_word_dur: 0.,
                 full_len,
                 partial: None,
             };
@@ -153,6 +159,7 @@ pub fn compute_karaoke_utf16_cursor(
 
     if matched_any {
         return KaraokeUtf16Cursor {
+            active_word_dur: 0.,
             full_len,
             partial: None,
         };
@@ -162,6 +169,7 @@ pub fn compute_karaoke_utf16_cursor(
     let span = (line.end_time - line.start_time).max(0.2);
     let frac = ((t - line.start_time) / span).clamp(0.0, 1.0) as f32;
     KaraokeUtf16Cursor {
+        active_word_dur: 0.,
         full_len: 0,
         partial: Some((0, total_u16, frac)),
     }
@@ -205,16 +213,16 @@ pub(crate) fn compute_partial_clip_rect(m: &DWRITE_HIT_TEST_METRICS, fill_w: f32
     if is_rtl {
         D2D_RECT_F {
             left: m.left + m.width - w,
-            top: m.top - 1.0,
+            top: m.top - 2.2,
             right: m.left + m.width,
-            bottom: m.top + m.height + 1.0,
+            bottom: m.top + m.height + 2.2,
         }
     } else {
         D2D_RECT_F {
             left: m.left,
-            top: m.top - 1.0,
+            top: m.top - 2.2,
             right: m.left + w,
-            bottom: m.top + m.height + 1.0,
+            bottom: m.top + m.height + 2.2,
         }
     }
 }
@@ -248,6 +256,7 @@ unsafe fn hit_test_utf16_range(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_sung_clipped(
+    (alpha, spread): (f32, f32),
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     layout: &IDWriteTextLayout,
@@ -261,8 +270,8 @@ unsafe fn draw_sung_clipped(
     }
     let [ar, ag, ab] = accent_rgb;
     ctx.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    brush.SetColor(&rgba(ar, ag, ab, master_alpha * 0.42));
-    for &(ox, oy) in &[(-1.3, 0.0), (1.3, 0.0)] {
+    brush.SetColor(&rgba(ar, ag, ab, master_alpha * alpha));
+    for &(ox, oy) in &[(-spread, 0.0), (spread, 0.0)] {
         ctx.DrawTextLayout(
             D2D_POINT_2F {
                 x: origin.x + ox,
@@ -287,6 +296,7 @@ unsafe fn draw_sung_clipped(
 /// highlight sweep & bilingual translation / next-line preview.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_karaoke_stage(
+    p: super::ProsodySnapshot,
     ctx: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     text_cache: &mut TextLayoutCache,
@@ -352,6 +362,15 @@ pub unsafe fn draw_karaoke_stage(
         text_cache.get_or_create(TextStyleKind::Line, &line.text, max_w, main_h)
     {
         let origin = D2D_POINT_2F { x: 14.0, y: main_y };
+        let hold = super::hold_glow(
+            p,
+            cursor.active_word_dur,
+            cursor.partial.map_or(0., |x| x.2),
+        );
+        let style = karaoke_style(p, hold);
+        let mut mat = identity_matrix();
+        mat.M32 = style.dy;
+        ctx.SetTransform(&mat);
 
         // Dark contrast shadow (2-pass fast & crisp)
         brush.SetColor(&rgba(0.0, 0.0, 0.0, master_alpha * 0.86));
@@ -392,11 +411,12 @@ pub unsafe fn draw_karaoke_stage(
             for m in rects {
                 let clip = D2D_RECT_F {
                     left: m.left,
-                    top: m.top - 1.0,
+                    top: m.top - 2.2,
                     right: m.left + m.width,
-                    bottom: m.top + m.height + 1.0,
+                    bottom: m.top + m.height + 2.2,
                 };
                 draw_sung_clipped(
+                    (style.prefix, 1.3),
                     ctx,
                     brush,
                     &cached.layout,
@@ -427,6 +447,7 @@ pub unsafe fn draw_karaoke_stage(
                     let fill_w = remaining.min(m.width.max(0.0));
                     let clip = compute_partial_clip_rect(&m, fill_w);
                     draw_sung_clipped(
+                        (style.alpha, style.spread),
                         ctx,
                         brush,
                         &cached.layout,
@@ -441,7 +462,7 @@ pub unsafe fn draw_karaoke_stage(
         }
     }
 
-    // Second row: bilingual translation if enabled & available, else subtle next-line preview
+    ctx.SetTransform(&identity_matrix()); // Second row: bilingual translation if enabled & available, else subtle next-line preview
     let sub_y = main_y + main_h + 2.0;
     let sub_h = (top_bar_h + usable_h - sub_y).clamp(18.0, 44.0);
     if snap.cfg.show_translation {
@@ -477,6 +498,33 @@ pub unsafe fn draw_karaoke_stage(
     ctx.PopAxisAlignedClip();
 }
 
+struct KaraokeStyle {
+    prefix: f32,
+    alpha: f32,
+    spread: f32,
+    dy: f32,
+}
+fn karaoke_style(p: super::ProsodySnapshot, hold: f32) -> KaraokeStyle {
+    KaraokeStyle {
+        prefix: 0.42 + 0.04 * p.speech_energy,
+        alpha: (0.42 + 0.28 * p.stress + 0.08 * p.onset_pulse + 0.14 * hold).min(0.78),
+        spread: (1.3 + 0.25 * p.stress + 0.10 * p.onset_pulse + 0.15 * hold).min(1.65),
+        dy: -(p.stress * 0.85 + p.pitch_rel.max(0.) * 0.55 + hold * 0.35).min(1.4),
+    }
+}
+#[test]
+fn glow_limits() {
+    let p = super::ProsodySnapshot {
+        speech_energy: 1.,
+        stress: 1.,
+        pitch_rel: 1.,
+        onset_pulse: 1.,
+    };
+    let s = karaoke_style(p, 1.);
+    assert_eq!((s.alpha, s.spread, s.dy), (0.78, 1.65, -1.4));
+    let s = karaoke_style(Default::default(), 0.);
+    assert_eq!((s.prefix, s.alpha, s.spread, s.dy), (0.42, 0.42, 1.3, 0.));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +543,11 @@ mod tests {
         // Halfway through second word "buông" (11.5s) -> first word "Đêm" fully sung, "buông" ~50%
         let c_mid = compute_karaoke_utf16_cursor(line, &synced.bubbles, 11.5);
         assert_eq!(c_mid.full_len, "Đêm ".encode_utf16().count() as u32);
+        assert_eq!(c_mid.active_word_dur, 1.);
+        assert_eq!(
+            compute_karaoke_utf16_cursor(line, &[], 11.5).active_word_dur,
+            0.
+        );
         let (p_start, p_len, frac) = c_mid.partial.expect("mid-word partial");
         assert_eq!(p_start, "Đêm ".encode_utf16().count() as u32);
         assert_eq!(p_len, "buông".encode_utf16().count() as u32);
@@ -516,6 +569,7 @@ mod tests {
             ..Default::default()
         };
         let rtl_clip = compute_partial_clip_rect(&rtl_m, 30.0);
+        assert!((rtl_clip.top - 17.8).abs() < 0.001 && (rtl_clip.bottom - 46.2).abs() < 0.001);
         assert!((rtl_clip.right - 180.0).abs() < 0.01);
         assert!((rtl_clip.left - 150.0).abs() < 0.01);
 

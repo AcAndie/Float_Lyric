@@ -547,6 +547,7 @@ impl AppState {
                 && !self.dsp.active_session_key.is_empty()
             {
                 self.dsp.pause_hold_sec = None;
+                self.renderer.reset_prosody();
                 self.audio_ctrl.sync_clock(
                     self.dsp.track_gen,
                     self.clock.current_time(),

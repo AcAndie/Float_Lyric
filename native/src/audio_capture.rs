@@ -11,10 +11,11 @@ use crate::dsp_sync::{
 };
 use crate::logger;
 use crate::lrc::SyncedLine;
+use crate::prosody::{store_prosody, ProsodyTracker};
 use crate::smtc::friendly_app_label;
 use crate::window::WakeSender;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, PCWSTR, PROPVARIANT, PWSTR};
@@ -22,16 +23,17 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
-    ActivateAudioInterfaceAsync, AudioSessionStateActive, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    eConsole, eRender, ActivateAudioInterfaceAsync, AudioSessionStateActive,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{
@@ -72,6 +74,7 @@ pub enum DspSessionMode {
     LiveAlignAndLearn,
     PlainPace,
     WordLearnOnly,
+    ProsodyOnly { is_speech: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -141,30 +144,12 @@ pub(crate) struct AudioSessionCandidate {
     pub is_active: bool,
 }
 
-pub fn store_vocal_energy(slot: &AtomicU32, val: f32) {
-    let clamped = if val.is_finite() {
-        val.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    slot.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-pub fn load_vocal_energy(slot: &AtomicU32) -> f32 {
-    let v = f32::from_bits(slot.load(Ordering::Relaxed));
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
 pub(crate) fn build_supports_process_loopback(build_number: u32) -> bool {
     build_number >= MIN_PROCESS_LOOPBACK_BUILD
 }
 
 pub(crate) fn should_zero_stale_energy(elapsed_ms: u64) -> bool {
-    elapsed_ms >= 300
+    elapsed_ms >= 200
 }
 
 pub(crate) fn scaled_hop_dt_sec(playback_rate: f64) -> f64 {
@@ -272,10 +257,9 @@ pub(crate) fn select_target_session_pid(
             }
         }
         // Otherwise match ONLY an active known browser session
-        if let Some(c) = sessions
-            .iter()
-            .find(|c| c.pid != 0 && c.is_active && is_known_browser_exe(&c.exe_name.to_ascii_lowercase()))
-        {
+        if let Some(c) = sessions.iter().find(|c| {
+            c.pid != 0 && c.is_active && is_known_browser_exe(&c.exe_name.to_ascii_lowercase())
+        }) {
             return Some((c.pid, c.exe_name.clone()));
         }
         return None;
@@ -369,12 +353,12 @@ impl SharedControl {
 
 pub struct AudioCaptureController {
     ctrl: Arc<SharedControl>,
-    energy_slot: Arc<AtomicU32>,
+    prosody_slot: Arc<AtomicU64>,
 }
 
 impl AudioCaptureController {
-    pub fn spawn(event_tx: WakeSender<DspSyncEvent>) -> (Self, Arc<AtomicU32>) {
-        let energy_slot = Arc::new(AtomicU32::new(0));
+    pub fn spawn(event_tx: WakeSender<DspSyncEvent>) -> (Self, Arc<AtomicU64>) {
+        let prosody_slot = Arc::new(AtomicU64::new(0));
         let wake = OwnedHandle::create_event(false).expect("Failed to create audio control event");
         let ctrl = Arc::new(SharedControl {
             queue: Mutex::new(VecDeque::new()),
@@ -382,20 +366,20 @@ impl AudioCaptureController {
         });
 
         let bg_ctrl = ctrl.clone();
-        let bg_energy = energy_slot.clone();
+        let bg_prosody = prosody_slot.clone();
         let _ = std::thread::Builder::new()
             .name("fl-audio".to_string())
             .stack_size(512 * 1024)
             .spawn(move || {
-                audio_worker_main(bg_ctrl, bg_energy, event_tx);
+                audio_worker_main(bg_ctrl, bg_prosody, event_tx);
             });
 
         (
             Self {
                 ctrl,
-                energy_slot: energy_slot.clone(),
+                prosody_slot: prosody_slot.clone(),
             },
-            energy_slot,
+            prosody_slot,
         )
     }
 
@@ -413,7 +397,7 @@ impl AudioCaptureController {
     }
 
     pub fn stop_capture(&self) {
-        store_vocal_energy(&self.energy_slot, 0.0);
+        store_prosody(&self.prosody_slot, Default::default());
         self.ctrl.push(CaptureCmd::StopCapture);
     }
 
@@ -422,7 +406,7 @@ impl AudioCaptureController {
     }
 
     pub fn shutdown(&self) {
-        store_vocal_energy(&self.energy_slot, 0.0);
+        store_prosody(&self.prosody_slot, Default::default());
         self.ctrl.push(CaptureCmd::Shutdown);
     }
 }
@@ -806,6 +790,7 @@ fn compute_drop_shift_at(map: &LyricTimeMap, media_t: f64) -> f64 {
 
 struct ActiveDspRuntime {
     session: DspTrackSession,
+    prosody: ProsodyTracker,
     frontend: VocalFrontEnd,
     aligner: Option<LiveDspAligner>,
     pause_gate: VocalPauseGate,
@@ -853,7 +838,9 @@ impl ActiveDspRuntime {
                     session.start_in_mid_mode,
                 ))
             }
-            DspSessionMode::PlainPace | DspSessionMode::WordLearnOnly => None,
+            DspSessionMode::PlainPace
+            | DspSessionMode::WordLearnOnly
+            | DspSessionMode::ProsodyOnly { .. } => None,
         };
 
         let plain_pacer = match session.mode {
@@ -872,7 +859,8 @@ impl ActiveDspRuntime {
             }
             DspSessionMode::LiveAlignOnly
             | DspSessionMode::LiveAlignAndLearn
-            | DspSessionMode::WordLearnOnly => None,
+            | DspSessionMode::WordLearnOnly
+            | DspSessionMode::ProsodyOnly { .. } => None,
         };
 
         let word_learner = match session.mode {
@@ -883,7 +871,9 @@ impl ActiveDspRuntime {
                     &session.learned_confidences,
                 ))
             }
-            DspSessionMode::LiveAlignOnly | DspSessionMode::PlainPace => None,
+            DspSessionMode::LiveAlignOnly
+            | DspSessionMode::PlainPace
+            | DspSessionMode::ProsodyOnly { .. } => None,
         };
 
         let mut session_time_map = LyricTimeMap {
@@ -894,6 +884,10 @@ impl ActiveDspRuntime {
         };
         session_time_map.auto_synced = true;
 
+        let speech = matches!(
+            session.mode,
+            DspSessionMode::ProsodyOnly { is_speech: true }
+        );
         Self {
             clock_anchor_sec: session.media_anchor_sec.max(0.0),
             clock_anchor_instant: now,
@@ -902,7 +896,12 @@ impl ActiveDspRuntime {
             drop_shift_sec: 0.0,
             active_offset_sec: initial_offset_sec,
             session,
-            frontend: VocalFrontEnd::new(CAPTURE_SAMPLE_RATE),
+            prosody: ProsodyTracker::new(speech),
+            frontend: if speech {
+                VocalFrontEnd::new_with_mode(CAPTURE_SAMPLE_RATE, true)
+            } else {
+                VocalFrontEnd::new(CAPTURE_SAMPLE_RATE)
+            },
             aligner,
             pause_gate: VocalPauseGate::new(),
             plain_pacer,
@@ -941,6 +940,14 @@ impl ActiveDspRuntime {
         }
         let large_jump = is_seek || (media_t - est).abs() > 0.75;
         if large_jump {
+            self.prosody.reset();
+            self.frontend = VocalFrontEnd::new_with_mode(
+                CAPTURE_SAMPLE_RATE,
+                matches!(
+                    self.session.mode,
+                    DspSessionMode::ProsodyOnly { is_speech: true }
+                ),
+            );
             self.clock_anchor_sec = media_t;
             self.clock_anchor_instant = Instant::now();
             let base_off = self.session_time_map.offset_ms as f64 / 1000.0;
@@ -1094,7 +1101,7 @@ impl ActiveDspRuntime {
     fn process_pcm_chunk(
         &mut self,
         interleaved: &[f32],
-        energy_slot: &AtomicU32,
+        prosody_slot: &AtomicU64,
         event_tx: &WakeSender<DspSyncEvent>,
     ) {
         // Subtract ~30ms capture latency to align features cleanly with playback clock
@@ -1104,12 +1111,15 @@ impl ActiveDspRuntime {
         self.frontend
             .push_stereo_interleaved(interleaved, end_media_t, &mut frames);
 
-        if let Some(last) = frames.last() {
-            store_vocal_energy(energy_slot, last.vocal_energy);
-        }
-
+        let mut latest = None;
         for &frame in &frames {
-            self.process_vocal_frame(frame, event_tx);
+            latest = Some(self.prosody.update(frame));
+            if !matches!(self.session.mode, DspSessionMode::ProsodyOnly { .. }) {
+                self.process_vocal_frame(frame, event_tx);
+            }
+        }
+        if let Some(p) = latest {
+            store_prosody(prosody_slot, p);
         }
         self.frames_scratch = frames;
     }
@@ -1118,7 +1128,7 @@ impl ActiveDspRuntime {
 fn drain_capture_packets(
     cap: &mut ActiveCapture,
     rt: &mut ActiveDspRuntime,
-    energy_slot: &AtomicU32,
+    prosody_slot: &AtomicU64,
     event_tx: &WakeSender<DspSyncEvent>,
 ) -> Result<bool, windows::core::Error> {
     let mut got_any = false;
@@ -1143,11 +1153,11 @@ fn drain_capture_packets(
                     if zeros.len() < sample_count {
                         zeros.resize(sample_count, 0.0);
                     }
-                    rt.process_pcm_chunk(&zeros[..sample_count], energy_slot, event_tx);
+                    rt.process_pcm_chunk(&zeros[..sample_count], prosody_slot, event_tx);
                     rt.silence_scratch = zeros;
                 } else {
                     let slice = std::slice::from_raw_parts(data_ptr.cast::<f32>(), sample_count);
-                    rt.process_pcm_chunk(slice, energy_slot, event_tx);
+                    rt.process_pcm_chunk(slice, prosody_slot, event_tx);
                 }
             }
 
@@ -1174,7 +1184,7 @@ fn emit_state(
 
 fn audio_worker_main(
     ctrl: Arc<SharedControl>,
-    energy_slot: Arc<AtomicU32>,
+    prosody_slot: Arc<AtomicU64>,
     event_tx: WakeSender<DspSyncEvent>,
 ) {
     let _com = ComMtaGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() });
@@ -1194,23 +1204,28 @@ fn audio_worker_main(
         for cmd in cmds.drain(..) {
             match cmd {
                 CaptureCmd::Shutdown => {
+                    store_prosody(&prosody_slot, Default::default());
                     should_exit = true;
                     break;
                 }
                 CaptureCmd::StopCapture => {
                     active_cap = None;
                     runtime = None;
-                    store_vocal_energy(&energy_slot, 0.0);
+                    store_prosody(&prosody_slot, Default::default());
                     emit_state(&mut last_state, 0, AudioCaptureState::Idle, &event_tx);
                 }
                 CaptureCmd::Resume => {
+                    if let Some(rt) = runtime.as_mut() {
+                        rt.prosody.reset()
+                    }
                     active_cap = None;
-                    store_vocal_energy(&energy_slot, 0.0);
+                    store_prosody(&prosody_slot, Default::default());
                     if runtime.is_some() {
                         need_reattach = true;
                     }
                 }
                 CaptureCmd::StartSession(sess) => {
+                    store_prosody(&prosody_slot, Default::default());
                     let same_target = active_cap.is_some()
                         && runtime.as_ref().is_some_and(|r| {
                             r.session.smtc_app_id.eq_ignore_ascii_case(&sess.smtc_app_id)
@@ -1219,6 +1234,8 @@ fn audio_worker_main(
                     let new_gen = sess.track_gen;
                     runtime = Some(ActiveDspRuntime::new(*sess));
                     if !same_target {
+                        // The new generation needs a state event even if the app label is unchanged.
+                        last_state = AudioCaptureState::Idle;
                         active_cap = None;
                         need_reattach = true;
                     } else if let Some(ref cap) = active_cap {
@@ -1239,6 +1256,9 @@ fn audio_worker_main(
                 } => {
                     if let Some(ref mut rt) = runtime {
                         if rt.session.track_gen == track_gen {
+                            if is_seek || (media_t - rt.current_media_t()).abs() > 0.75 {
+                                store_prosody(&prosody_slot, Default::default());
+                            }
                             rt.sync_clock(media_t, playback_rate, is_seek, &event_tx);
                         }
                     }
@@ -1248,7 +1268,7 @@ fn audio_worker_main(
 
         if should_exit {
             drop(active_cap.take());
-            store_vocal_energy(&energy_slot, 0.0);
+            store_prosody(&prosody_slot, Default::default());
             break;
         }
 
@@ -1264,7 +1284,7 @@ fn audio_worker_main(
 
         if !os_supported {
             active_cap = None;
-            store_vocal_energy(&energy_slot, 0.0);
+            store_prosody(&prosody_slot, Default::default());
             emit_state(
                 &mut last_state,
                 cur_gen,
@@ -1300,7 +1320,7 @@ fn audio_worker_main(
                         logger::log_warn(&format!(
                             "Audio DSP process-tree loopback failed for {label} (PID={pid}): {err}"
                         ));
-                        store_vocal_energy(&energy_slot, 0.0);
+                        store_prosody(&prosody_slot, Default::default());
                         emit_state(
                             &mut last_state,
                             cur_gen,
@@ -1310,7 +1330,7 @@ fn audio_worker_main(
                     }
                 },
                 None => {
-                    store_vocal_energy(&energy_slot, 0.0);
+                    store_prosody(&prosody_slot, Default::default());
                     emit_state(
                         &mut last_state,
                         cur_gen,
@@ -1347,7 +1367,7 @@ fn audio_worker_main(
                 cap.app_label, cap.pid
             ));
             active_cap = None;
-            store_vocal_energy(&energy_slot, 0.0);
+            store_prosody(&prosody_slot, Default::default());
             emit_state(
                 &mut last_state,
                 cur_gen,
@@ -1357,12 +1377,13 @@ fn audio_worker_main(
             continue;
         }
         if wait_res.0 == WAIT_OBJECT_0.0 + 1 || wait_res == WAIT_TIMEOUT {
-            match drain_capture_packets(cap, rt, &energy_slot, &event_tx) {
+            match drain_capture_packets(cap, rt, &prosody_slot, &event_tx) {
                 Ok(got_any) => {
                     if !got_any
                         && should_zero_stale_energy(cap.last_packet_at.elapsed().as_millis() as u64)
                     {
-                        store_vocal_energy(&energy_slot, 0.0);
+                        rt.prosody.clear_output();
+                        store_prosody(&prosody_slot, Default::default());
                     }
                 }
                 Err(err) => {
@@ -1377,7 +1398,7 @@ fn audio_worker_main(
                         ));
                     }
                     active_cap = None;
-                    store_vocal_energy(&energy_slot, 0.0);
+                    store_prosody(&prosody_slot, Default::default());
                     emit_state(
                         &mut last_state,
                         cur_gen,
@@ -1463,19 +1484,6 @@ mod tests {
     }
 
     #[test]
-    fn test_atomic_vocal_energy_roundtrip_and_clamp() {
-        let slot = AtomicU32::new(0);
-        store_vocal_energy(&slot, 0.65);
-        assert!((load_vocal_energy(&slot) - 0.65).abs() < 1e-5);
-        store_vocal_energy(&slot, 4.2);
-        assert_eq!(load_vocal_energy(&slot), 1.0);
-        store_vocal_energy(&slot, -0.5);
-        assert_eq!(load_vocal_energy(&slot), 0.0);
-        store_vocal_energy(&slot, f32::NAN);
-        assert_eq!(load_vocal_energy(&slot), 0.0);
-    }
-
-    #[test]
     fn test_ext_driving_ignores_stale_non_browser_smtc_app() {
         let sessions = vec![
             AudioSessionCandidate {
@@ -1533,7 +1541,7 @@ mod tests {
         assert!(open_process_sync_handle(0).is_none());
         assert!(open_process_sync_handle(std::process::id()).is_some());
         assert!(!should_zero_stale_energy(100));
-        assert!(should_zero_stale_energy(300));
+        assert!(should_zero_stale_energy(200));
     }
 
     #[test]
@@ -1543,6 +1551,42 @@ mod tests {
         assert!((scaled_hop_dt_sec(f64::NAN) - 0.02).abs() < 1e-6);
     }
 
+    #[test]
+    fn prosody_only_publishes_without_timing_events() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
+        let wake = WakeSender::new(tx, windows::Win32::Foundation::HWND(std::ptr::null_mut()));
+        let mut rt = ActiveDspRuntime::new(DspTrackSession {
+            track_gen: 1,
+            smtc_app_id: "chrome.exe".into(),
+            ext_driving: true,
+            mode: DspSessionMode::ProsodyOnly { is_speech: true },
+            lyric_rate: 1.,
+            anchors: vec![],
+            words_per_line: vec![],
+            learned_confidences: HashMap::new(),
+            duration_sec: 120.,
+            initial_offset_sec: 0.,
+            start_in_mid_mode: false,
+            media_anchor_sec: 0.,
+            playback_rate: 1.,
+            lines: vec![],
+        });
+        assert!(rt.aligner.is_none() && rt.word_learner.is_none() && rt.plain_pacer.is_none());
+        let slot = AtomicU64::new(0);
+        let samples: Vec<_> = (0..9600)
+            .flat_map(|i| {
+                let x = 0.3
+                    * (i as f32 * std::f32::consts::TAU * 440. / CAPTURE_SAMPLE_RATE as f32).sin();
+                [x, x]
+            })
+            .collect();
+        rt.process_pcm_chunk(&samples, &slot, &wake);
+        assert!(crate::prosody::load_prosody(&slot).speech_energy > 0.2);
+        rt.sync_clock(40., 1., true, &wake);
+        rt.process_pcm_chunk(&[0.; 4096], &slot, &wake);
+        assert_eq!(crate::prosody::load_prosody(&slot), Default::default());
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn test_word_learn_only_mode_never_emits_lock_updated_and_learns_lines() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
@@ -1592,6 +1636,9 @@ mod tests {
             let in_line = (12.8..=15.6).contains(&media_t);
             let is_peak = peak_times.iter().any(|&pt| (media_t - pt).abs() < 0.009);
             let frame = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: true,
                 vocal_prob: if in_line { 0.88 } else { 0.65 },
@@ -1812,6 +1859,9 @@ mod tests {
         // 12.2s of 50Hz audible frames (610 hops)
         for i in 0..610 {
             let frame = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: i as f64 * 0.02,
                 is_audible_audio: true,
                 vocal_prob: 0.65,

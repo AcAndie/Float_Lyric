@@ -21,6 +21,9 @@ pub struct VocalFrame {
     pub is_audible_audio: bool,
     pub vocal_prob: f32,
     pub vocal_energy: f32,
+    pub raw_vocal_prob: f32,
+    pub vocal_rms: f32,
+    pub f0_hz: Option<f32>,
     pub onset_flux: f32,
 }
 
@@ -71,6 +74,8 @@ fn fft_in_place(buf: &mut [(f32, f32)]) {
 }
 
 pub struct VocalFrontEnd {
+    speech_mode: bool,
+    cmndf: [f32; YIN_BUF_LEN / 2 + 2],
     sample_rate: u32,
     hop_size: usize,
     silence_linear_rms: f32,
@@ -96,6 +101,9 @@ pub struct VocalFrontEnd {
 
 impl VocalFrontEnd {
     pub fn new(sample_rate: u32) -> Self {
+        Self::new_with_mode(sample_rate, false)
+    }
+    pub fn new_with_mode(sample_rate: u32, speech_mode: bool) -> Self {
         let sr = sample_rate.clamp(8_000, 192_000);
         let hop_size = ((sr as f64) / DSP_TARGET_HOP_HZ)
             .round()
@@ -105,6 +113,8 @@ impl VocalFrontEnd {
             .map(|i| 0.5 * (1.0 - (TAU * (i as f32) / (DSP_FRAME_SIZE as f32)).cos()))
             .collect();
         Self {
+            speech_mode,
+            cmndf: [1.; YIN_BUF_LEN / 2 + 2],
             sample_rate: sr,
             hop_size,
             silence_linear_rms,
@@ -208,6 +218,9 @@ impl VocalFrontEnd {
             self.smoothed_energy = 0.0;
             self.push_mod_sample(-11.5);
             return VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: false,
                 vocal_prob: 0.0,
@@ -217,7 +230,11 @@ impl VocalFrontEnd {
         }
 
         fft_in_place(&mut self.fft_mid);
-        fft_in_place(&mut self.fft_side);
+        // Preserve side power for near-mono music.
+        let skip_side = rms_side == 0. || (self.speech_mode && rms_side < 0.05 * rms_mid);
+        if !skip_side {
+            fft_in_place(&mut self.fft_side);
+        }
 
         let mono_bypass = rms_side < 0.05 * rms_mid;
         let bin_hz = (self.sample_rate as f32) / (DSP_FRAME_SIZE as f32);
@@ -235,7 +252,11 @@ impl VocalFrontEnd {
         for k in 1..=half_n {
             let freq = k as f32 * bin_hz;
             let (mr, mi) = self.fft_mid[k];
-            let (sr, si) = self.fft_side[k];
+            let (sr, si) = if skip_side {
+                (0., 0.)
+            } else {
+                self.fft_side[k]
+            };
             let m_pow = mr * mr + mi * mi;
             let s_pow = sr * sr + si * si;
             total_power += m_pow + s_pow;
@@ -245,7 +266,8 @@ impl VocalFrontEnd {
             let w_center = if mono_bypass {
                 1.0
             } else {
-                ((m_mag - 0.85 * s_mag) / (m_mag + 1e-6)).clamp(0.0, 1.0)
+                ((m_mag - (if self.speech_mode { 0.45 } else { 0.85 }) * s_mag) / (m_mag + 1e-6))
+                    .clamp(0.0, 1.0)
             };
 
             if (180.0..=3800.0).contains(&freq) {
@@ -303,7 +325,7 @@ impl VocalFrontEnd {
         let e_ratio = (raw_ratio * 2.2).clamp(0.0, 1.0);
 
         // 2. Pitch periodicity / harmonicity (YIN CMNDF over F0 in 85..900 Hz on 4x-decimated mid)
-        let harm = self.compute_vocal_harmonicity();
+        let (harm, f0_hz) = self.compute_vocal_pitch_and_harmonicity();
 
         // 3. Spectral tonality (1 - spectral flatness in 300..3400 Hz)
         let tonal = if core_bins > 0 && core_masked_power > 1e-6 {
@@ -355,6 +377,9 @@ impl VocalFrontEnd {
         };
 
         VocalFrame {
+            raw_vocal_prob: raw_prob,
+            vocal_rms,
+            f0_hz,
             media_t,
             is_audible_audio: true,
             vocal_prob: self.smoothed_prob,
@@ -367,10 +392,10 @@ impl VocalFrontEnd {
         }
     }
 
-    fn compute_vocal_harmonicity(&mut self) -> f32 {
+    fn compute_vocal_pitch_and_harmonicity(&mut self) -> (f32, Option<f32>) {
         let ds_sr = (self.sample_rate as f32) / (YIN_DECIM as f32);
         // Simple 1-pole HPF (~150 Hz) + LPF (~1800 Hz) on 4x-decimated mid signal
-        let hp_rc = 1.0 / (TAU * 150.0);
+        let hp_rc = 1.0 / (TAU * if self.speech_mode { 75. } else { 150. });
         let dt = 1.0 / ds_sr;
         let hp_alpha = hp_rc / (hp_rc + dt);
         let lp_rc = 1.0 / (TAU * 1800.0);
@@ -397,17 +422,18 @@ impl VocalFrontEnd {
         }
 
         if energy < 1e-6 {
-            return 0.0;
+            return (0., None);
         }
 
         let tau_min = (ds_sr / 900.0).floor().max(4.0) as usize;
         let tau_max = (ds_sr / 85.0).ceil().min((YIN_BUF_LEN / 2 - 2) as f32) as usize;
         if tau_max <= tau_min {
-            return 0.0;
+            return (0., None);
         }
         let win = YIN_BUF_LEN / 2;
 
         let mut running_sum = 0.0f32;
+        let mut best = tau_min;
         let mut min_cmndf = 1.0f32;
 
         for tau in 1..=tau_max {
@@ -422,13 +448,30 @@ impl VocalFrontEnd {
             } else {
                 1.0
             };
+            self.cmndf[tau] = cmndf;
             if tau >= tau_min && cmndf < min_cmndf {
+                best = tau;
                 min_cmndf = cmndf;
             }
         }
 
         // Typical singing pitch CMNDF dips below 0.15; unpitched drums/noise stay > 0.55
-        ((0.60 - min_cmndf) / 0.48).clamp(0.0, 1.0)
+        let harm = ((0.60 - min_cmndf) / 0.48).clamp(0.0, 1.0);
+        let y = &self.cmndf;
+        let t = (tau_min..tau_max)
+            .find(|&i| y[i] < 0.25 && y[i] <= y[i + 1])
+            .unwrap_or(best);
+        let offset = if t > tau_min && t < tau_max {
+            (0.5 * (y[t - 1] - y[t + 1]) / (y[t - 1] + y[t + 1] - 2. * y[t]).max(1e-9))
+                .clamp(-0.5, 0.5)
+        } else {
+            0.
+        };
+        let hz = ds_sr / (t as f32 + offset);
+        (
+            harm,
+            (min_cmndf < 0.35 && (85.0..=900.).contains(&hz)).then_some(hz),
+        )
     }
 
     fn push_mod_sample(&mut self, val: f32) {
@@ -730,9 +773,9 @@ impl LiveDspAligner {
 
         // Mode 1: Intro / Early Lock (+-30.0s)
         if self.started_near_beginning && !self.has_locked {
-            let ready_after_onset = self.first_vocal_media_t.is_some_and(|fv| {
-                (frame.media_t - fv) >= 10.0 && self.phrase_transitions >= 2
-            });
+            let ready_after_onset = self
+                .first_vocal_media_t
+                .is_some_and(|fv| (frame.media_t - fv) >= 10.0 && self.phrase_transitions >= 2);
             let ready_fallback = self.total_audible_sec >= 18.0 && self.total_vocal_sec >= 3.0;
             if (ready_after_onset || ready_fallback)
                 && (frame.media_t - self.last_eval_media_t) >= 1.0
@@ -1922,9 +1965,7 @@ impl SyllableWordLearner {
                 .collect();
             let pauses: Vec<bool> = words
                 .iter()
-                .map(|w| {
-                    w.ends_with([',', ';', ':', '.', '!', '?', '—', '–', '…', '，', '。'])
-                })
+                .map(|w| w.ends_with([',', ';', ':', '.', '!', '?', '—', '–', '…', '，', '。']))
                 .collect();
             // Blend syllable count with character length + punctuation pause bonus so short
             // English function words ("I", "a", "to") don't crowd multi-syllable content words,
@@ -2335,6 +2376,12 @@ mod tests {
             frames.len()
         );
         let tail_drums = &frames[frames.len() / 2..];
+        let mut tracker = crate::prosody::ProsodyTracker::new(false);
+        let peak = tail_drums
+            .iter()
+            .map(|&f| tracker.update(f).stress)
+            .fold(0f32, f32::max);
+        assert!(peak < 0.25, "unexpected drum stress {peak}");
         let mean_drum_vp: f32 =
             tail_drums.iter().map(|f| f.vocal_prob).sum::<f32>() / tail_drums.len() as f32;
         assert!(
@@ -2458,6 +2505,9 @@ mod tests {
             let lyric_t = media_t + true_offset;
             let vp = synth_vocal_prob_from_intervals(lyric_t, &intervals);
             let frame = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: true,
                 vocal_prob: vp,
@@ -2500,6 +2550,9 @@ mod tests {
             let media_t = 58.0 + step as f64 * 0.02; // 58..82s
             let vp = synth_vocal_prob_from_intervals(media_t + true_offset, &intervals);
             if let Some(upd) = aligner.push_frame(VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: true,
                 vocal_prob: vp,
@@ -2544,6 +2597,9 @@ mod tests {
             let media_t = step as f64 * 0.02;
             let vp = synth_vocal_prob_from_intervals(media_t + 0.10, &intervals);
             if let Some(upd) = aligner.push_frame(VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: true,
                 vocal_prob: vp,
@@ -2565,6 +2621,9 @@ mod tests {
             let media_t = 71.0 + step as f64 * 0.02;
             let vp = synth_vocal_prob_from_intervals(media_t, &intervals);
             if let Some(upd) = aligner.push_frame(VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: true,
                 vocal_prob: vp,
@@ -2596,6 +2655,9 @@ mod tests {
             let media_t = step as f64 * 0.02; // 0..42s
             let vp = synth_vocal_prob_from_intervals(media_t - 12.0, &intervals);
             if let Some(upd) = aligner.push_frame(VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t,
                 is_audible_audio: true,
                 vocal_prob: vp,
@@ -2622,6 +2684,9 @@ mod tests {
         for s in 0..500 {
             let t = s as f64 * 0.02;
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.80,
@@ -2635,6 +2700,9 @@ mod tests {
         for s in 500..1100 {
             let t = s as f64 * 0.02;
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.10,
@@ -2652,6 +2720,9 @@ mod tests {
         for s in 1100..1200 {
             let t = s as f64 * 0.02;
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.78,
@@ -2678,6 +2749,9 @@ mod tests {
         for s in 0..500 {
             let t = s as f64 * 0.02;
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: false,
                 vocal_prob: 0.0,
@@ -2693,6 +2767,9 @@ mod tests {
         for s in 500..750 {
             let t = s as f64 * 0.02;
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.05,
@@ -2707,6 +2784,9 @@ mod tests {
 
         let mute_ev = gate.update(
             VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: 15.02,
                 is_audible_audio: false,
                 vocal_prob: 0.0,
@@ -2728,6 +2808,9 @@ mod tests {
         for s in 0..2600 {
             let t = s as f64 * 0.02; // 0..52s continuous audible instrumental
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.05,
@@ -2754,6 +2837,9 @@ mod tests {
             let t = s as f64 * 0.02;
             pacer.update(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: true,
                     vocal_prob: 0.08,
@@ -2770,6 +2856,9 @@ mod tests {
             let t = s as f64 * 0.02;
             pacer.update(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: true,
                     vocal_prob: 0.78,
@@ -2788,6 +2877,9 @@ mod tests {
             let t = s as f64 * 0.02;
             let p = pacer.update(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: true,
                     vocal_prob: 0.10,
@@ -2811,6 +2903,9 @@ mod tests {
             let t = s as f64 * 0.02;
             pacer.update(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: false,
                     vocal_prob: 0.0,
@@ -2839,6 +2934,9 @@ mod tests {
         for s in 500..660 {
             let t = s as f64 * 0.02;
             let f = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.08,
@@ -2855,6 +2953,9 @@ mod tests {
         // Minor -40ms backward clock jitter from periodic sync_clock MUST NOT silently drop active_hold!
         let jitter_ev = gate.update(
             VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: 13.14,
                 is_audible_audio: true,
                 vocal_prob: 0.08,
@@ -2874,6 +2975,9 @@ mod tests {
         // Genuine +5.0s seek discontinuity MUST emit explicit Release { drop_anchor: None }!
         let seek_ev = gate.update(
             VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: 18.50,
                 is_audible_audio: true,
                 vocal_prob: 0.08,
@@ -3117,6 +3221,9 @@ mod tests {
                 })
                 .fold(0.01f32, f32::max);
             let frame = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.82,
@@ -3186,6 +3293,9 @@ mod tests {
             assert!(l1
                 .push_frame(
                     VocalFrame {
+                        raw_vocal_prob: 0.,
+                        vocal_rms: 0.,
+                        f0_hz: None,
                         media_t: t,
                         is_audible_audio: true,
                         vocal_prob: 0.15,
@@ -3205,6 +3315,9 @@ mod tests {
             assert!(l2
                 .push_frame(
                     VocalFrame {
+                        raw_vocal_prob: 0.,
+                        vocal_rms: 0.,
+                        f0_hz: None,
                         media_t: t,
                         is_audible_audio: true,
                         vocal_prob: 0.75,
@@ -3230,6 +3343,9 @@ mod tests {
             assert!(l3
                 .push_frame(
                     VocalFrame {
+                        raw_vocal_prob: 0.,
+                        vocal_rms: 0.,
+                        f0_hz: None,
                         media_t: t,
                         is_audible_audio: true,
                         vocal_prob: 0.82,
@@ -3255,6 +3371,9 @@ mod tests {
             assert!(l4
                 .push_frame(
                     VocalFrame {
+                        raw_vocal_prob: 0.,
+                        vocal_rms: 0.,
+                        f0_hz: None,
                         media_t: t,
                         is_audible_audio: audible,
                         vocal_prob: 0.82,
@@ -3390,6 +3509,9 @@ mod tests {
             };
             if let Some(upd) = learner.push_frame(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: true,
                     vocal_prob: vp,
@@ -3415,6 +3537,9 @@ mod tests {
             let t = 9.5 + step as f64 * 0.02;
             if let Some(upd) = learner.push_frame(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: true,
                     vocal_prob: 0.82,
@@ -3439,6 +3564,9 @@ mod tests {
             let t = 9.5 + step as f64 * 0.02;
             if let Some(upd) = learner2.push_frame(
                 VocalFrame {
+                    raw_vocal_prob: 0.,
+                    vocal_rms: 0.,
+                    f0_hz: None,
                     media_t: t,
                     is_audible_audio: true,
                     vocal_prob: 0.82,
@@ -3525,6 +3653,9 @@ mod tests {
                 })
                 .fold(0.01f32, f32::max);
             let frame = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.84,
@@ -3770,6 +3901,9 @@ mod tests {
                 })
                 .fold(0.01f32, f32::max);
             let frame = VocalFrame {
+                raw_vocal_prob: 0.,
+                vocal_rms: 0.,
+                f0_hz: None,
                 media_t: t,
                 is_audible_audio: true,
                 vocal_prob: 0.84,
@@ -3798,5 +3932,115 @@ mod tests {
             "Line 1 word[0] must stay anchored within 60ms of line_start, got {}ms",
             updates[1].timing.words[0].0
         );
+    }
+    #[test]
+    fn test_vocal_frontend_extracts_accurate_yin_f0_for_male_formants_and_rejects_noise() {
+        // 1. Harmonic-dominant deep male voices (100 Hz, 120 Hz where 2nd/3rd harmonics are stronger than F0!)
+        for &target_hz in &[100.0f32, 120.0f32] {
+            let mut fe = VocalFrontEnd::new_with_mode(48_000, true);
+            let mut frames = Vec::new();
+            let total = 16_800usize;
+            let mut pcm = vec![0.0f32; total * 2];
+            for i in 0..total {
+                let t = i as f32 / 48_000.0;
+                let s = 0.10 * (std::f32::consts::TAU * target_hz * t).sin()
+                    + 0.24 * (std::f32::consts::TAU * 2.0 * target_hz * t).sin()
+                    + 0.18 * (std::f32::consts::TAU * 3.0 * target_hz * t).sin();
+                pcm[i * 2] = s;
+                pcm[i * 2 + 1] = s;
+            }
+            fe.push_stereo_interleaved(&pcm, 0.35, &mut frames);
+            let last = frames.last().expect("frames produced");
+            let f0 = last.f0_hz.expect("male voiced tone must yield Some(f0_hz)");
+            let rel_err = (f0 - target_hz).abs() / target_hz;
+            assert!(
+                rel_err < 0.03,
+                "Expected male F0 near {target_hz} Hz (±3%, no octave-up!), got {f0:.2} Hz"
+            );
+            assert!(last.vocal_rms > 0.01);
+            assert!(last.raw_vocal_prob > 0.40);
+        }
+
+        // 2. Female speech (220 Hz) & singing (440 Hz)
+        for &target_hz in &[220.0f32, 440.0f32] {
+            let mut fe = VocalFrontEnd::new_with_mode(48_000, true);
+            let mut frames = Vec::new();
+            let total = 14_400usize;
+            let mut pcm = vec![0.0f32; total * 2];
+            for i in 0..total {
+                let t = i as f32 / 48_000.0;
+                let s = 0.24 * (std::f32::consts::TAU * target_hz * t).sin()
+                    + 0.14 * (std::f32::consts::TAU * 2.0 * target_hz * t).sin();
+                pcm[i * 2] = s;
+                pcm[i * 2 + 1] = s;
+            }
+            fe.push_stereo_interleaved(&pcm, 0.30, &mut frames);
+            let f0 = frames.last().and_then(|f| f.f0_hz).expect("voiced F0");
+            assert!(
+                (f0 - target_hz).abs() / target_hz < 0.03,
+                "target={target_hz}, got={f0}"
+            );
+        }
+
+        // 3. Unpitched broadband noise -> f0_hz == None
+        let mut fe_noise = VocalFrontEnd::new_with_mode(48_000, true);
+        let mut frames = Vec::new();
+        let mut rng = 0x1234_5678u32;
+        let total = 9_600usize;
+        let mut pcm = vec![0.0f32; total * 2];
+        for i in 0..total {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let n = ((rng as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.25;
+            pcm[i * 2] = n;
+            pcm[i * 2 + 1] = n;
+        }
+        fe_noise.push_stereo_interleaved(&pcm, 0.20, &mut frames);
+        assert!(frames.last().and_then(|f| f.f0_hz).is_none());
+    }
+
+    #[test]
+    fn near_mono_music_retains_side_power() {
+        for ratio in [0., 0.01, 0.049, 0.051] {
+            let mut fe = VocalFrontEnd::new(48000);
+            let samples: Vec<_> = (0..9600)
+                .flat_map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 48000.;
+                    let mid = 0.25 * ((540. * a).sin() + (180. * a).sin());
+                    let side = ratio * mid;
+                    [mid + side, mid - side]
+                })
+                .collect();
+            let mut frames = vec![];
+            fe.push_stereo_interleaved(&samples, 0.2, &mut frames);
+            let power = |x: &[(f32, f32)]| x.iter().map(|(a, b)| a * a + b * b).sum::<f32>();
+            assert!((power(&fe.fft_side) / power(&fe.fft_mid) - ratio * ratio).abs() < 1e-6);
+        }
+    }
+    #[test]
+    fn test_vocal_frontend_speech_mode_preserves_offcenter_speaker() {
+        let mut fe_music = VocalFrontEnd::new_with_mode(48_000, false);
+        let mut fe_speech = VocalFrontEnd::new_with_mode(48_000, true);
+        let total = 14_400usize;
+        let mut pcm = vec![0.0f32; total * 2];
+        for i in 0..total {
+            let t = i as f32 / 48_000.0;
+            let env = 0.65 + 0.35 * (std::f32::consts::TAU * 4.5 * t).sin();
+            let voice = env
+                * (0.24 * (std::f32::consts::TAU * 180.0 * t).sin()
+                    + 0.16 * (std::f32::consts::TAU * 540.0 * t).sin()
+                    + 0.10 * (std::f32::consts::TAU * 1260.0 * t).sin());
+            pcm[i * 2] = voice;
+            pcm[i * 2 + 1] = voice * 0.28;
+        }
+        let mut f_m = Vec::new();
+        let mut f_s = Vec::new();
+        fe_music.push_stereo_interleaved(&pcm, 0.30, &mut f_m);
+        fe_speech.push_stereo_interleaved(&pcm, 0.30, &mut f_s);
+        let speech_last = f_s.last().unwrap();
+        let music_last = f_m.last().unwrap();
+        assert!(speech_last.vocal_rms > music_last.vocal_rms * 1.25);
+        assert!(speech_last.vocal_prob > 0.50);
     }
 }

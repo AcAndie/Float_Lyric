@@ -146,6 +146,7 @@ impl TrackSessionState {
 pub struct DspSessionState {
     pub capture_state: AudioCaptureState,
     pub track_gen: u64,
+    pub active_session_mode: Option<crate::audio_capture::DspSessionMode>,
     pub active_session_key: String,
     pub cc_grace_started_at: Option<Instant>,
     pub grace_timer_armed: bool,
@@ -173,6 +174,7 @@ impl DspSessionState {
             capture_state: AudioCaptureState::Idle,
             track_gen: 0,
             active_session_key: String::new(),
+            active_session_mode: None,
             cc_grace_started_at: None,
             grace_timer_armed: false,
             session_time_map: None,
@@ -203,6 +205,7 @@ impl DspSessionState {
         self.visual_offset_bias_sec = 0.0;
         self.last_lock_kind = None;
         self.active_session_key.clear();
+        self.active_session_mode = None;
         self.cc_grace_started_at = None;
     }
 

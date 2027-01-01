@@ -10,6 +10,7 @@ mod logger;
 mod lrc;
 mod lyrics;
 mod menu;
+mod prosody;
 mod providers;
 mod renderer;
 mod smtc;
@@ -29,11 +30,11 @@ use state::{
     AppState, DspSessionState, LyricsReadyMsg, OverlayUiState, SourceArbitrationState,
     TrackSessionState, UpdateCheckState,
 };
-use updater::UpdateEvent;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
+use updater::UpdateEvent;
 use window::{
     add_tray_icon, apply_display_affinity, clamp_to_visible_monitor, compute_corner_pos,
     execute_window_actions, wnd_proc, VsyncPacer, WakeSender, APP_STATE, HK_OFFSET_MINUS,
@@ -264,8 +265,7 @@ fn main() -> windows::core::Result<()> {
         let update_tx = WakeSender::new(update_raw_tx, hwnd);
         let dsp_tx = WakeSender::new(dsp_raw_tx, hwnd);
 
-        let (audio_ctrl, shared_vocal_energy) =
-            audio_capture::AudioCaptureController::spawn(dsp_tx);
+        let (audio_ctrl, shared_prosody) = audio_capture::AudioCaptureController::spawn(dsp_tx);
 
         let active_caption_video = Arc::new(Mutex::new(String::new()));
         let preferred_cc_lang = Arc::new(Mutex::new((String::new(), String::new())));
@@ -318,7 +318,7 @@ fn main() -> windows::core::Result<()> {
             smtc_rx,
             audio_ctrl,
             dsp_rx,
-            shared_vocal_energy,
+            shared_prosody,
             ext_rx,
             control_rx,
             diag_rx,

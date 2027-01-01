@@ -10,8 +10,7 @@ use crate::align::{
     PreparedCcIndex,
 };
 use crate::audio_capture::{
-    load_vocal_energy, AudioCaptureController, AudioCaptureState, DspSessionMode, DspSyncEvent,
-    DspTrackSession,
+    AudioCaptureController, AudioCaptureState, DspSessionMode, DspSyncEvent, DspTrackSession,
 };
 use crate::bridge_http::{
     AppRemoteState, BridgeControlRequest, CandidateChoiceInfo, DiagnosticsResponse,
@@ -60,7 +59,7 @@ use crate::window::{
 };
 use std::collections::HashMap;
 use std::fs;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -499,7 +498,7 @@ pub struct AppState {
     pub smtc_rx: UnboundedReceiver<SmtcSnapshot>,
     pub audio_ctrl: AudioCaptureController,
     pub dsp_rx: UnboundedReceiver<DspSyncEvent>,
-    pub shared_vocal_energy: Arc<AtomicU32>,
+    pub shared_prosody: Arc<AtomicU64>,
     pub ext_rx: UnboundedReceiver<ExtensionMediaPacket>,
     pub control_rx: UnboundedReceiver<BridgeControlRequest>,
     pub diag_rx: UnboundedReceiver<tokio::sync::oneshot::Sender<DiagnosticsResponse>>,
@@ -684,6 +683,7 @@ impl AppState {
                     && !self.dsp.active_session_key.is_empty()
                 {
                     self.dsp.pause_hold_sec = None;
+                    self.renderer.reset_prosody();
                     self.audio_ctrl.sync_clock(
                         self.dsp.track_gen,
                         self.clock.current_time(),
@@ -902,6 +902,7 @@ impl AppState {
             .map(|t| now.saturating_duration_since(t).as_millis() as u64)
             .unwrap_or(0);
         let input = DspRunInput {
+            prosody_enabled: self.cfg.prosody_enabled,
             auto_sync_with_audio: self.cfg.auto_sync_with_audio,
             auto_sync_with_cc: self.cfg.auto_sync_with_cc,
             is_playing: self.clock.is_playing,
@@ -931,6 +932,18 @@ impl AppState {
         let is_word_learn_only = self.track.current_time_map.effective_auto_sync_source()
             == AutoSyncSource::YoutubeCc
             && !self.dsp.active_session_key.is_empty();
+        if matches!(
+            self.dsp.active_session_mode,
+            Some(DspSessionMode::ProsodyOnly { .. })
+        ) {
+            if let Some(badge) = prosody_badge(
+                &self.track.sync_status_badge,
+                self.dsp.word_cache_complete && self.dsp.applied_word_timings,
+            ) {
+                self.track.sync_status_badge = badge.into();
+            }
+            return;
+        }
         if let Some(next_badge) = compute_dsp_status_badge(
             &self.track.sync_status_badge,
             self.cfg.auto_sync_with_audio,
@@ -981,6 +994,7 @@ impl AppState {
                     self.audio_ctrl.stop_capture();
                     self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.active_session_key.clear();
+                    self.dsp.active_session_mode = None;
                     self.dsp.pause_hold_sec = None;
                     self.dsp.plain_pos = None;
                     self.update_dsp_status_badge();
@@ -1004,6 +1018,7 @@ impl AppState {
                     self.audio_ctrl.stop_capture();
                     self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.active_session_key.clear();
+                    self.dsp.active_session_mode = None;
                 }
                 if !self.dsp.grace_timer_armed {
                     self.dsp.grace_timer_armed = true;
@@ -1018,7 +1033,17 @@ impl AppState {
                     self.dsp.grace_timer_armed = false;
                     actions.push(WindowAction::SetDspGraceTimer(false));
                 }
-                let session_key = if mode == DspSessionMode::WordLearnOnly {
+                self.dsp.active_session_mode = Some(mode);
+                let session_key = if let DspSessionMode::ProsodyOnly { is_speech } = mode {
+                    format!(
+                        "prosody|{}|{}|{}|{}|{}",
+                        self.track.sig,
+                        self.source.last_ext_video_id,
+                        is_speech,
+                        self.source.ext_driving,
+                        self.source.current_smtc_app_id
+                    )
+                } else if mode == DspSessionMode::WordLearnOnly {
                     format!(
                         "{}|{}|{}|{:?}|{:?}|{}|{}|{:.3}|{}|{}",
                         self.track.sig,
@@ -1050,6 +1075,8 @@ impl AppState {
                     );
                     self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
                     self.dsp.active_session_key = session_key;
+                    self.renderer.reset_prosody();
+                    self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.pause_hold_sec = None;
                     self.dsp.plain_pos = None;
                     self.dsp.last_clock_sync = now;
@@ -1085,7 +1112,11 @@ impl AppState {
                         start_in_mid_mode,
                         media_anchor_sec: self.clock.current_time(),
                         playback_rate: self.clock.playback_rate(),
-                        lines: self.track.lines.clone(),
+                        lines: if matches!(mode, DspSessionMode::ProsodyOnly { .. }) {
+                            vec![]
+                        } else {
+                            self.track.lines.clone()
+                        },
                         words_per_line,
                         learned_confidences,
                     };
@@ -1161,7 +1192,9 @@ impl AppState {
             AudioCaptureState::StandbyUnsupportedOs => "StandbyUnsupportedOs".to_string(),
         };
         format!(
-            "enabled={} | state={} | source={:?} | lock={:?} | words={}/{} | cache_complete={}",
+            "prosody={} mode={:?} enabled={} | state={} | source={:?} | lock={:?} | words={}/{} | cache_complete={}",
+            self.cfg.prosody_enabled,
+            self.dsp.active_session_mode,
             self.cfg.auto_sync_with_audio,
             state_str,
             self.track.current_time_map.effective_auto_sync_source(),
@@ -2228,13 +2261,15 @@ impl AppState {
 
         let effective_time = self.effective_lyric_time();
 
-        let live_vocal_energy = if self.cfg.fx_enabled
+        let prosody_active = self.cfg.prosody_enabled
+            && self.cfg.auto_sync_with_audio
             && self.clock.is_playing
-            && matches!(self.dsp.capture_state, AudioCaptureState::Listening { .. })
-        {
-            load_vocal_energy(&self.shared_vocal_energy)
+            && self.dsp.active_session_mode.is_some()
+            && matches!(self.dsp.capture_state, AudioCaptureState::Listening { .. });
+        let prosody = if prosody_active {
+            crate::prosody::load_prosody(&self.shared_prosody)
         } else {
-            0.0
+            Default::default()
         };
 
         let snap = RenderSnapshot {
@@ -2254,7 +2289,8 @@ impl AppState {
             paused_fade_target,
             hover_dim_alpha: self.ui.hover_dim_alpha,
             hover_dim_target,
-            vocal_energy: live_vocal_energy,
+            prosody,
+            prosody_active,
             cfg: &self.cfg,
         };
 
@@ -2329,7 +2365,6 @@ impl AppState {
             Vec::new()
         }
     }
-
 }
 
 const DSP_CC_GRACE_MS: u64 = 2_500;
@@ -2545,9 +2580,7 @@ pub(crate) fn compute_dsp_status_badge(
         return Some("🎧 DSP: đang lắng nghe...".to_string());
     }
     match capture_state {
-        AudioCaptureState::StandbyNoTarget => {
-            Some("🎧 DSP: chờ tách tiến trình phát".to_string())
-        }
+        AudioCaptureState::StandbyNoTarget => Some("🎧 DSP: chờ tách tiến trình phát".to_string()),
         AudioCaptureState::StandbyUnsupportedOs | AudioCaptureState::Idle => {
             if auto_sync_with_audio
                 && applied_word_timings
@@ -2567,6 +2600,7 @@ pub(crate) fn compute_dsp_status_badge(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DspRunInput<'a> {
     pub auto_sync_with_audio: bool,
+    pub prosody_enabled: bool,
     pub auto_sync_with_cc: bool,
     pub is_playing: bool,
     pub playback_stopped: bool,
@@ -2599,6 +2633,23 @@ pub(crate) enum DspRunDecision {
     Stop,
 }
 
+fn prosody_badge(current: &str, cached: bool) -> Option<&'static str> {
+    if cached {
+        Some("🎧 DSP: từng từ (cache)")
+    } else if current.starts_with("🎧 DSP:") {
+        Some("")
+    } else {
+        None
+    }
+}
+#[test]
+fn prosody_badge_keeps_existing_sync_source() {
+    for text in ["", "🎯 Tự căn YT CC", "✓ Đồng thuận", "Lời thuần"] {
+        assert_eq!(prosody_badge(text, false), None)
+    }
+    assert_eq!(prosody_badge("🎧 DSP: listening", false), Some(""));
+    assert_eq!(prosody_badge("", true), Some("🎧 DSP: từng từ (cache)"));
+}
 pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecision {
     if !inp.auto_sync_with_audio
         || !inp.is_playing
@@ -2606,14 +2657,27 @@ pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecisi
         || !inp.visible
         || inp.fullscreen_hidden
         || inp.showcase_active
-        || inp.is_live_wall_mode
+        || (!inp.has_lines && !inp.is_live_wall_mode)
+    {
+        return DspRunDecision::Stop;
+    }
+    let fallback = if inp.prosody_enabled {
+        DspRunDecision::Run {
+            mode: DspSessionMode::ProsodyOnly {
+                is_speech: inp.ext_has_captions || inp.is_live_wall_mode,
+            },
+            start_in_mid_mode: false,
+        }
+    } else {
+        DspRunDecision::Stop
+    };
+    if inp.is_live_wall_mode
         || !inp.has_online_lyrics
         || inp.ext_has_captions
-        || !inp.has_lines
         || inp.has_manual_override
         || inp.user_customized_map
     {
-        return DspRunDecision::Stop;
+        return fallback;
     }
 
     // YouTube CC startup grace window (2.5s): avoid WASAPI churn and let YT CC settle first
@@ -2633,7 +2697,7 @@ pub(crate) fn evaluate_audio_dsp_decision(inp: &DspRunInput<'_>) -> DspRunDecisi
                 start_in_mid_mode: true,
             }
         } else {
-            DspRunDecision::Stop
+            fallback
         };
     }
 
@@ -3068,6 +3132,7 @@ mod tests {
     #[test]
     fn test_should_run_audio_dsp_stops_when_paused_hidden_fullscreen_or_manual() {
         let base = DspRunInput {
+            prosody_enabled: false,
             auto_sync_with_audio: true,
             auto_sync_with_cc: true,
             is_playing: true,
@@ -3090,6 +3155,86 @@ mod tests {
             grace_elapsed_ms: 0,
             media_pos_sec: 1.0,
         };
+        let live = DspRunInput {
+            prosody_enabled: true,
+            is_live_wall_mode: true,
+            has_lines: false,
+            ..base
+        };
+        assert!(matches!(
+            evaluate_audio_dsp_decision(&live),
+            DspRunDecision::Run {
+                mode: DspSessionMode::ProsodyOnly { is_speech: true },
+                ..
+            }
+        ));
+        for muted in [
+            DspRunInput {
+                auto_sync_with_audio: false,
+                ..live
+            },
+            DspRunInput {
+                visible: false,
+                ..live
+            },
+            DspRunInput {
+                is_playing: false,
+                ..live
+            },
+            DspRunInput {
+                fullscreen_hidden: true,
+                ..live
+            },
+            DspRunInput {
+                prosody_enabled: false,
+                ..live
+            },
+        ] {
+            assert_eq!(evaluate_audio_dsp_decision(&muted), DspRunDecision::Stop)
+        }
+        for (input, speech) in [
+            (
+                DspRunInput {
+                    ext_has_captions: true,
+                    ..base
+                },
+                true,
+            ),
+            (
+                DspRunInput {
+                    has_manual_override: true,
+                    ..base
+                },
+                false,
+            ),
+            (
+                DspRunInput {
+                    user_customized_map: true,
+                    ..base
+                },
+                false,
+            ),
+            (
+                DspRunInput {
+                    auto_sync_source: AutoSyncSource::YoutubeCc,
+                    word_cache_complete: true,
+                    ..base
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(
+                evaluate_audio_dsp_decision(&DspRunInput {
+                    prosody_enabled: true,
+                    ..input
+                }),
+                DspRunDecision::Run {
+                    mode: DspSessionMode::ProsodyOnly { is_speech: speech },
+                    start_in_mid_mode: false
+                }
+            )
+        }
+
         assert_eq!(
             evaluate_audio_dsp_decision(&base),
             DspRunDecision::Run {
@@ -3135,6 +3280,7 @@ mod tests {
     #[test]
     fn test_should_run_audio_dsp_yields_to_yt_cc_and_defers_during_2500ms_grace() {
         let yt_pending = DspRunInput {
+            prosody_enabled: false,
             auto_sync_with_audio: true,
             auto_sync_with_cc: true,
             is_playing: true,
@@ -3323,6 +3469,7 @@ mod tests {
     #[test]
     fn test_should_run_audio_dsp_runs_word_learn_only_under_yt_cc_until_cache_complete() {
         let base = DspRunInput {
+            prosody_enabled: false,
             auto_sync_with_audio: true,
             auto_sync_with_cc: true,
             is_playing: true,
