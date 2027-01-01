@@ -73,6 +73,15 @@
 
   <!-- ==================== SCROLLABLE VIEWPORT ==================== -->
   <main class="content-scroll">
+    <div class="feedback-quick" aria-label="Góp ý thử nghiệm">
+      <button id="btnCaptureFeedback" type="button" class="btn btn-sm btn-primary" title="Chụp mốc đang phát ngay bây giờ">
+        <svg class="ic ic-sm"><use href="#ic-bug" /></svg><span>Ghi nhận góp ý</span>
+      </button>
+      <button id="btnFeedbackHistory" type="button" class="btn btn-sm" title="Mở các nhận xét đã lưu">
+        <svg class="ic ic-sm"><use href="#ic-folder" /></svg><span>Đã lưu</span>
+      </button>
+    </div>
+    <div id="captureFeedbackStatus" class="feedback-quick-status hidden" role="status" aria-live="polite"></div>
     <!-- Lightweight GitHub Release Update Banner -->
     <div id="updateBanner" class="update-banner hidden">
       <div class="update-banner-head">
@@ -530,7 +539,7 @@
       <div class="card">
         <div class="card-head" style="margin-bottom:8px;">
           <span class="card-title">Cập nhật &amp; Góp ý</span>
-          <span id="appVersionMeta" class="badge badge-muted">v0.5.0</span>
+          <span id="appVersionMeta" class="badge badge-muted">Đang kiểm tra phiên bản</span>
         </div>
         <div class="toggle-list" style="margin-bottom:8px;">
           <label class="toggle-row">
@@ -543,9 +552,9 @@
             <svg class="ic ic-sm"><use href="#ic-refresh" /></svg>
             <span id="btnCheckUpdateLabel">Kiểm tra cập nhật</span>
           </button>
-          <button id="btnCopyFeedback" class="btn btn-sm" title="Tự gom thông tin bài đang phát + trạng thái đồng bộ + log lỗi gần nhất để dán gửi góp ý">
+          <button id="btnCopyFeedback" class="btn btn-sm" title="Copy chẩn đoán nâng cao kèm log gần nhất; kiểm tra nội dung trước khi chia sẻ">
             <svg class="ic ic-sm"><use href="#ic-bug" /></svg>
-            <span>Copy báo lỗi</span>
+            <span>Copy chẩn đoán (log)</span>
           </button>
         </div>
         <div id="updateInlineMsg" class="ok-msg" role="status" aria-live="polite"></div>
@@ -560,6 +569,7 @@
     </section>
   </main>
 
+  <script src="feedback-core.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

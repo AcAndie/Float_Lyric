@@ -11,7 +11,7 @@ use crate::providers::metadata::{
 };
 use crate::providers::resolver;
 use crate::providers::{
-    is_version_mismatch, kugou, netease, qqmusic, track_cache_key, track_offset_key,
+    conflicts_named_remix, is_version_mismatch, kugou, netease, qqmusic, track_cache_key, track_offset_key,
     ProviderConfig, VersionKind,
 };
 use serde::{Deserialize, Serialize};
@@ -400,6 +400,28 @@ enum ProviderOutcome {
     Netease(bool, Option<MatchedLyrics>),
     QqMusic(bool, Option<MatchedLyrics>),
     Kugou(bool, Option<MatchedLyrics>),
+}
+
+impl ProviderOutcome {
+    /// Count/score diagnostics only: no query text, lyrics, or network credentials.
+    fn log_summary(&self) {
+        let (provider, ok, candidate) = match self {
+            Self::Amll(ok, c) => ("AMLL", ok, c),
+            Self::LrclibExact(ok, c) => ("LRCLIB exact", ok, c),
+            Self::Netease(ok, c) => ("NetEase", ok, c),
+            Self::QqMusic(ok, c) => ("QQ Music", ok, c),
+            Self::Kugou(ok, c) => ("Kugou", ok, c),
+            Self::LrclibSearch(ok, items) => {
+                crate::logger::log_info(&format!("Lookup LRCLIB search network_ok={ok} items={}", items.len()));
+                return;
+            }
+        };
+        let summary = candidate.as_ref().map_or_else(|| "none".to_string(), |c| {
+            format!("score={:.0} title={:.0}% artist={:.0}% reference={} plain={}",
+                c.match_score, c.title_sim * 100., c.artist_sim * 100., c.is_reference_fallback, c.is_plain)
+        });
+        crate::logger::log_info(&format!("Lookup {provider} network_ok={ok} candidate={summary}"));
+    }
 }
 
 fn duration_within(matched_dur: Option<f64>, target_dur: Option<f64>, max_delta: f64) -> bool {
@@ -830,6 +852,7 @@ impl LyricsFetcher {
         }
 
         let mut any_network_ok = false;
+        let mut all_network_ok = true;
         let mut set: JoinSet<ProviderOutcome> = JoinSet::new();
 
         // Tier 2: Spawn ALL enabled providers into a single Progressive JoinSet
@@ -1001,6 +1024,10 @@ impl LyricsFetcher {
             let Some(cand) = incoming else {
                 return;
             };
+            if conflicts_named_remix(&cand.matched_title, resolved.requested_remix.as_deref()) {
+                crate::logger::log_info("Provider candidate rejected: named remix conflict");
+                return;
+            }
             let replace = match slot {
                 None => true,
                 Some(cur) => {
@@ -1047,33 +1074,40 @@ impl LyricsFetcher {
             let next_res = tokio::time::timeout_at(effective_deadline, set.join_next()).await;
             let outcome = match next_res {
                 Ok(Some(Ok(out))) => out,
-                Ok(Some(Err(_))) => continue,
+                Ok(Some(Err(_))) => { all_network_ok = false; continue; },
                 Ok(None) | Err(_) => break,
             };
+            outcome.log_summary();
 
             match outcome {
                 ProviderOutcome::Amll(ok, res) => {
                     any_network_ok |= ok;
+                    all_network_ok &= ok;
                     keep_better(&mut amll_res, res);
                 }
                 ProviderOutcome::LrclibExact(ok, res) => {
                     any_network_ok |= ok;
+                    all_network_ok &= ok;
                     keep_better(&mut ex_res, res);
                 }
                 ProviderOutcome::LrclibSearch(ok, items) => {
                     any_network_ok |= ok;
-                    all_lrclib_candidates.extend(items);
+                    all_network_ok &= ok;
+                    all_lrclib_candidates.extend(items.into_iter().filter(|it| !conflicts_named_remix(&format!("{} {}", it.track_name, it.album_name), resolved.requested_remix.as_deref())));
                 }
                 ProviderOutcome::Netease(ok, res) => {
                     any_network_ok |= ok;
+                    all_network_ok &= ok;
                     keep_better(&mut ne_res, res);
                 }
                 ProviderOutcome::QqMusic(ok, res) => {
                     any_network_ok |= ok;
+                    all_network_ok &= ok;
                     keep_better(&mut qq_res, res);
                 }
                 ProviderOutcome::Kugou(ok, res) => {
                     any_network_ok |= ok;
+                    all_network_ok &= ok;
                     keep_better(&mut kg_res, res);
                 }
             }
@@ -1132,6 +1166,10 @@ impl LyricsFetcher {
                     );
                 }
             }
+        }
+        if !set.is_empty() {
+            all_network_ok = false;
+            crate::logger::log_info(&format!("Lookup primary race stopped with {} unfinished jobs", set.len()));
         }
         set.abort_all();
 
@@ -1234,20 +1272,27 @@ impl LyricsFetcher {
             }
             let t3_deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
             while !t3_set.is_empty() {
-                match tokio::time::timeout_at(t3_deadline, t3_set.join_next()).await {
+                let reply = tokio::time::timeout_at(t3_deadline, t3_set.join_next()).await;
+                if let Ok(Some(Ok(outcome))) = &reply {
+                    outcome.log_summary();
+                }
+                match reply {
                     Ok(Some(Ok(ProviderOutcome::Netease(ok, res)))) => {
                         any_network_ok |= ok;
+                        all_network_ok &= ok;
                         keep_better(&mut ne_res, res);
                     }
                     Ok(Some(Ok(ProviderOutcome::QqMusic(ok, res)))) => {
                         any_network_ok |= ok;
+                        all_network_ok &= ok;
                         keep_better(&mut qq_res, res);
                     }
                     Ok(Some(Ok(ProviderOutcome::Kugou(ok, res)))) => {
                         any_network_ok |= ok;
+                        all_network_ok &= ok;
                         keep_better(&mut kg_res, res);
                     }
-                    Ok(Some(Ok(_))) | Ok(Some(Err(_))) => continue,
+                    Ok(Some(Ok(_))) | Ok(Some(Err(_))) => { all_network_ok = false; continue; },
                     Ok(None) | Err(_) => break,
                 }
                 if ne_res
@@ -1262,6 +1307,10 @@ impl LyricsFetcher {
                 {
                     break;
                 }
+            }
+            if !t3_set.is_empty() {
+                all_network_ok = false;
+                crate::logger::log_info(&format!("Lookup fallback race stopped with {} unfinished jobs", t3_set.len()));
             }
             t3_set.abort_all();
 
@@ -1379,7 +1428,8 @@ impl LyricsFetcher {
         }
 
         RaceResult {
-            any_network_ok,
+            // A partial or failed race is not a definitive miss worth caching.
+            any_network_ok: any_network_ok && all_network_ok,
             winner: None,
             candidates: Vec::new(),
             timing_hint: None,
@@ -1434,6 +1484,7 @@ impl LyricsFetcher {
                 .unwrap_or(CacheLookup::Miss);
             match cached_res {
                 CacheLookup::Hit(cached_box, cached_cands) => {
+                    crate::logger::log_info("Lookup positive cache hit");
                     let cached = *cached_box;
                     let target_dur = resolve_target_duration(ctx.duration, None);
                     let timing_hint =
@@ -1462,6 +1513,7 @@ impl LyricsFetcher {
                     };
                 }
                 CacheLookup::NegativeHit => {
+                    crate::logger::log_info("Lookup negative cache hit");
                     let local = resolver::resolve_local(&ctx);
                     return MatchOutcome {
                         resolved_title: local.canonical_title,
@@ -1479,12 +1531,14 @@ impl LyricsFetcher {
         }
 
         let client = self.http_client();
+        crate::logger::log_info(&format!("Lookup start provider_mask={:05b} bypass_cache={bypass_cache}", pcfg.bitmask()));
         let resolved = resolver::resolve_local_and_catalog(&client, &ctx, bypass_cache).await;
         let race = self
             .run_provider_race(&client, &resolved, ctx.duration, pcfg)
             .await;
 
         if let Some(m) = race.winner {
+            crate::logger::log_info(&format!("Lookup selected provider={} score={:.0} candidates={}", m.provider, m.match_score, race.candidates.len()));
             let annotated = annotate_resolved(m, &resolved);
             let annotated_cands: Vec<MatchedLyrics> = race
                 .candidates
@@ -1510,6 +1564,7 @@ impl LyricsFetcher {
             };
         }
 
+        crate::logger::log_info(&format!("Lookup no accepted candidate complete_miss={}", race.any_network_ok));
         if race.any_network_ok {
             let ck_neg = cache_key.clone();
             let _ = tokio::task::spawn_blocking(move || {

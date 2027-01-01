@@ -335,90 +335,53 @@ pub fn apply_line_relative_word_timings(
         return false;
     }
 
-    let min_start = if start_idx > 0 {
-        let prev_s = bubbles[start_idx - 1].start_time;
-        if !prev_s.is_finite() {
-            return false;
-        }
-        Some(prev_s + 0.045)
-    } else {
-        None
-    };
-    let next_neighbor_start = if end_idx < bubbles.len() {
-        let next_s = bubbles[end_idx].start_time;
-        if !next_s.is_finite() {
-            return false;
-        }
-        Some(next_s)
-    } else {
-        None
-    };
-
-    if let (Some(lo), Some(next_s)) = (min_start, next_neighbor_start) {
-        if lo + 0.045 * ((count - 1) as f64) + 0.045 > next_s {
-            return false;
-        }
+    // Validate the whole candidate before touching any bubble. Neighbor timing belongs to
+    // its own source line; never shorten it just to accommodate a learned schedule.
+    if line.end_time <= line.start_time
+        || bubbles[start_idx..end_idx].iter().any(|b| b.line_index != line_idx)
+    {
+        return false;
     }
+    let lower = if start_idx > 0 {
+        let prev = &bubbles[start_idx - 1];
+        if !prev.start_time.is_finite() || !prev.end_time.is_finite() {
+            return false;
+        }
+        line.start_time.max(prev.end_time).max(prev.start_time + 0.045)
+    } else {
+        line.start_time
+    };
+    let upper = if end_idx < bubbles.len() {
+        let next = &bubbles[end_idx];
+        if !next.start_time.is_finite() {
+            return false;
+        }
+        line.end_time.min(next.start_time)
+    } else {
+        line.end_time
+    };
 
     let mut cands: Vec<(f64, f64)> = Vec::with_capacity(count);
     for (i, &(rel_s_ms, rel_e_ms)) in rel_words.iter().enumerate() {
-        if rel_e_ms < rel_s_ms {
+        if rel_e_ms <= rel_s_ms
+            || (i > 0 && (rel_s_ms < rel_words[i - 1].0.saturating_add(45)
+                || rel_s_ms < rel_words[i - 1].1))
+        {
             return false;
         }
-        if i > 0 && rel_s_ms < rel_words[i - 1].0.saturating_add(45) {
+        let s = line.start_time + f64::from(rel_s_ms) * 0.001;
+        let raw_e = line.start_time + f64::from(rel_e_ms) * 0.001;
+        // Relative cache timestamps round to milliseconds; allow only rounding error
+        // at the right bound, never an actual overrun.
+        let e = raw_e.min(upper);
+        if !s.is_finite() || !raw_e.is_finite()
+            || s + 1e-9 < lower || raw_e > upper + 0.000501
+            || e - s < 0.045 - 0.000501
+        {
             return false;
         }
-        let raw_s = line.start_time + (rel_s_ms as f64) * 0.001;
-        let raw_e = line.start_time + (rel_e_ms as f64) * 0.001;
-        if !raw_s.is_finite() || !raw_e.is_finite() {
-            return false;
-        }
-        let mut s = raw_s;
-        if i == 0 {
-            if let Some(lo) = min_start {
-                if s < lo {
-                    s = lo;
-                }
-            }
-        } else {
-            let floor_s = cands[i - 1].0 + 0.045;
-            if s < floor_s {
-                s = floor_s;
-            }
-        }
-        if let Some(next_s) = next_neighbor_start {
-            let rem_after = (count - 1 - i) as f64;
-            if s + 0.045 * (rem_after + 1.0) > next_s {
-                return false;
-            }
-        }
-        cands.push((s, raw_e));
+        cands.push((s.max(lower), e));
     }
-
-    for i in 0..count {
-        let s = cands[i].0;
-        let mut e = cands[i].1.max(s + 0.06);
-        let limit = if i + 1 < count {
-            Some(cands[i + 1].0)
-        } else {
-            next_neighbor_start
-        };
-        if let Some(next_s) = limit {
-            if e > next_s {
-                e = next_s.max(s + 0.045);
-            }
-        }
-        cands[i].1 = e;
-    }
-
-    if start_idx > 0 {
-        let first_s = cands[0].0;
-        if bubbles[start_idx - 1].end_time > first_s {
-            bubbles[start_idx - 1].end_time =
-                first_s.max(bubbles[start_idx - 1].start_time + 0.045);
-        }
-    }
-
     let avg_dur = cands
         .iter()
         .map(|&(s, e)| (e - s).max(0.08))
@@ -797,6 +760,13 @@ fn parse_enhanced_line_words(
     result
 }
 
+/// Vietnamese whitespace tokens are usually syllables. Retain a weak length prior
+/// and existing punctuation space; do not classify unmarked or mixed-script text.
+pub(crate) fn vietnamese_duration_weight(word: &str, pause_bonus: f64) -> f64 {
+    let char_weight = (word.chars().filter(|c| c.is_alphanumeric()).count() as f64 * 0.85 + 1.5).max(2.2);
+    0.85 * 3.4 + 0.15 * char_weight + pause_bonus
+}
+
 /// Parses LRC and Enhanced LRC (`<mm:ss.xx>`) into unified word bubbles + synced lines.
 pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics {
     let offset_sec = extract_lrc_offset_ms(lrc_text) / 1000.0;
@@ -861,6 +831,8 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         let natural_span = line_vocal_span.min(natural_max).max(0.65);
         let natural_line_end = start + natural_span;
         let line_idx = lines.len();
+        let line_is_vn = crate::align::text_looks_vietnamese(text)
+            && !text.chars().any(is_cjk_char);
         let weights: Vec<f64> = words
             .iter()
             .map(|w| {
@@ -870,7 +842,11 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
                 } else {
                     0.0
                 };
-                (w.chars().count() as f64 * 0.85 + 1.5 + pause_bonus).max(2.2)
+                if line_is_vn {
+                    vietnamese_duration_weight(w, pause_bonus)
+                } else {
+                    (w.chars().count() as f64 * 0.85 + 1.5 + pause_bonus).max(2.2)
+                }
             })
             .collect();
         let total_w: f64 = weights.iter().sum();
@@ -2472,6 +2448,23 @@ mod tests {
         assert!(!lrc_has_enhanced_word_tags(""));
     }
 
+    #[test]
+    fn project3_writer_preserves_neighbors_and_rejects_out_of_line() {
+        let mut synced = parse_lrc_full("[00:01.00] aa bb\n[00:04.00] cc dd\n[00:07.00] ee ff", 10.0);
+        let timings = |b: &[LyricWordBubble]| b.iter().map(|w| (w.start_time, w.end_time, w.emphasis)).collect::<Vec<_>>();
+        let before = timings(&synced.bubbles);
+        assert!(!apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 2, &[(0, 500), (500, 9000)]));
+        assert_eq!(timings(&synced.bubbles), before);
+        let prior = synced.lines[1].word_start_idx - 1;
+        synced.bubbles[prior].end_time = 4.15;
+        let before = timings(&synced.bubbles);
+        assert!(!apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 1, &[(0, 500), (500, 1000)]));
+        assert_eq!(timings(&synced.bubbles), before);
+        assert!(apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 1, &[(200, 500), (500, 1000)]));
+        let after = timings(&synced.bubbles);
+        assert_eq!(&after[..2], &before[..2]);
+        assert_eq!(&after[4..], &before[4..]);
+    }
     #[test]
     fn test_apply_line_relative_word_timings_updates_emphasis_and_rejects_invalid_without_mutation() {
         let lrc = "[00:10.00] Em đi qua phố cũ\n[00:15.00] Đêm nay trời mưa";

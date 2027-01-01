@@ -1,6 +1,6 @@
 [package]
 name = "float-lyric"
-version = "0.5.0"
+version = "0.6.0"
 description = "Float Lyric — Ultra-lightweight native Windows Direct2D corner lyrics overlay"
 edition = "2021"
 

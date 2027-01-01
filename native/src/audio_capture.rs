@@ -98,6 +98,7 @@ pub enum DspSyncEvent {
     },
     LineWordsLearned {
         track_gen: u64,
+        seek_epoch: u64,
         update: LearnedLineUpdate,
         audible_sec: f64,
     },
@@ -130,6 +131,7 @@ enum CaptureCmd {
     StartSession(Box<DspTrackSession>),
     SyncClock {
         track_gen: u64,
+        seek_epoch: u64,
         media_t: f64,
         playback_rate: f64,
         is_seek: bool,
@@ -389,9 +391,10 @@ impl AudioCaptureController {
         self.ctrl.push(CaptureCmd::StartSession(Box::new(session)));
     }
 
-    pub fn sync_clock(&self, track_gen: u64, media_t: f64, playback_rate: f64, is_seek: bool) {
+    pub fn sync_clock(&self, track_gen: u64, seek_epoch: u64, media_t: f64, playback_rate: f64, is_seek: bool) {
         self.ctrl.push(CaptureCmd::SyncClock {
             track_gen,
+            seek_epoch,
             media_t,
             playback_rate,
             is_seek,
@@ -791,6 +794,7 @@ fn compute_drop_shift_at(map: &LyricTimeMap, media_t: f64) -> f64 {
 }
 
 struct ActiveDspRuntime {
+    seek_epoch: u64,
     session: DspTrackSession,
     prosody: ProsodyTracker,
     frontend: VocalFrontEnd,
@@ -892,6 +896,7 @@ impl ActiveDspRuntime {
             DspSessionMode::ProsodyOnly { is_speech: true }
         );
         Self {
+            seek_epoch: 0,
             clock_anchor_sec: session.media_anchor_sec.max(0.0),
             clock_anchor_instant: now,
             playback_rate,
@@ -1042,6 +1047,7 @@ impl ActiveDspRuntime {
                 if let Some(update) = learner.push_frame(frame, mapped_lyric_t, pause_holding) {
                     let _ = event_tx.send(DspSyncEvent::LineWordsLearned {
                         track_gen,
+                        seek_epoch: self.seek_epoch,
                         update,
                         audible_sec: learner.audible_sec(),
                     });
@@ -1272,6 +1278,7 @@ fn audio_worker_main(
                 }
                 CaptureCmd::SyncClock {
                     track_gen,
+                    seek_epoch,
                     media_t,
                     playback_rate,
                     is_seek,
@@ -1281,6 +1288,7 @@ fn audio_worker_main(
                             if is_seek || (media_t - rt.current_media_t()).abs() > 0.75 {
                                 store_prosody(&prosody_slot, Default::default());
                             }
+                            rt.seek_epoch = seek_epoch;
                             rt.sync_clock(media_t, playback_rate, is_seek, &event_tx);
                         }
                     }
@@ -1687,6 +1695,7 @@ mod tests {
                 }
                 DspSyncEvent::LineWordsLearned {
                     track_gen,
+                    seek_epoch: _,
                     update,
                     audible_sec,
                 } => {

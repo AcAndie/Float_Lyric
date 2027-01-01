@@ -1310,7 +1310,7 @@ impl PlainVocalPacer {
 // 4. Syllable Estimator, Chorus Key & Independent dsp_word_cache
 // ================================================================
 
-pub const DSP_WORD_CACHE_VERSION: u8 = 2;
+pub const DSP_WORD_CACHE_VERSION: u8 = 3;
 pub const DSP_WORD_CACHE_TTL_SECS: i64 = 90 * 24 * 3600;
 pub const DSP_WORD_CACHE_MAX_ATTEMPTS: u8 = 3;
 pub const DSP_WORD_CACHE_COMPLETE_PCT: usize = 80;
@@ -1383,6 +1383,7 @@ pub struct DspWordCacheEntry {
     pub attempts: u8,
     pub eligible_lines: usize,
     pub lines: HashMap<usize, CachedLineWords>,
+    #[serde(default, skip_serializing)]
     pub chorus_templates: HashMap<String, CachedLineWords>,
 }
 
@@ -1402,7 +1403,9 @@ pub fn dsp_word_cache_key(
         crate::providers::track_offset_key(track_sig, duration)
     };
     let lrc_hash = crate::config::fnv1a_hex(raw_lrc);
-    crate::config::fnv1a_hex(&format!("{scope}|{provider}|{lrc_hash}"))
+    // A+ changes learned timings; old v3 entries remain on disk but must not
+    // bypass the new confidence gate or mix with freshly learned lines.
+    crate::config::fnv1a_hex(&format!("pacing-a1|{scope}|{provider}|{lrc_hash}"))
 }
 
 impl DspWordCacheEntry {
@@ -1420,7 +1423,7 @@ impl DspWordCacheEntry {
         let had_existing = !self.lines.is_empty() || self.attempts > 0 || self.cached_at_unix > 0;
         let mut lines_updated = false;
 
-        for (line_idx, chorus_key, candidate) in newly_learned {
+        for (line_idx, _chorus_key, candidate) in newly_learned {
             if !candidate.confidence.is_finite() || candidate.words.is_empty() {
                 continue;
             }
@@ -1434,19 +1437,6 @@ impl DspWordCacheEntry {
             if should_replace_line {
                 self.lines.insert(*line_idx, candidate.clone());
                 lines_updated = true;
-                if let Some(key) = chorus_key.as_deref().filter(|k| !k.is_empty()) {
-                    let should_replace_tpl = match self.chorus_templates.get(key) {
-                        None => true,
-                        Some(existing) => {
-                            candidate.confidence - existing.confidence
-                                >= DSP_WORD_CACHE_UPGRADE_MARGIN - 1e-5
-                        }
-                    };
-                    if should_replace_tpl {
-                        self.chorus_templates
-                            .insert(key.to_string(), candidate.clone());
-                    }
-                }
             }
         }
 
@@ -1500,7 +1490,7 @@ pub fn load_dsp_word_cache_in(dir: &Path, key: &str) -> Option<DspWordCacheEntry
     }
     let raw = std::fs::read_to_string(dsp_word_cache_path(dir, key)).ok()?;
     let entry: DspWordCacheEntry = serde_json::from_str(&raw).ok()?;
-    if entry.version != DSP_WORD_CACHE_VERSION {
+    if entry.version != DSP_WORD_CACHE_VERSION || !entry.chorus_templates.is_empty() {
         return None;
     }
     let now = crate::config::now_unix_secs();
@@ -1550,8 +1540,7 @@ const LEARNER_ONSET_LATENCY_SEC: f64 = 0.036;
 const LEARNER_WORD0_LATE_MAX_SEC: f64 = 0.06;
 const LEARNER_DP_MAX_WORD_GAP_SEC: f64 = 2.6;
 const LEARNER_MIN_CONFIDENCE: f32 = 0.62;
-const CHORUS_PROPAGATE_SPAN_RATIO_MIN: f64 = 0.75;
-const CHORUS_PROPAGATE_SPAN_RATIO_MAX: f64 = 1.25;
+const LEARNER_MAX_PEAKS_PER_WORD: f64 = 1.65;
 
 #[derive(Debug, Clone)]
 pub struct LearnedLineUpdate {
@@ -1715,33 +1704,82 @@ fn detect_vocal_active_end(
     }
 }
 
+/// Only confirmed, bounded *internal* quiet stretches affect the retrospective
+/// prior. Relative energy and vocal probability must both be low; isolated
+/// dropouts, missing samples, intro/outro and off-center weak voice do not count.
+fn internal_vocal_pauses(frames: &[(f64, VocalFrame)], start: f64, end: f64) -> Vec<(f64, f64)> {
+    let in_line: Vec<_> = frames.iter().filter(|(t, _)| *t >= start && *t <= end).collect();
+    let mut energies: Vec<_> = in_line.iter().map(|(_, f)| f.vocal_energy)
+        .filter(|e| e.is_finite() && *e >= 0.0).collect();
+    if energies.len() < 20 { return Vec::new(); }
+    energies.sort_by(f32::total_cmp);
+    let reference = energies[(energies.len() - 1) * 9 / 10];
+    if reference < 0.05 { return Vec::new(); }
+    let quiet = |f: &VocalFrame| (0.0..0.28).contains(&f.vocal_prob)
+        && (0.0..reference * 0.14).contains(&f.vocal_energy);
+    let active = |f: &VocalFrame| (0.55..=1.0).contains(&f.vocal_prob)
+        && (reference * 0.30..=1.0).contains(&f.vocal_energy);
+    let mut pauses = Vec::new();
+    let mut i = 0;
+    while i < in_line.len() {
+        if !quiet(&in_line[i].1) { i += 1; continue; }
+        let first = i;
+        while i < in_line.len() && quiet(&in_line[i].1) { i += 1; }
+        // Require vocal evidence on both sides and continuous frame coverage.
+        if first < 8 || i + 8 > in_line.len() || i - first < 12 { continue; }
+        let neighborhood = &in_line[first-8..i+8];
+        if !neighborhood.windows(2).all(|w| { let dt = w[1].0-w[0].0; dt > 0.0 && dt <= 0.045 })
+            || !in_line[first-8..first].iter().all(|(_, f)| active(f))
+            || !in_line[i..i+8].iter().all(|(_, f)| active(f)) { continue; }
+        let (a, b) = (in_line[first].0, in_line[i].0);
+        if b-a >= 0.20 { pauses.push((a,b)); }
+    }
+    if pauses.iter().map(|(a,b)| b-a).sum::<f64>() > (end-start)*0.45 {
+        pauses.clear();
+    }
+    pauses
+}
+
+fn pause_warped_prior(start: f64, end: f64, weights: &[f64], pauses: &[(f64, f64)]) -> Vec<f64> {
+    let active_span = end-start-pauses.iter().map(|(a,b)| b-a).sum::<f64>();
+    let total: f64 = weights.iter().map(|w| w.max(0.5)).sum();
+    let mut acc = 0.0;
+    weights.iter().map(|w| {
+        let mut t = start + acc/total*active_span;
+        acc += w.max(0.5);
+        for &(a,b) in pauses {
+            if t >= a { t += b-a; }
+        }
+        t
+    }).collect()
+}
+
 fn align_line_words_dp(
-    line_start: f64,
-    line_end: f64,
+    bounds: (f64, f64),
     sylls: &[usize],
     word_weights: &[f64],
     word_has_pause: &[bool],
     peaks: &[OnsetPeak],
     mean_vocal_prob: f32,
+    pauses: &[(f64, f64)],
 ) -> Option<CachedLineWords> {
+    let (line_start, line_end) = bounds;
     let m = sylls.len();
     let line_span = line_end - line_start;
     if !(LEARNER_MIN_WORDS..=LEARNER_MAX_WORDS).contains(&m)
         || word_weights.len() != m
         || word_has_pause.len() != m
+        || word_weights.iter().any(|w| !w.is_finite() || *w <= 0.0)
         || !line_span.is_finite()
         || line_span <= LEARNER_MIN_LINE_SPAN_SEC
     {
         return None;
     }
 
-    let total_w: f64 = word_weights.iter().map(|&w| w.max(0.5)).sum();
-    let mut exp_t = Vec::with_capacity(m);
-    let mut acc = 0.0f64;
-    for &w in word_weights {
-        exp_t.push(line_start + (acc / total_w) * line_span);
-        acc += w.max(0.5);
-    }
+    // Dense peaks do not establish a word count: abstain rather than cache
+    // a potentially shifted sequence (multi-syllable words or percussion).
+    if peaks.len() as f64 > m as f64 * LEARNER_MAX_PEAKS_PER_WORD { return None; }
+    let exp_t = pause_warped_prior(line_start, line_end, word_weights, pauses);
     let avg_step = (line_span / m as f64).clamp(0.14, 0.80);
 
     let max_flux = peaks.iter().map(|p| p.flux).fold(0.0f32, f32::max);
@@ -1758,7 +1796,7 @@ fn align_line_words_dp(
             // Allow wider search when preceding word had a comma/pause or on slow phrases,
             // while keeping rapid rap/pop syllables tight enough to avoid stealing neighbors.
             let mult = if word_has_pause[i - 1] { 1.65 } else { 1.15 };
-            (local_step * mult).clamp(0.22, 0.90)
+            (local_step * mult).clamp(0.22, 0.75).min(line_span * 0.35)
         };
         let mut cands = Vec::new();
         for p in peaks {
@@ -1845,7 +1883,10 @@ fn align_line_words_dp(
                 }
                 let gap = cc.lyric_t - pc.lyric_t;
                 if gap >= min_gap && gap <= max_gap {
-                    let dur_ratio_err = (gap / exp_gap).ln().abs().min(1.6);
+                    let x = (gap / exp_gap).ln().abs().min(1.6);
+                    // Huber (delta 0.35), linear for large outliers. Preserve
+                    // modest local deviations instead of spreading error.
+                    let dur_ratio_err = if x <= 0.35 { x*x/0.70 } else { x-0.175 };
                     let dur_w = if prev_has_pause && gap > exp_gap {
                         0.08
                     } else {
@@ -1883,6 +1924,10 @@ fn align_line_words_dp(
 
     let peak_hits = chosen.iter().filter(|c| c.is_peak).count() as f32;
     let peak_hit_ratio = peak_hits / (m as f32);
+    // Word zero is already anchored by the source line, and need not have a
+    // distinct detected attack. Demand evidence for the inferred interior.
+    let interior_hits = chosen[1..].iter().filter(|c| c.is_peak).count();
+    if interior_hits as f64 / ((m - 1) as f64) < 0.80 { return None; }
     let mean_norm_residual = ((chosen
         .iter()
         .enumerate()
@@ -1915,12 +1960,13 @@ fn align_line_words_dp(
 
     // Ruling #1: final word rel_end_ms carries the source line's full vocal span.
     let span_ms = (line_span.max(0.0) * 1000.0).round() as u32;
+    if rel_starts.last()?.saturating_add(60) > span_ms { return None; }
     let mut words: Vec<(u32, u32)> = Vec::with_capacity(m);
     for (i, &rel_s) in rel_starts.iter().enumerate() {
         let rel_e = if i + 1 < m {
             rel_starts[i + 1]
         } else {
-            span_ms.max(rel_s.saturating_add(60))
+            span_ms
         };
         words.push((rel_s, rel_e));
     }
@@ -1958,7 +2004,8 @@ impl SyllableWordLearner {
 
         for (i, line) in lines.iter().enumerate() {
             let words = words_per_line.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let line_is_vn = crate::align::text_looks_vietnamese(&line.text);
+            let line_is_vn = crate::align::text_looks_vietnamese(&line.text)
+                && !line.text.chars().any(crate::lrc::is_cjk_char);
             let sylls: Vec<usize> = words
                 .iter()
                 .map(|w| estimate_word_syllables(w, line_is_vn))
@@ -1977,7 +2024,11 @@ impl SyllableWordLearner {
                     let pause_bonus = if p { 2.2 } else { 0.0 };
                     let char_w = (w.chars().count() as f64 * 0.85 + 1.5 + pause_bonus).max(2.2);
                     let syll_w = (s.max(1) as f64 * 2.4 + 1.0 + pause_bonus).max(2.2);
-                    0.5 * char_w + 0.5 * syll_w
+                    if line_is_vn {
+                        crate::lrc::vietnamese_duration_weight(w, if p { 2.4 } else { 0.0 })
+                    } else {
+                        0.5 * char_w + 0.5 * syll_w
+                    }
                 })
                 .collect();
 
@@ -2183,14 +2234,15 @@ impl SyllableWordLearner {
         }
 
         let peaks = pick_onset_peaks(&active_slice);
+        let pauses = internal_vocal_pauses(&active_slice, line.start_time, eff_end);
         let timing = align_line_words_dp(
-            line.start_time,
-            eff_end,
+            (line.start_time, eff_end),
             &self.syllables_per_line[line_idx],
             &self.word_weights_per_line[line_idx],
             &self.word_pauses_per_line[line_idx],
             &peaks,
             mean_vocal_prob,
+            &pauses,
         )?;
 
         if !timing.confidence.is_finite() {
@@ -2215,82 +2267,18 @@ impl SyllableWordLearner {
     }
 }
 
-/// Applies a learned line's relative word timings to `update.line_idx` and immediately propagates
-/// them proportionally to future lines `j > update.line_idx` with matching `normalized_chorus_key`,
-/// identical word count, and duration within `±25%` of the source line span.
-pub fn propagate_learned_line_to_lyrics(
+/// Apply only the observed line. Identical text is not evidence of identical phrasing.
+pub fn apply_learned_line_to_lyrics(
     lines: &[SyncedLine],
     bubbles: &mut [LyricWordBubble],
     update: &LearnedLineUpdate,
 ) -> Vec<usize> {
-    let mut updated = Vec::new();
-    if crate::lrc::apply_line_relative_word_timings(
-        lines,
-        bubbles,
-        update.line_idx,
-        &update.timing.words,
-    ) {
-        updated.push(update.line_idx);
+    if crate::lrc::apply_line_relative_word_timings(lines, bubbles, update.line_idx, &update.timing.words) {
+        vec![update.line_idx]
+    } else {
+        Vec::new()
     }
-
-    let Some(ref key) = update.chorus_key else {
-        return updated;
-    };
-    let Some(src_line) = lines.get(update.line_idx) else {
-        return updated;
-    };
-    let src_word_count = update.timing.words.len();
-    if src_word_count == 0 {
-        return updated;
-    }
-
-    // Ruling #1: final word's rel_end_ms carries the source line's full vocal span.
-    let src_span = update
-        .timing
-        .words
-        .last()
-        .map(|&(_, rel_end_ms)| (rel_end_ms as f64) * 0.001)
-        .filter(|&s| s.is_finite() && s > LEARNER_MIN_LINE_SPAN_SEC)
-        .unwrap_or(src_line.end_time - src_line.start_time);
-    if !src_span.is_finite() || src_span <= LEARNER_MIN_LINE_SPAN_SEC {
-        return updated;
-    }
-
-    for (j, target) in lines.iter().enumerate().skip(update.line_idx + 1) {
-        if target.word_end_idx <= target.word_start_idx
-            || target.word_end_idx - target.word_start_idx != src_word_count
-        {
-            continue;
-        }
-        if normalized_chorus_key(&target.text).as_deref() != Some(key.as_str()) {
-            continue;
-        }
-        let target_span = target.end_time - target.start_time;
-        if !target_span.is_finite() || target_span <= LEARNER_MIN_LINE_SPAN_SEC {
-            continue;
-        }
-        let ratio = target_span / src_span;
-        if !(CHORUS_PROPAGATE_SPAN_RATIO_MIN..=CHORUS_PROPAGATE_SPAN_RATIO_MAX).contains(&ratio) {
-            continue;
-        }
-        let scaled: Vec<(u32, u32)> = update
-            .timing
-            .words
-            .iter()
-            .map(|&(rs, re)| {
-                let s = ((rs as f64) * ratio).round().max(0.0) as u32;
-                let e = ((re as f64) * ratio).round().max(s as f64) as u32;
-                (s, e)
-            })
-            .collect();
-        if crate::lrc::apply_line_relative_word_timings(lines, bubbles, j, &scaled) {
-            updated.push(j);
-        }
-    }
-
-    updated
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3056,16 +3044,13 @@ mod tests {
 
         let mut entry = DspWordCacheEntry::default();
         assert!(entry.merge_session(&batch10, 45.0, 32));
-        assert_eq!(entry.version, 2);
+        assert_eq!(entry.version, DSP_WORD_CACHE_VERSION);
         assert_eq!(entry.attempts, 1);
         assert_eq!(entry.eligible_lines, 32);
         assert!(!entry.complete);
         assert_eq!(entry.lines.len(), 10);
         assert!(entry.cached_at_unix > 0);
-        assert_eq!(
-            entry.chorus_templates.get("minh cung di qua bao giong").map(|w| w.confidence),
-            Some(0.70)
-        );
+        assert!(entry.chorus_templates.is_empty());
 
         // Brief skip (8s < 20s, 0 new lines) must NOT increment attempts
         entry.merge_session(&[], 8.0, 32);
@@ -3083,7 +3068,7 @@ mod tests {
         )];
         entry.merge_session(&minor, 5.0, 32);
         assert_eq!(entry.lines[&0].words, vec![(0, 300), (300, 700)]);
-        assert_eq!(entry.chorus_templates["minh cung di qua bao giong"].words, vec![(0, 300), (300, 700)]);
+        assert!(entry.chorus_templates.is_empty());
 
         let major = vec![(
             0,
@@ -3095,7 +3080,7 @@ mod tests {
         )];
         entry.merge_session(&major, 5.0, 32);
         assert_eq!(entry.lines[&0].words, vec![(20, 320), (320, 720)]);
-        assert_eq!(entry.chorus_templates["minh cung di qua bao giong"].words, vec![(20, 320), (320, 720)]);
+        assert!(entry.chorus_templates.is_empty());
 
         // Reaching 26/32 lines (>= 80%) sets complete = true, and subsequent calls return false without mutating
         let more16: Vec<(usize, Option<String>, CachedLineWords)> = (10..26)
@@ -3160,10 +3145,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         save_dsp_word_cache_in(&dir, &k1, &entry);
         let loaded = load_dsp_word_cache_in(&dir, &k1).expect("saved entry should load");
-        assert_eq!(loaded.version, 2);
+        assert_eq!(loaded.version, DSP_WORD_CACHE_VERSION);
         assert_eq!(loaded.lines.len(), 26);
         assert!(loaded.complete);
-        assert_eq!(loaded.chorus_templates["minh cung di qua bao giong"].words, vec![(20, 320), (320, 720)]);
+        assert!(loaded.chorus_templates.is_empty());
 
         // Expired TTL rejected
         let mut expired = entry.clone();
@@ -3173,7 +3158,7 @@ mod tests {
 
         // Invalid version rejected
         let mut bad_ver = entry.clone();
-        bad_ver.version = 1;
+        bad_ver.version = 2;
         save_dsp_word_cache_in(&dir, &k3, &bad_ver);
         assert!(load_dsp_word_cache_in(&dir, &k3).is_none());
 
@@ -3182,6 +3167,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn project3_a_plus_vietnamese_prior_reduces_length_bias() {
+        // Independent synthetic labels: roughly even syllables, very different spelling lengths.
+        let cases = [
+            ("chúng mình đi chậm nhé", [0.0, 0.68, 1.43, 2.13, 2.85]),
+            ("ở ngoài đường có nắng", [0.0, 0.70, 1.39, 2.10, 2.82]),
+            ("nghiêng vai nghe gió nhẹ", [0.0, 0.76, 1.48, 2.18, 2.89]),
+        ];
+        let mut old_errors = Vec::new();
+        let mut new_errors = Vec::new();
+        for (text, marks) in cases {
+            let parsed = crate::lrc::parse_lrc_full(&format!("[00:00.00] {text}\n[00:04.00] aa bb"), 8.0);
+            let line = &parsed.lines[0];
+            let words = &parsed.bubbles[line.word_start_idx..line.word_end_idx];
+            assert_eq!(words.len(), marks.len());
+            let old_weights: Vec<_> = words.iter().map(|w| (w.text.chars().count() as f64 * 0.85 + 1.5).max(2.2)).collect();
+            let old = pause_warped_prior(line.start_time, line.end_time, &old_weights, &[]);
+            let learner = SyllableWordLearner::new(vec![line.clone()], vec![words.iter().map(|w| w.text.clone()).collect()], &HashMap::new());
+            let learned_prior = pause_warped_prior(line.start_time, line.end_time, &learner.word_weights_per_line[0], &[]);
+            for (i, mark) in marks.iter().enumerate() {
+                assert!((learned_prior[i] - words[i].start_time).abs() < 1e-9);
+                old_errors.push((old[i]-mark).abs()*1000.0);
+                new_errors.push((words[i].start_time-mark).abs()*1000.0);
+            }
+        }
+        old_errors.sort_by(f64::total_cmp);
+        new_errors.sort_by(f64::total_cmp);
+        let stats = |e: &[f64]| (e[e.len()/2].round(), e[(e.len()*9).div_ceil(10)-1].round());
+        println!("Vietnamese 15 marks: old={:?}, A+={:?}", stats(&old_errors), stats(&new_errors));
+        assert!(stats(&new_errors).0 < stats(&old_errors).0);
+        assert!(stats(&new_errors).1 < stats(&old_errors).1);
+    }
+
+    #[test]
+    fn project3_a_plus_internal_pause_and_abstention() {
+        let marks = [0.0, 0.55, 2.10, 2.65, 3.20];
+        let frames: Vec<_> = (0..=184).map(|i| {
+            let t = i as f64*0.02;
+            let quiet = (1.10..2.0).contains(&t);
+            (t, VocalFrame { vocal_prob: if quiet { 0.10 } else { 0.85 }, vocal_energy: if quiet { 0.02 } else { 0.65 }, ..Default::default() })
+        }).collect();
+        let pauses = internal_vocal_pauses(&frames, 0.0, 3.68);
+        assert_eq!(pauses.len(), 1);
+        let weights = [1.0; 5];
+        let baseline = pause_warped_prior(0.0, 3.68, &weights, &[]);
+        let warped = pause_warped_prior(0.0, 3.68, &weights, &pauses);
+        let peaks: Vec<_> = marks.iter().enumerate().map(|(i, &t)| OnsetPeak { frame_idx: i, lyric_t: t, flux: 0.8 }).collect();
+        let aligned = align_line_words_dp((0.0, 3.68), &[1; 5], &weights, &[false; 5], &peaks, 0.75, &pauses).unwrap();
+        let stats = |times: &[f64]| {
+            let mut err: Vec<_> = times.iter().zip(marks).map(|(t,m)| (t-m).abs()*1000.0).collect();
+            err.sort_by(f64::total_cmp);
+            (err[2].round(), err[4].round())
+        };
+        let replay: Vec<_> = aligned.words.iter().map(|(s,_)| *s as f64/1000.0).collect();
+        println!("internal pause: unwarped={:?}, warped={:?}, replay={:?}", stats(&baseline), stats(&warped), stats(&replay));
+        assert!(stats(&warped).1 < stats(&baseline).1);
+        assert!(stats(&replay).1 <= 100.0);
+        assert_eq!(aligned.words.last().unwrap().1, 3680);
+        // A burst of extra peaks cannot be used as evidence of individual words.
+        let dense: Vec<_> = (0..10).map(|i| OnsetPeak { frame_idx: i, lyric_t: i as f64*0.35, flux: 0.8 }).collect();
+        assert!(align_line_words_dp((0.0, 3.68), &[1; 5], &weights, &[false; 5], &dense, 0.85, &[]).is_none());
+        assert!(align_line_words_dp((0.0, 3.68), &[1; 5], &weights, &[false; 5], &peaks[..2], 0.85, &[]).is_none());
+        // A gap in capture, not actually observed silence, is not a pause.
+        let missing: Vec<_> = frames.iter().copied().filter(|(t,_)| !(1.4..1.6).contains(t)).collect();
+        assert!(internal_vocal_pauses(&missing, 0.0, 3.68).is_empty());
+        let weak: Vec<_> = frames.iter().map(|(t,f)| (*t, VocalFrame { vocal_prob: 0.15, ..*f })).collect();
+        assert!(internal_vocal_pauses(&weak, 0.0, 3.68).is_empty());
+        let dropout: Vec<_> = frames.iter().map(|(t,_)| (*t, VocalFrame { vocal_prob: if (1.1..1.18).contains(t) { 0.1 } else { 0.8 }, vocal_energy: if (1.1..1.18).contains(t) { 0.02 } else { 0.65 }, ..Default::default() })).collect();
+        assert!(internal_vocal_pauses(&dropout, 0.0, 3.68).is_empty());
+    }
+
+    #[test]
+    fn project3_compare_parser_and_learner_weights() {
+        // Marked hypothetical timings are independent of either weight formula.
+        for (group, sample, marks) in [
+            ("vietnamese", "mây qua trời xanh nhé", &[0.0, 0.70, 1.40, 2.10, 2.80][..]),
+            ("english", "a blue little mountain", &[0.0, 0.32, 1.04, 2.10][..]),
+            ("cjk", "山水风雨花云", &[0.0, 0.90, 1.90][..]),
+        ] {
+            let synced = crate::lrc::parse_lrc_full(&format!("[00:00.00] {sample}\n[00:04.00] aa bb"), 8.0);
+            let line = &synced.lines[0];
+            let words = &synced.bubbles[line.word_start_idx..line.word_end_idx];
+            assert_eq!(words.len(), marks.len());
+            let learner = SyllableWordLearner::new(
+                vec![line.clone()], vec![words.iter().map(|b| b.text.clone()).collect()], &HashMap::new(),
+            );
+            let weights = &learner.word_weights_per_line[0];
+            let total: f64 = weights.iter().sum();
+            let mut cursor = line.start_time;
+            let weighted: Vec<_> = weights.iter().map(|w| {
+                let start = cursor;
+                cursor += w / total * (line.end_time-line.start_time);
+                start
+            }).collect();
+            let errors = |times: Vec<f64>| {
+                let mut err: Vec<_> = times.iter().zip(marks).map(|(got,expected)| ((got-expected)*1000.0).abs()).collect();
+                err.sort_by(f64::total_cmp);
+                (((err[(err.len()-1)/2] + err[err.len()/2])*0.5).round(), err[err.len()-1].round())
+            };
+            println!("{group}: parser={:?}, learner weights={:?}", errors(words.iter().map(|b| b.start_time).collect()), errors(weighted));
+            assert!((cursor-line.end_time).abs() < 1e-6);
+        }
+    }
+    #[test]
+    fn project3_synthetic_pacing_baseline() {
+        // Independent synthetic onset marks; no recordings or lyrics from external sources.
+        for (group, marks) in [
+            ("fast_to_slow", [0.00, 0.24, 0.48, 1.40, 2.46]),
+            ("slow_to_fast", [0.00, 1.20, 2.14, 2.38, 2.62]),
+            ("steady", [0.00, 0.70, 1.40, 2.10, 2.80]),
+        ] {
+            let synced = crate::lrc::parse_lrc_full("[00:00.00] aa bb cc dd ee\n[00:04.00] ff gg", 8.0);
+            let line = &synced.lines[0];
+            let mut learner = SyllableWordLearner::new(
+                vec![line.clone()], vec![vec!["aa", "bb", "cc", "dd", "ee"].into_iter().map(String::from).collect()], &HashMap::new(),
+            );
+            let mut update = None;
+            for i in 0..=230 {
+                let t = i as f64 * 0.02;
+                let flux = if marks.iter().any(|m| (t-m).abs() < 0.011) { 0.9 } else { 0.01 };
+                let frame = VocalFrame {
+                    media_t: t, raw_vocal_prob: 0.82, vocal_rms: 0.1, f0_hz: None,
+                    is_audible_audio: true, vocal_prob: 0.82, vocal_energy: 0.65, onset_flux: flux,
+                };
+                if let Some(result) = learner.push_frame(frame, t, false) { update = Some(result); }
+            }
+            let errors = |onsets: Vec<f64>| {
+                let mut e: Vec<f64> = onsets.iter().zip(marks).map(|(actual, expected)| ((actual-expected)*1000.0).abs()).collect();
+                e.sort_by(f64::total_cmp);
+                (e[e.len()/2].round(), e[e.len()-1].round())
+            };
+            let baseline = errors(synced.bubbles[..5].iter().map(|b| b.start_time).collect());
+            let replay = update.as_ref().map(|u| errors(u.timing.words.iter().map(|(s,_)| *s as f64 / 1000.0).collect()));
+            println!("{group}: first median/P90={baseline:?}, DP candidate median/P90={replay:?}, effective replay={:?}", replay.unwrap_or(baseline));
+            if group == "steady" {
+                assert!(replay.is_some_and(|r| r.1 < baseline.1));
+            } else {
+                assert!(replay.is_none(), "ambiguous acceleration should not poison replay cache");
+            }
+            assert_eq!(synced.bubbles[..5].len(), marks.len());
+        }
+    }
     #[test]
     fn test_syllable_word_learner_aligns_vietnamese_word_bursts_via_dp() {
         let line = SyncedLine {
@@ -3388,7 +3515,7 @@ mod tests {
     }
 
     #[test]
-    fn test_propagate_learned_line_upgrades_repeated_chorus_and_preserves_monotonicity() {
+    fn test_learned_line_does_not_copy_repeated_chorus_and_preserves_monotonicity() {
         let lrc = "[00:10.00] Mình cùng đi qua bão giông\n\
                    [00:15.00] Một đoạn verse khác hoàn toàn\n\
                    [00:20.00] Mình cùng đi qua bão giông\n\
@@ -3426,8 +3553,9 @@ mod tests {
             },
         };
 
-        let updated = propagate_learned_line_to_lyrics(&synced.lines, &mut synced.bubbles, &update);
-        assert_eq!(updated, vec![0, 2]);
+        let l2_before = synced.bubbles[synced.lines[2].word_start_idx + 2].start_time;
+        let updated = apply_learned_line_to_lyrics(&synced.lines, &mut synced.bubbles, &update);
+        assert_eq!(updated, vec![0]);
 
         // Verify strict monotonicity across ALL bubbles
         for i in 1..synced.bubbles.len() {
@@ -3444,9 +3572,9 @@ mod tests {
         assert!((l0[0].start_time - 10.05).abs() < 1e-6);
         assert!((l0[2].start_time - 10.95).abs() < 1e-6);
 
-        // Line 2 scaled proportionally by 4.2 / 4.0 = 1.05
+        // Repeated line retains its original schedule
         let l2 = &synced.bubbles[synced.lines[2].word_start_idx..synced.lines[2].word_end_idx];
-        assert!((l2[2].start_time - (20.0 + 0.95 * 1.05)).abs() < 0.01);
+        assert_eq!(l2[2].start_time, l2_before);
 
         // Line 3 untouched (>25% duration mismatch)
         let line3_after: Vec<(f64, f64)> = synced.bubbles
@@ -3461,7 +3589,6 @@ mod tests {
             crate::lrc::export_warped_lrc(&synced.lines, &synced.bubbles, &crate::clock::LyricTimeMap::default());
         assert!(exported.contains("<00:10.05> Mình"));
         assert!(exported.contains("<00:10.95> đi"));
-        assert!(exported.contains("<00:21.00> đi")); // 20.0 + 0.9975 rounds to 21.00
     }
 
     #[test]
@@ -3674,15 +3801,15 @@ mod tests {
             "Expected confidence >= 0.62, got {:.3}",
             update.timing.confidence
         );
-        let chorus_key = update
+        let _chorus_key = update
             .chorus_key
             .clone()
             .expect("Chorus 1 must produce a normalized chorus key");
 
-        // Propagate to Chorus 1 & Chorus 2 and verify global bubble monotonicity (>= 0.045s)
+        // Apply to observed line only and verify global bubble monotonicity (>= 0.045s)
         let updated =
-            propagate_learned_line_to_lyrics(&synced.lines, &mut synced.bubbles, &update);
-        assert_eq!(updated, vec![0, 2]);
+            apply_learned_line_to_lyrics(&synced.lines, &mut synced.bubbles, &update);
+        assert_eq!(updated, vec![0]);
         for i in 1..synced.bubbles.len() {
             assert!(
                 synced.bubbles[i].start_time >= synced.bubbles[i - 1].start_time + 0.045,
@@ -3740,7 +3867,7 @@ mod tests {
         assert_eq!(loaded.lines, entry.lines);
         assert_eq!(loaded.chorus_templates, entry.chorus_templates);
         assert_eq!(loaded.lines.get(&0), Some(&update.timing));
-        assert_eq!(loaded.chorus_templates.get(&chorus_key), Some(&update.timing));
+        assert!(loaded.chorus_templates.is_empty());
 
         // Export Enhanced LRC, verify tag presence, re-parse, and verify exact centisecond roundtrip
         let exported = crate::lrc::export_warped_lrc(

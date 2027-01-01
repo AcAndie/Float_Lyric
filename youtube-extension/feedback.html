@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Góp ý thử nghiệm · Float Lyric</title>
+  <link rel="stylesheet" href="feedback.css" />
+</head>
+<body>
+  <header><div class="brand"><img src="icons/icon32.png" alt="" /> Float Lyric <span> / Góp ý thử nghiệm</span></div></header>
+  <main>
+    <div class="intro"><h1>Nhật ký thử nghiệm</h1><p>Nhận xét và thông tin bài được lưu trên trình duyệt này. Chỉ chia sẻ khi bạn tự copy hoặc gửi cho người phát triển.</p></div>
+    <div class="layout">
+      <aside class="panel">
+        <div class="section-head"><h2>Ghi nhận <span id="count" class="count"></span></h2><button id="copyAll" type="button">Copy tất cả</button></div>
+        <div id="reportList" class="report-list"></div>
+        <p class="hint" id="listHint">Mỗi lần bấm Ghi nhận góp ý trong popup sẽ lưu một mốc mới.</p>
+      </aside>
+      <section class="panel details" aria-label="Chi tiết ghi nhận">
+        <div id="empty"><h2>Chưa có ghi nhận nào được chọn</h2><p>Mở bài cần thử, bấm biểu tượng Float Lyric rồi chọn <strong>Ghi nhận góp ý</strong>.</p></div>
+        <div id="editor" hidden>
+          <div class="section-head"><span id="savedStatus" class="tag"></span><button id="deleteReport" class="danger" type="button">Xóa ghi nhận</button></div>
+          <h2 id="trackTitle" class="track-title"></h2>
+          <div class="snapshot"><div><span>Mốc video / media</span><strong id="trackTime"></strong></div><div><span>Nguồn lời</span><strong id="trackSource"></strong></div><a id="trackLink" target="_blank" rel="noopener noreferrer" hidden>Mở video tại mốc này ↗</a></div>
+          <p id="contextWarning" class="warning" hidden></p>
+          <div class="field"><label for="category">Loại phản hồi</label><select id="category"><option value="">Chọn loại phản hồi</option></select></div>
+          <div class="field"><label for="note">Nhận xét của bạn</label><textarea id="note" maxlength="3000" rows="5" placeholder="Ví dụ: đoạn này lời xuất hiện chậm khoảng 1 giây; tua lại vẫn vậy. Mong đợi lời xuất hiện cùng lúc giọng hát."></textarea><span class="hint" id="noteCount"></span></div>
+          <div class="actions"><button id="saveReport" class="primary" type="button">Lưu nhận xét</button><button id="copyReport" type="button">Lưu &amp; copy báo cáo</button></div>
+          <details class="preview"><summary>Xem nội dung báo cáo sẽ chia sẻ</summary><textarea id="reportPreview" readonly rows="12" aria-label="Nội dung báo cáo"></textarea></details>
+        </div>
+        <div id="status" role="status" aria-live="polite"></div>
+      </section>
+    </div>
+  </main>
+  <script src="feedback-core.js"></script>
+  <script src="feedback.js"></script>
+</body>
+</html>

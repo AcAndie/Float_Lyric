@@ -4,7 +4,7 @@ impl AppState {
     pub(super) fn process_incoming_events(&mut self) -> Vec<WindowAction> {
         let mut actions = Vec::new();
         self.drain_notices();
-        self.drain_dsp_events();
+
         self.drain_update_events();
         self.drain_diagnostics_requests();
         self.drain_control_requests(&mut actions);
@@ -12,6 +12,8 @@ impl AppState {
         self.drain_extension_packets();
         self.drain_smtc_events();
         self.drain_alignment(&mut actions);
+        // Resolve queued transport/source changes before accepting background timing.
+        self.drain_dsp_events();
         actions
     }
 
@@ -141,25 +143,27 @@ impl AppState {
                 }
                 DspSyncEvent::LineWordsLearned {
                     track_gen,
+                    seek_epoch,
                     update,
                     audible_sec,
                 } => {
-                    if !should_accept_dsp_event(
-                        self.cfg.auto_sync_with_audio,
-                        has_active,
-                        self.dsp.track_gen,
-                        track_gen,
-                    ) || self.dsp.word_cache_complete
+                    if !should_accept_word_event(
+                        self.cfg.auto_sync_with_audio, has_active, self.dsp.track_gen, track_gen, self.dsp.seek_epoch, seek_epoch,
+                    )
+                        || self.dsp.word_cache_complete
                         || self.dsp.word_cache_key.is_empty()
                         || !self.active_candidate_can_learn_words()
+                        || self.dsp.pause_hold_sec.is_some()
+                        || !self.track.lines.get(update.line_idx).is_some_and(|line| eligible_word_line(line, &self.track.bubbles) && self.effective_lyric_time() >= line.end_time)
                     {
                         continue;
                     }
                     record_worker_audible_progress(&mut self.dsp.worker_audible_sec, audible_sec);
-                    if !update.timing.confidence.is_finite() || update.timing.words.is_empty() {
+                    if !(0.62..=1.0).contains(&update.timing.confidence) || update.timing.words.is_empty() {
                         continue;
                     }
-                    let updated_lines = propagate_learned_line_to_lyrics(
+                    self.remember_source_word_timings(update.line_idx);
+                    let updated_lines = apply_learned_line_to_lyrics(
                         &self.track.lines,
                         &mut self.track.bubbles,
                         &update,
@@ -541,8 +545,10 @@ impl AppState {
             {
                 self.dsp.pause_hold_sec = None;
                 self.renderer.reset_prosody();
+                self.dsp.seek_epoch = self.dsp.seek_epoch.wrapping_add(1);
                 self.audio_ctrl.sync_clock(
                     self.dsp.track_gen,
+                    self.dsp.seek_epoch,
                     self.clock.current_time(),
                     self.clock.playback_rate(),
                     true,

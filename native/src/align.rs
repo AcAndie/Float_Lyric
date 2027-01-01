@@ -1516,6 +1516,11 @@ pub fn align_synced_to_cc_prepared(
     let (mode, time_map, matched_lines, diag) = models
         .into_iter()
         .find(|m| m.3.p90.is_some_and(|p| p <= p90 + 0.10))?;
+    // The source-to-video map cannot represent a positively identified extra
+    // occurrence of a source block. Let Hybrid construct that separate occurrence.
+    if !exact_repeated_blocks(lines, &prepared.tokens, &cue_token_bounds(&prepared.tokens, cc_cues.len())).is_empty() {
+        return None;
+    }
     let median_res = diag.median?;
     let cc_tag = if is_asr { "YT ASR" } else { "YT CC" };
     let summary_label = match mode {
@@ -1608,6 +1613,102 @@ pub struct HybridAlignment {
     pub synced: SyncedLyrics,
     pub info: AlignmentResult,
     pub sources: Vec<LineTimingSource>,
+}
+
+fn cue_token_bounds(tokens: &[TimedToken], cue_count: usize) -> Vec<(usize, usize)> {
+    let mut bounds = vec![(0, 0); cue_count];
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let cid = tokens[idx].cue_idx;
+        let end = idx + tokens[idx..].iter().take_while(|t| t.cue_idx == cid).count();
+        bounds[cid] = (idx, end);
+        idx = end;
+    }
+    bounds
+}
+
+/// Three consecutive, distinctive source lines match three complete, consecutive
+/// CC cues exactly in two separate locations. An isolated phrase or ambiguous
+/// source block is not sufficient evidence for a structural repeat.
+fn exact_repeated_blocks(
+    lines: &[SyncedLine],
+    tokens: &[TimedToken],
+    cue_bounds: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if cue_bounds.len() < 6 {
+        return Vec::new();
+    }
+    let mut source_index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !distinctive_text(&line.text) || crate::providers::metadata::is_credit_or_meta_line(line.text.trim()) {
+            continue;
+        }
+        source_index.entry(align_tokens(&line.text).join(" ")).or_default().push(idx);
+    }
+    let exact: Vec<&[usize]> = cue_bounds.iter().map(|&(lo, hi)| {
+        let key = tokens[lo..hi].iter().map(|t| t.norm.as_str()).collect::<Vec<_>>().join(" ");
+        source_index.get(&key).map_or(&[][..], Vec::as_slice)
+    }).collect();
+    let mut occurrences: HashMap<usize, Vec<usize>> = HashMap::new();
+    for c in 0..cue_bounds.len() - 2 {
+        if (c..c + 2).any(|i| {
+            let (first, hi) = cue_bounds[i];
+            let (lo, next_hi) = cue_bounds[i + 1];
+            hi == 0 || lo == next_hi || hi != lo
+                || tokens[lo].start_sec - tokens[first].start_sec < 0.25
+                || tokens[lo].start_sec - tokens[hi - 1].end_sec > 8.
+        }) {
+            continue;
+        }
+        let mut matches = exact[c].iter().copied().filter(|idx| {
+            exact[c + 1].contains(&(idx + 1)) && exact[c + 2].contains(&(idx + 2))
+        });
+        if let Some(idx) = matches.next() {
+            if matches.next().is_none() {
+                occurrences.entry(idx).or_default().push(c);
+            }
+        }
+    }
+    // Process in video order, including when the same source text appears again later.
+    let mut blocks = Vec::new();
+    for (idx, starts) in occurrences {
+        let first = starts[0];
+        let last = *starts.last().unwrap();
+        if last - first >= 3
+            && tokens[cue_bounds[last].0].start_sec >= tokens[cue_bounds[first + 2].1 - 1].end_sec - 0.05
+            && tokens[cue_bounds[last].0].start_sec - tokens[cue_bounds[first].0].start_sec >= 1.5
+        {
+            blocks.extend(starts.into_iter().map(|c| (c, idx)));
+        }
+    }
+    blocks.sort_unstable();
+    blocks
+}
+
+fn recover_exact_repeated_blocks(
+    lines: &[SyncedLine],
+    cues: &[YoutubeCaptionCue],
+    tokens: &[TimedToken],
+    cue_bounds: &[(usize, usize)],
+    confirmed: &mut Vec<(usize, usize, usize, bool)>,
+) {
+    for (c, idx) in exact_repeated_blocks(lines, tokens, cue_bounds) {
+        let spans = (0..3).map(|i| {
+            let (lo, hi) = cue_bounds[c + i];
+            (lo, hi, idx + i, valid_offsets(&cues[c + i]))
+        }).collect::<Vec<_>>();
+        if spans.iter().any(|&(lo, hi, idx, _)| {
+            confirmed.iter().any(|&(a, b, j, _)| lo < b && a < hi && (a, b, j) != (lo, hi, idx))
+        }) {
+            continue;
+        }
+        for span in spans {
+            if !confirmed.contains(&span) {
+                confirmed.push(span);
+            }
+        }
+    }
+    confirmed.sort_unstable_by_key(|s| s.0);
 }
 
 fn contextual_margin(
@@ -1734,20 +1835,7 @@ pub fn hybrid_cc(
     }
 
     // Precompute token bounds `(lo, hi)` for each cue index present in `tokens`.
-    let mut cue_bounds: Vec<(usize, usize)> = vec![(0, 0); cues.len()];
-    {
-        let mut idx = 0;
-        while idx < tokens.len() {
-            let cid = tokens[idx].cue_idx;
-            let end = idx
-                + tokens[idx..]
-                    .iter()
-                    .take_while(|t| t.cue_idx == cid)
-                    .count();
-            cue_bounds[cid] = (idx, end);
-            idx = end;
-        }
-    }
+    let cue_bounds = cue_token_bounds(tokens, cues.len());
 
     // Resolve non-overlapping confirmed spans without splitting cues that lack valid word offsets.
     let mut confirmed: Vec<(usize, usize, usize, bool)> = Vec::new();
@@ -1793,6 +1881,7 @@ pub fn hybrid_cc(
         confirmed.push((lo, hi, c.line_idx, all_offsets));
         prev_end = hi;
     }
+    recover_exact_repeated_blocks(lines, cues, tokens, &cue_bounds, &mut confirmed);
 
     // Interleave unconfirmed fallback regions (split by cue) and confirmed online lines.
     struct HybridSpan<'a> {
@@ -2303,6 +2392,22 @@ mod tests {
         assert_eq!(res.mode, SyncMethod::YtCcVerified);
     }
 
+    #[test]
+    fn hybrid_recovers_extra_exact_repeated_block_with_online_text() {
+        let mut lines = parse_lrc_full("[00:00]Unique opening amber pattern\n[00:04]Copper river sample alpha\n[00:08]Indigo garden sample bravo\n[00:12]Silver mountain sample charlie\n[00:16]Unique closing violet signal", 20.).lines;
+        lines[1].secondary = Some("synthetic translation".into());
+        let cues = [0, 1, 2, 3, 1, 2, 3, 4].iter().enumerate()
+            .map(|(i, &j)| make_cue(i as f64 * 4., 3., &lines[j].text))
+            .collect::<Vec<_>>();
+        let h = hybrid_cc(&lines, &cues, &PreparedCcIndex::build(&cues).unwrap(), false).unwrap();
+        assert_eq!(h.synced.lines.len(), cues.len());
+        for idx in [1, 4] {
+            assert_eq!(h.sources[idx], LineTimingSource::Cue);
+            assert_eq!(h.synced.lines[idx].secondary.as_deref(), Some("synthetic translation"));
+        }
+        assert_eq!(h.synced.lines[4].start_time, 16.);
+        assert!(h.info.time_map.is_identity());
+    }
     #[test]
     fn hybrid_cc_keeps_confirmed_lines_across_cues_within_segmented_cues_and_repeated_chorus() {
         let raw = "\

@@ -22,6 +22,12 @@ pub(super) fn fingerprint(cues: &[YoutubeCaptionCue], lang: Option<&str>, asr: b
     h.finish()
 }
 
+// Keep the existing bounded CC cache storage but invalidate mappings accepted
+// before coverage/repeat checks were introduced. No user/manual maps are removed.
+fn alignment_key(video: &str, index: usize, raw_lrc: &str, cc_hash: &str) -> String {
+    format!("cc2|r1|{video}|{index}|{}|{cc_hash}", crate::config::fnv1a_hex(raw_lrc))
+}
+
 struct Request {
     generation: u64,
     token: u64,
@@ -146,11 +152,24 @@ fn evaluate(job: &Request) -> Option<AlignmentDecision> {
             });
         }
     }
-    let h = hybrid_cc(&parsed.lines, &cc.cues, &prep, cc.is_asr)?;
+    let mut h = hybrid_cc(&parsed.lines, &cc.cues, &prep, cc.is_asr)?;
     let best_cc_score = scores.iter().flatten().copied().fold(0.0_f64, f64::max);
     if h.info.matched_lines == 0 && !(job.allow_timed && best_cc_score >= 0.60) {
         return None;
     }
+    // A partial transcript is not evidence that the remaining timed lyrics were cut.
+    // The verified-map path above preserves all source words even with sparse captions.
+    // Below that confidence level, prefer the existing timed timeline to a substantially
+    // shorter reconstruction. Gate on word counts, not cue/line counts: segmented
+    // captions can produce more lines than the original while still losing most words.
+    if !cand.is_plain && h.synced.bubbles.len() * 4 < parsed.bubbles.len() * 3 {
+        logger::log_info(&format!(
+            "CC v2 coverage rejected: output {}/{} source words, {}/{} source lines",
+            h.synced.bubbles.len(), parsed.bubbles.len(), h.synced.lines.len(), parsed.lines.len()
+        ));
+        return None;
+    }
+    h.info.summary_label.push_str(&format!(" · gốc {} câu", parsed.lines.len()));
     Some(AlignmentDecision {
         index,
         scores,
@@ -166,13 +185,8 @@ impl AppState {
         let Some(c) = self.track.candidate_pool.get(active) else {
             return false;
         };
-        let key = format!(
-            "cc2|{}|{}|{}|{:x}",
-            cc.video_id,
-            active,
-            crate::config::fnv1a_hex(&c.raw_lrc),
-            fingerprint(&cc.cues, cc.lang.as_deref(), cc.is_asr)
-        );
+        let key = alignment_key(&cc.video_id, active, &c.raw_lrc,
+            &format!("{:x}", fingerprint(&cc.cues, cc.lang.as_deref(), cc.is_asr)));
         if !force && self.track.last_auto_aligned_key == key {
             return false;
         }
@@ -361,13 +375,8 @@ impl AppState {
                 .is_empty()
                 .then_some(d.info.median_residual_sec)
         ));
-        self.track.last_auto_aligned_key = format!(
-            "cc2|{}|{}|{}|{}",
-            r.video,
-            d.index,
-            crate::config::fnv1a_hex(&cand.raw_lrc),
-            r.key.rsplit('|').next().unwrap_or_default()
-        );
+        self.track.last_auto_aligned_key = alignment_key(&r.video, d.index, &cand.raw_lrc,
+            r.key.rsplit('|').next().unwrap_or_default());
         if self.track.cc_sources.is_empty() {
             self.persist_current_time_map();
         }
@@ -431,6 +440,57 @@ mod tests {
             pool,
             count: 5,
         }
+    }
+    #[test]
+    fn new_alignment_cache_identity_does_not_reuse_pre_repeat_maps() {
+        let old = format!("cc2|id|0|{}|abc", crate::config::fnv1a_hex("fixture"));
+        let new = alignment_key("id", 0, "fixture", "abc");
+        assert_ne!(new, old);
+        assert!(new.starts_with("cc2|r1|"));
+        assert!(new.ends_with("|abc"));
+        assert_ne!(new, alignment_key("id", 1, "fixture", "abc"));
+    }
+    #[test]
+    fn sparse_cc_cannot_replace_full_timed_lyrics() {
+        let mut job = synthetic(32);
+        // Only six distant lines survive ASR. A non-affine shift prevents verified mapping.
+        job.cc.cues = [0, 2, 7, 9, 21, 27]
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| {
+                let mut cue = job.cc.cues[idx].clone();
+                cue.start_ms += [0., 800., 3000., 1800., 5400., 1000.][i];
+                cue
+            })
+            .collect();
+        job.cc.is_asr = true;
+        assert!(evaluate(&job).is_none(), "sparse CC must not erase timed provider lines");
+
+        // Plain lyrics have no source timing to preserve; a partial CC remains useful.
+        for (_, candidate) in &mut job.pool {
+            candidate.is_plain = true;
+            candidate.raw_lrc = candidate.raw_lrc.lines()
+                .filter_map(|l| l.split_once(']').map(|(_, text)| text.trim()))
+                .collect::<Vec<_>>().join("\n");
+        }
+        let plain = evaluate(&job).expect("plain can use measured partial CC");
+        assert_eq!(plain.info.mode, crate::align::SyncMethod::HybridCc);
+        assert_eq!(plain.synced.lines.len(), 6);
+    }
+    #[test]
+    fn extra_confirmed_block_prevents_identity_map_from_hiding_tail_occurrence() {
+        let mut job = synthetic(18);
+        for (i, idx) in (5..8).enumerate() {
+            let mut cue = job.cc.cues[idx].clone();
+            cue.start_ms = (18 + i) as f64 * 4000.;
+            job.cc.cues.push(cue);
+        }
+        job.duration = 84.;
+        let d = evaluate(&job).expect("repeat has enough CC evidence");
+        assert_eq!(d.info.mode, crate::align::SyncMethod::HybridCc);
+        assert_eq!(d.synced.lines.len(), 21);
+        assert_eq!(d.sources[18], LineTimingSource::Cue);
+        assert_eq!(d.synced.lines[18].start_time, 72.);
     }
     #[test]
     fn worker_switches_to_hybrid_for_a_local_five_second_error() {

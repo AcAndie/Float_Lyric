@@ -84,12 +84,23 @@
 
 ## Cách dùng nhanh (Quick Start)
 
+**Phiên bản v0.6.0 · Extension 1.7.0:** xem [ghi chú phiên bản](docs/releases/v0.6.0.md). Sau khi chạy `scripts/package-release.ps1`, mở `float-lyric.exe` ngay ở thư mục gốc dự án (bản sao đúng hash của release). Gửi người thử file `dist/FloatLyric-v0.6.0-win64.zip`, không cần gửi repo hoặc thư mục `native/target`. Giải nén đầy đủ để exe và `youtube-extension/` nằm cùng cấp.
+
 1. Tải gói `FloatLyric-v*-win64.zip` (hoặc `float-lyric.exe`) từ [Releases](../../releases) và giải nén vào một thư mục cố định có quyền ghi (VD: `D:\FloatLyric\`), sau đó chạy **`float-lyric.exe`**.
    > **Lưu ý Windows SmartScreen**: Vì file `.exe` mã nguồn mở chưa ký chứng chỉ số thương mại, Windows có thể hiện cảnh báo *Windows protected your PC* ở lần chạy đầu — chọn **More info → Run anyway** (hoặc tự biên dịch trực tiếp từ mã nguồn bên dưới).
 2. *(Khuyên dùng cho YouTube / YouTube Music / Chỉnh App trực quan)* Cài Extension cho Chrome / Edge:
    - Mở `chrome://extensions` (hoặc `edge://extensions`)
    - Bật **Developer mode (Chế độ dành cho nhà phát triển)**
    - Chọn **Load unpacked (Tải tiện ích đã giải nén)** → trỏ vào thư mục `youtube-extension/`.
+
+### Góp ý thử nghiệm
+
+1. Khi gặp lỗi (hoặc đoạn hoạt động tốt), mở popup → **Ghi nhận góp ý** ngay tại thời điểm đó. Không cần chờ mở trang nhập liệu rồi mới chụp mốc.
+2. Chọn loại phản hồi, mô tả sai lệch, kỳ vọng và lần nghe đầu/nghe lại; chọn **Lưu nhận xét** hoặc **Lưu & copy báo cáo**. Có thể mở link kèm mốc để xem lại.
+3. Mở **Đã lưu** → **Copy tất cả** để gom các nhận xét đã lưu. Dữ liệu chỉ nằm trong trình duyệt, không tự gửi; xem trước nội dung rồi dán gửi cho tác giả. Xóa từng ghi nhận khi không cần nữa. Không xóa dữ liệu extension trước khi copy báo cáo.
+4. Sau khi cập nhật extension, Reload trong trang quản lý tiện ích; nếu tab cũ chưa lấy được mốc, tải lại tab YouTube. Nút **Copy chẩn đoán (log)** trong Cài đặt là chức năng nâng cao riêng, cần xem nội dung trước khi chia sẻ.
+
+[Thiết kế và kiểm chứng](docs/superpowers/plans/2027-01-02-tester-feedback.md).
 
 ---
 

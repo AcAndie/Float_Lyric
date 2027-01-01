@@ -59,11 +59,15 @@ impl AppState {
                         ""
                     };
                     format!(
-                        "{mark}{} ({}, {:.0}s, đồng thuận {}{cc_pct})",
+                        "{mark}{} ({}, {:.0}s, đồng thuận {}{cc_pct}, score {:.0}, title {:.0}%, artist {:.0}%, ref={})",
                         provider_display_name(&c.provider),
                         format_label(c.format),
                         c.matched_duration.unwrap_or(c.duration),
-                        c.consensus_count + 1
+                        c.consensus_count + 1,
+                        c.match_score,
+                        c.title_sim * 100.,
+                        c.artist_sim * 100.,
+                        c.is_reference_fallback
                     )
                 })
                 .collect::<Vec<_>>()
@@ -241,6 +245,25 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         AppRemoteState {
             ok: true,
             app_version: env!("CARGO_PKG_VERSION"),
+            feedback_context: crate::bridge_http::FeedbackContext {
+                build_label: "2027-01-02-feedback1",
+                video_id: if self.source.ext_driving {
+                    self.source.last_ext_video_id.clone()
+                } else {
+                    String::new()
+                },
+                tab_id: self.source.active_ext_tab_id.filter(|_| self.source.ext_driving),
+                media_position_sec: self.clock.current_time(),
+                media_duration_sec: self.clock.duration,
+                lyric_position_sec: eff_t,
+                dsp_summary: self.audio_dsp_diag_summary(),
+                cc_summary: if self.track.cc_sources.is_empty() {
+                    format!("fetch={} | map={:?}", self.track.cc_fetch_state, self.track.current_time_map.effective_auto_sync_source())
+                } else {
+                    let fallback = self.track.cc_sources.iter().filter(|s| **s == crate::align::LineTimingSource::Fallback).count();
+                    format!("Hybrid: online={} | CC fallback={}", self.track.cc_sources.len() - fallback, fallback)
+                },
+            },
             track_title: self.track.title.clone(),
             track_artist: self.track.artist.clone(),
             source_badge: self.track.source_badge.clone(),

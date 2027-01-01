@@ -1130,6 +1130,22 @@
         sendResponse({ ok: true, videoId: getVideoId() });
         return false;
       }
+      if (msg.type === 'FL_YT_FEEDBACK_SNAPSHOT') {
+        const st = readMediaState();
+        // Capture raw video position rather than the chapter-relative bridge clock.
+        // An ad, loading player or unstable ID must never masquerade as song timing.
+        if (!st || st.isAd || !/^[A-Za-z0-9_-]{11}$/.test(st.videoId)) {
+          sendResponse({ ok: false, reason: st?.isAd ? 'ad' : 'unavailable' });
+          return false;
+        }
+        const chapter = tracklistVideoId === st.videoId ? findActiveTrackForTime(st.position) : null;
+        sendResponse({ ok: true, videoId: st.videoId, title: st.title, artist: st.artist,
+          position: st.position, duration: st.duration, playbackRate: st.playbackRate,
+          isPlaying: st.isPlaying, sourceSite: st.sourceSite, capturedAtMs: st.capturedAtMs,
+          chapterIdx: chapter?.track.idx ?? null, chapterPosition: chapter?.relativePos ?? null,
+          ccEnabled: isYoutubeCcToggleOn(), ccFetchState: cachedVideoId === st.videoId ? cachedCcFetchState : '' });
+        return false;
+      }
       if (msg.type === 'FL_YT_TOGGLE_PLAY') {
         const vidEl = findMainVideo();
         if (vidEl) {

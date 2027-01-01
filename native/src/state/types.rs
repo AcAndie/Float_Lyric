@@ -152,6 +152,7 @@ impl TrackSessionState {
 pub struct DspSessionState {
     pub capture_state: AudioCaptureState,
     pub track_gen: u64,
+    pub seek_epoch: u64,
     pub active_session_mode: Option<crate::audio_capture::DspSessionMode>,
     pub active_session_key: String,
     pub cc_grace_started_at: Option<Instant>,
@@ -166,6 +167,7 @@ pub struct DspSessionState {
     pub word_cache_complete: bool,
     pub learned_from_cache: bool,
     pub applied_word_timings: bool,
+    pub source_word_timings: HashMap<usize, (f64, f64, f32)>,
     pub eligible_line_count: usize,
     pub learned_confidences: HashMap<usize, f32>,
     pub session_learned_words: HashMap<usize, (Option<String>, CachedLineWords)>,
@@ -179,6 +181,7 @@ impl DspSessionState {
         Self {
             capture_state: AudioCaptureState::Idle,
             track_gen: 0,
+            seek_epoch: 0,
             active_session_key: String::new(),
             active_session_mode: None,
             cc_grace_started_at: None,
@@ -193,6 +196,7 @@ impl DspSessionState {
             word_cache_complete: false,
             learned_from_cache: false,
             applied_word_timings: false,
+            source_word_timings: HashMap::new(),
             eligible_line_count: 0,
             learned_confidences: HashMap::new(),
             session_learned_words: HashMap::new(),
@@ -205,6 +209,7 @@ impl DspSessionState {
     pub fn reset_session(&mut self) {
         commit_worker_audible_progress(&mut self.session_audible_sec, &mut self.worker_audible_sec);
         self.track_gen = self.track_gen.wrapping_add(1);
+        self.seek_epoch = 0;
         self.session_time_map = None;
         self.pause_hold_sec = None;
         self.plain_pos = None;
@@ -220,6 +225,7 @@ impl DspSessionState {
         self.word_cache_complete = false;
         self.learned_from_cache = false;
         self.applied_word_timings = false;
+        self.source_word_timings.clear();
         self.eligible_line_count = 0;
         self.learned_confidences.clear();
         self.session_learned_words.clear();

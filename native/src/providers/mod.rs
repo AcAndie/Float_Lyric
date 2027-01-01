@@ -1204,7 +1204,35 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
     hyps
 }
 
+/// Extract a named remixer only from explicit version suffixes.
+pub(crate) fn named_remix_descriptor(raw: &str) -> Option<String> {
+    let mut segments = extract_bracket_segments(raw);
+    segments.extend(raw.split('|').skip(1).map(|s| s.split(['(', '[']).next().unwrap_or(s).to_string()));
+    for segment in segments {
+        let (words, _) = normalized_word_pad(&segment);
+        if let Some(i) = words.iter().position(|w| w == "remix") {
+            let name = &words[..i];
+            if (1..=5).contains(&name.len()) && !name.iter().any(|w| matches!(w.as_str(), "official" | "lyrics" | "video" | "audio" | "speed" | "slowed" | "extended" | "original" | "nightcore")) {
+                return Some(name.join(" "));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn matches_named_remix(label: &str, name: &str) -> bool {
+    let (_, padded) = normalized_word_pad(label);
+    padded.contains(&format!(" {name} remix "))
+}
+
+pub(crate) fn conflicts_named_remix(label: &str, name: Option<&str>) -> bool {
+    name.is_some_and(|name| detect_version_tags(label).contains("remix") && !matches_named_remix(label, name))
+}
+
 fn extract_remix_descriptor(raw_title: &str, query_tags: &HashSet<&'static str>) -> Option<String> {
+    if let Some(name) = named_remix_descriptor(raw_title) {
+        return Some(format!("{name} remix"));
+    }
     for seg in extract_bracket_segments(raw_title) {
         let seg_tags = detect_version_tags(&seg);
         if !seg_tags.is_empty() {
@@ -1299,7 +1327,8 @@ pub fn track_signature(title: &str, artist: &str) -> String {
     } else {
         let mut sorted: Vec<&'static str> = tags.into_iter().collect();
         sorted.sort_unstable();
-        format!("{base}|v:{}", sorted.join(","))
+        let remix = named_remix_descriptor(title).map(|n| format!("|mix:{n}")).unwrap_or_default();
+        format!("{base}|v:{}{remix}", sorted.join(","))
     }
 }
 
@@ -1322,7 +1351,7 @@ pub fn track_offset_key(sig: &str, duration: f64) -> String {
 }
 
 pub fn track_cache_key(sig: &str, duration: f64, pcfg: ProviderConfig) -> String {
-    format!("v3|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
+    format!("v3|r2|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
 }
 
 #[cfg(test)]

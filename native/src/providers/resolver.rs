@@ -12,7 +12,7 @@ use crate::providers::metadata::{
 use crate::providers::{
     artist_similarity, classify_version_kind, clean_artist_text, clean_single_text,
     detect_version_tags, generate_search_plan, is_likely_reup_channel, strip_vietnamese_diacritics,
-    token_similarity, version_tag_penalty, VersionKind,
+    token_similarity, version_tag_penalty, VersionKind, named_remix_descriptor, matches_named_remix,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -177,6 +177,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
             let provider_priority = default_provider_priority_for_lang(expected_lang, version_kind);
             let ov_plan = generate_search_plan(&tt, "");
             let remix_hyps = build_remix_hyps(&base_hyps, &ov_plan.remix_hyps, &query_tags);
+            let requested_remix = named_remix_descriptor(&tt).or_else(|| named_remix_descriptor(&ctx.title));
             return ResolvedTrack {
                 canonical_title: tt,
                 canonical_artist: aa.clone(),
@@ -184,6 +185,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
                 canonical_duration: if ctx.duration > 5.0 { Some(ctx.duration) } else { None },
                 base_hyps,
                 remix_hyps,
+                requested_remix,
                 query_tags,
                 version_kind,
                 expected_lang,
@@ -201,8 +203,32 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
     let mut artist_trusted = false;
     let mut resolve_source = "Tiêu đề".to_string();
 
-    // 1. YouTube Official Content ID ("Music in this video") — audio-fingerprinted truth!
-    if let Some(ref ma) = ctx.music_attribution {
+    let plan = generate_search_plan(&ctx.title, &ctx.artist);
+    // Content ID can describe a different track by the same artist. Different
+    // scripts alone are not a contradiction (e.g. transliteration).
+    let conflicting_pair = ctx.music_attribution.as_ref().and_then(|ma| {
+        let attribution_title = clean_single_text(&ma.track);
+        let attribution_artist = clean_artist_text(&ma.artist);
+        let explicit_pair = ctx.title.contains(" - ") || ctx.title.contains(" – ") || ctx.title.contains(" — ");
+        let comparable: Vec<_> = plan.base_hyps.iter().filter(|(t, a)| {
+            !a.is_empty() && artist_similarity(a, &attribution_artist) >= 0.80
+                && has_cjk_or_kana_or_hangul(t) == has_cjk_or_kana_or_hangul(&attribution_title)
+        }).collect();
+        if explicit_pair && !attribution_title.is_empty() && !comparable.is_empty()
+            && comparable.iter().all(|(t, _)| token_similarity(t, &attribution_title) < 0.45) {
+            comparable.first().map(|p| (*p).clone())
+        } else { None }
+    });
+    if let Some((t, a)) = conflicting_pair.as_ref() {
+        logger::log_info("Music attribution conflicts with explicit song/artist pair; keeping video identity");
+        canonical_title = t.clone();
+        canonical_artist = a.clone();
+        artist_trusted = !a.is_empty();
+        push_unique_hyp(&mut base_hyps, t.clone(), a.clone());
+    }
+
+    // 1. YouTube Official Content ID ("Music in this video")
+    if let Some(ma) = ctx.music_attribution.as_ref().filter(|_| conflicting_pair.is_none()) {
         let ma_t = clean_single_text(&ma.track);
         let ma_a = clean_artist_text(&ma.artist);
         if !ma_t.is_empty() {
@@ -276,7 +302,6 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
     }
 
     // 4. Smart Title/Artist Parser hypotheses
-    let plan = generate_search_plan(&ctx.title, &ctx.artist);
     for (ht, ha) in &plan.base_hyps {
         push_unique_hyp(&mut base_hyps, ht.clone(), ha.clone());
     }
@@ -340,6 +365,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         canonical_duration: if ctx.duration > 5.0 { Some(ctx.duration) } else { None },
         base_hyps,
         remix_hyps,
+        requested_remix: named_remix_descriptor(&ctx.title),
         query_tags: plan.query_tags,
         version_kind: plan.version_kind,
         expected_lang,
@@ -353,7 +379,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
 /// Decides whether Stage B (free iTunes + Deezer catalog canonicalization) should run.
 /// Skips Spotify/Apple Music tracks with trusted album metadata and YouTube Content ID / manual overrides.
 pub fn should_query_catalog(ctx: &TrackContext, local: &ResolvedTrack) -> bool {
-    if ctx.manual_override.is_some() || ctx.music_attribution.is_some() {
+    if ctx.manual_override.is_some() || local.resolve_source == "YouTube Music ID" {
         return false;
     }
     if local.resolve_source == "Mô tả video" && local.artist_trusted {
@@ -565,6 +591,9 @@ fn score_catalog_candidate(
     local: &ResolvedTrack,
     target_dur: Option<f64>,
 ) -> Option<f64> {
+    if local.requested_remix.as_deref().is_some_and(|name| !matches_named_remix(&format!("{} {}", cand.title, cand.album), name)) {
+        return None;
+    }
     let cand_title_clean = clean_single_text(&cand.title);
     let cand_artist_clean = clean_artist_text(&cand.artist);
     if cand_title_clean.is_empty() || cand_artist_clean.is_empty() {
@@ -637,8 +666,7 @@ pub async fn resolve_local_and_catalog(
         return resolved;
     }
 
-    let (h0_t, h0_a) = resolved
-        .base_hyps
+    let (h0_t, h0_a) = (if resolved.requested_remix.is_some() { &resolved.remix_hyps } else { &resolved.base_hyps })
         .first()
         .cloned()
         .unwrap_or_else(|| (resolved.canonical_title.clone(), resolved.canonical_artist.clone()));
@@ -652,7 +680,7 @@ pub async fn resolve_local_and_catalog(
     }
 
     let cache_key = format!(
-        "cat_v1|{}|{}",
+        "cat_v2|{}|{}",
         strip_vietnamese_diacritics(&term),
         if ctx.duration > 5.0 {
             (ctx.duration / 15.0).round() as i32
@@ -830,6 +858,45 @@ fn apply_catalog_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_title_beats_conflicting_same_artist_attribution() {
+        let ctx = TrackContext {
+            title: "[Lyrics+Vietsub] Cry For Me - Michita ft. Ami".into(),
+            artist: "DREAMY".into(),
+            video_id: "synthetic-video".into(),
+            music_attribution: Some(crate::providers::metadata::MusicAttribution {
+                track: "Ozora Crystal".into(), artist: "MiChita".into(), ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved = resolve_local(&ctx);
+        assert_eq!(resolved.canonical_title.to_lowercase(), "cry for me");
+        assert!(resolved.expected_iso_lang.is_empty());
+        assert!(resolved.base_hyps.iter().all(|(t, _)| !t.eq_ignore_ascii_case("Ozora Crystal")));
+        assert!(should_query_catalog(&ctx, &resolved));
+    }
+
+    #[test]
+    fn named_remix_must_match_catalog_and_cache_identity() {
+        let ctx = TrackContext {
+            title: "Payphone - Maroon 5 | Vicetone Remix (Lyrics + Vietsub)".into(),
+            artist: "Top Tik Tok".into(),
+            ..Default::default()
+        };
+        let local = resolve_local(&ctx);
+        assert_eq!(local.requested_remix.as_deref(), Some("vicetone"));
+        assert!(local.remix_hyps[0].0.to_lowercase().contains("vicetone remix"));
+        let mut cand = CatalogCandidate {
+            title: "Payphone (Supreme Cuts Remix)".into(), artist: "Maroon 5".into(), album: String::new(), duration: Some(240.0), source: "test"
+        };
+        assert!(score_catalog_candidate(&cand, &ctx.title, &local, Some(240.0)).is_none());
+        cand.title = "Payphone (Vicetone Remix)".into();
+        assert!(score_catalog_candidate(&cand, &ctx.title, &local, Some(240.0)).is_some());
+        assert!(crate::providers::conflicts_named_remix("Payphone (Supreme Cuts Remix)", local.requested_remix.as_deref()));
+        assert!(!crate::providers::conflicts_named_remix("Payphone", local.requested_remix.as_deref()));
+        assert_ne!(crate::providers::track_signature(&ctx.title, &ctx.artist), crate::providers::track_signature("Payphone - Maroon 5 | Supreme Cuts Remix", &ctx.artist));
+    }
 
     #[test]
     fn test_deezer_error_json_detected() {

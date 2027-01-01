@@ -115,11 +115,26 @@ pub struct DiagnosticsResponse {
     pub report_text: String,
 }
 
+/// Minimal structured snapshot for deliberate tester feedback; no raw lyrics/logs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackContext {
+    pub build_label: &'static str,
+    pub video_id: String,
+    pub tab_id: Option<i64>,
+    pub media_position_sec: f64,
+    pub media_duration_sec: f64,
+    pub lyric_position_sec: f64,
+    pub dsp_summary: String,
+    pub cc_summary: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppRemoteState {
     pub ok: bool,
     pub app_version: &'static str,
+    pub feedback_context: FeedbackContext,
     pub track_title: String,
     pub track_artist: String,
     pub source_badge: String,

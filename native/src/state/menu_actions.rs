@@ -2,9 +2,6 @@ use super::*;
 
 impl AppState {
     pub fn clear_all_caches(&mut self) {
-        if self.dsp.applied_word_timings {
-            self.restore_active_candidate_lrc_bubbles();
-        }
         self.reset_dsp_word_cache_state();
         self.reset_audio_dsp_session();
         self.update_dsp_status_badge();

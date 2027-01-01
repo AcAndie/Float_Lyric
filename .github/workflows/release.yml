@@ -47,7 +47,7 @@ jobs:
       - name: Verify Chrome extension syntax, manifest, and DOM integrity
         shell: pwsh
         run: |
-          foreach ($f in @('background.js','content.js','injected.js','popup.js')) {
+          foreach ($f in @('background.js','content.js','injected.js','popup.js','feedback-core.js','feedback.js')) {
             node --check "youtube-extension/$f"
             if ($LASTEXITCODE -ne 0) { throw "node --check failed on $f" }
           }
@@ -103,16 +103,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Playback checks failed" }
           node tests/tracklist-cc.cjs
           if ($LASTEXITCODE -ne 0) { throw "Tracklist CC verification failed" }
+          node tests/feedback.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Feedback verification failed" }
 
       - name: Build & Package Release ZIP
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1
 
+      - name: Locate version-specific release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: release_notes
+        shell: pwsh
+        run: |
+          $path = "docs/releases/$env:GITHUB_REF_NAME.md"
+          if (Test-Path -LiteralPath $path -PathType Leaf) {
+            "path=$path" >> $env:GITHUB_OUTPUT
+          } else {
+            "path=" >> $env:GITHUB_OUTPUT
+          }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: Float Lyric ${{ github.ref_name }}
+          body_path: ${{ steps.release_notes.outputs.path }}
+          draft: false
+          prerelease: false
+          make_latest: true
           generate_release_notes: true
           files: |
             dist/FloatLyric-*-win64.zip

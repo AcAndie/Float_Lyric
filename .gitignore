@@ -1,4 +1,5 @@
 native/target/
+/float-lyric.exe
 dist/
 *.log
 *.crx

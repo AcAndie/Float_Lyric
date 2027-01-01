@@ -24,8 +24,8 @@ use crate::config::{
     resolve_cache_dir, save_config, set_autostart_enabled, AppConfig, DisplayMode, ThemeId,
 };
 use crate::dsp_sync::{
-    delete_dsp_word_cache_in, dsp_word_cache_key, load_dsp_word_cache_in, normalized_chorus_key,
-    propagate_learned_line_to_lyrics, save_dsp_word_cache_in, CachedLineWords, DspLockKind,
+    delete_dsp_word_cache_in, dsp_word_cache_key, load_dsp_word_cache_in,
+    apply_learned_line_to_lyrics, save_dsp_word_cache_in, CachedLineWords, DspLockKind,
     DspWordCacheEntry, LearnedLineUpdate, PauseGateEvent, DSP_WORD_CACHE_MIN_AUDIBLE_SEC,
 };
 use crate::logger;
@@ -304,7 +304,23 @@ pub(super) fn apply_worker_none_fallbacks(
         track.sync_status_badge = "Lời thuần (ước lượng thời gian)".into();
         return None;
     }
-    if let Some(hint) = track.pending_provider_sync_hint.clone() {
+    let source = track.current_time_map.effective_auto_sync_source();
+    // A verified media-domain map may be identity (e.g. Hybrid). Never apply a
+    // studio-to-studio offset or a duration ratio on top of a CC or DSP lock.
+    if matches!(source, AutoSyncSource::YoutubeCc | AutoSyncSource::AudioDsp) {
+        return None;
+    }
+    let estimated_rate = if track.is_reference_fallback
+        && track.current_version_kind == VersionKind::LinearTempoShift
+    {
+        track.reference_orig_duration
+            .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, duration))
+    } else {
+        None
+    };
+    // Peer offsets describe the reference studio clock, not the speed-shifted video.
+    // An explicit linear edit with known reference duration takes precedence.
+    if let Some(hint) = track.pending_provider_sync_hint.clone().filter(|_| estimated_rate.is_none()) {
         track.current_time_map = hint.time_map;
         track.current_offset_ms = track.current_time_map.offset_ms;
         track.sync_status_badge = hint.summary_label;
@@ -324,10 +340,7 @@ pub(super) fn apply_worker_none_fallbacks(
     }
     if track.is_reference_fallback && track.current_time_map.is_identity() {
         if track.current_version_kind == VersionKind::LinearTempoShift {
-            if let Some(auto_rate) = track
-                .reference_orig_duration
-                .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, duration))
-            {
+            if let Some(auto_rate) = estimated_rate {
                 track.current_time_map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(auto_rate);
                 track
                     .current_time_map
@@ -790,8 +803,10 @@ impl AppState {
                 {
                     self.dsp.pause_hold_sec = None;
                     self.renderer.reset_prosody();
+                    self.dsp.seek_epoch = self.dsp.seek_epoch.wrapping_add(1);
                     self.audio_ctrl.sync_clock(
                         self.dsp.track_gen,
+                        self.dsp.seek_epoch,
                         self.clock.current_time(),
                         self.clock.playback_rate(),
                         true,
@@ -866,6 +881,8 @@ impl AppState {
         };
         self.track.drift_warning.is_none()
             && self.track.cc_sources.is_empty()
+            && !self.track.current_time_map.is_user_customized()
+            && !self.source.ext_has_captions
             && cand.format == LyricFormat::Lrc
             && !cand.is_plain
             && cand.provider != "override"
@@ -884,41 +901,26 @@ impl AppState {
             &self.track.sig,
             self.clock.duration,
             &cand.provider,
-            &format!("v2|{}|{:?}|{}", self.track.last_auto_aligned_key, self.track.current_time_map, cand.raw_lrc),
+            &word_cache_timeline_identity(&self.track.lines, &self.track.last_auto_aligned_key, &self.track.current_time_map, &cand.raw_lrc),
         ))
     }
 
     pub(crate) fn reset_dsp_word_cache_state(&mut self) {
+        self.restore_source_word_timings();
         self.dsp.reset_word_cache_state();
     }
 
-    fn restore_active_candidate_lrc_bubbles(&mut self) {
-        let Some(cand) = self
-            .track
-            .candidate_pool
-            .get(self.track.active_candidate_idx)
-            .cloned()
-        else {
-            return;
-        };
-        let fmt = if cand.is_plain {
-            LyricFormat::Plain
-        } else {
-            cand.format
-        };
-        let dur_hint = if self.clock.duration > 5.0 {
-            self.clock.duration
-        } else {
-            cand.duration
-        };
-        let restored = parse_any_lyrics(&cand.raw_lrc, fmt, cand.secondary_lrc.as_deref(), dur_hint);
-        if !restored.bubbles.is_empty() {
-            self.track.bubbles = restored.bubbles;
-            self.track.lines = restored.lines;
-            self.renderer.clear_word_cache();
+    fn remember_source_word_timings(&mut self, line_idx: usize) {
+        if let Some(line) = self.track.lines.get(line_idx) {
+            remember_word_timings(line, &self.track.bubbles, &mut self.dsp.source_word_timings);
         }
     }
-
+    fn restore_source_word_timings(&mut self) {
+        if restore_word_timings(&mut self.track.bubbles, &mut self.dsp.source_word_timings) {
+            self.renderer.clear_word_cache();
+        }
+        self.dsp.applied_word_timings = false;
+    }
     pub(crate) fn apply_dsp_word_cache_if_eligible(&mut self) {
         if !self.cfg.auto_sync_with_audio
             || !self.track.has_online_lyrics
@@ -934,18 +936,20 @@ impl AppState {
         if key == self.dsp.word_cache_key {
             return;
         }
-        self.dsp.reset_word_cache_state();
+        self.reset_dsp_word_cache_state();
         self.dsp.word_cache_key = key.clone();
         self.dsp.eligible_line_count =
             count_eligible_word_lines(&self.track.lines, &self.track.bubbles);
 
         if let Some(entry) = load_dsp_word_cache_in(&dsp_word_cache_dir(), &key) {
+
             let (confs, applied) = apply_dsp_word_cache_entry(
                 &self.track.lines,
                 &mut self.track.bubbles,
                 &entry,
+                &mut self.dsp.source_word_timings,
             );
-            self.dsp.word_cache_complete = entry.complete;
+            self.dsp.word_cache_complete = entry.complete && applied == entry.lines.len();
             self.dsp.learned_from_cache = !entry.lines.is_empty() && applied > 0;
             self.dsp.applied_word_timings = applied > 0;
             self.dsp.learned_confidences = confs;
@@ -1100,6 +1104,7 @@ impl AppState {
                         &mut self.dsp.worker_audible_sec,
                     );
                     self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
+                    self.dsp.seek_epoch = 0;
                     self.audio_ctrl.stop_capture();
                     self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.active_session_key.clear();
@@ -1124,6 +1129,7 @@ impl AppState {
                         &mut self.dsp.worker_audible_sec,
                     );
                     self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
+                    self.dsp.seek_epoch = 0;
                     self.audio_ctrl.stop_capture();
                     self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.active_session_key.clear();
@@ -1183,6 +1189,7 @@ impl AppState {
                         &mut self.dsp.worker_audible_sec,
                     );
                     self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
+                    self.dsp.seek_epoch = 0;
                     self.dsp.active_session_key = session_key;
                     self.renderer.reset_prosody();
                     self.dsp.capture_state = AudioCaptureState::Idle;
@@ -1261,9 +1268,6 @@ impl AppState {
             ) {
                 self.track.current_offset_ms = 0;
                 self.persist_current_time_map();
-            }
-            if self.dsp.applied_word_timings {
-                self.restore_active_candidate_lrc_bubbles();
             }
             self.reset_dsp_word_cache_state();
         } else {
@@ -1370,6 +1374,8 @@ impl AppState {
                 .clamp(MIN_OFFSET_MS, MAX_OFFSET_MS)
         };
         self.track.current_offset_ms = next;
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
         self.track.current_time_map.set_offset_ms(next);
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
@@ -1385,6 +1391,8 @@ impl AppState {
         if (next - self.track.current_time_map.lyric_rate).abs() < 0.002 {
             return;
         }
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
         self.track.current_time_map.set_lyric_rate(next);
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
@@ -1403,6 +1411,8 @@ impl AppState {
         let clamped_idx = line_idx.min(self.track.lines.len() - 1);
         let lyric_sec = self.track.lines[clamped_idx].start_time;
         let media_sec = self.clock.current_time();
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
         let solved_rate = self
             .track
             .current_time_map
@@ -1466,17 +1476,18 @@ impl AppState {
 
     pub fn clear_time_anchors(&mut self, reset_rate: bool) {
         self.alignment.invalidate();
-        let restore_online = reset_track_time_anchors(&mut self.track, reset_rate);
+        // Changing/removing anchors changes the authority of the timing. Clear the
+        // old learning state before applying a new candidate or flushing again.
         if reset_rate {
             self.delete_current_dsp_word_cache();
-            if restore_online {
-                self.apply_online_candidate(self.track.active_candidate_idx, false);
-            } else if self.dsp.applied_word_timings {
-                self.restore_active_candidate_lrc_bubbles();
-            }
-            self.reset_dsp_word_cache_state();
+        } else {
+            self.flush_dsp_word_cache();
         }
-        self.reset_audio_dsp_session();
+        self.reset_dsp_word_cache_state();
+        let restore_online = reset_track_time_anchors(&mut self.track, reset_rate);
+        if reset_rate && restore_online {
+            self.apply_online_candidate(self.track.active_candidate_idx, false);
+        }        self.reset_audio_dsp_session();
         self.persist_current_time_map();
         self.show_toast(if reset_rate {
             "Đã đặt lại toàn bộ đồng bộ Remix (1.00x · 0.00s)"
@@ -1695,6 +1706,9 @@ impl AppState {
         if cancel_online_lookup {
             self.cancel_active_lookup();
         }
+        self.flush_dsp_word_cache();
+        self.reset_dsp_word_cache_state();
+        self.reset_audio_dsp_session();
         self.track.is_live_wall_mode = false;
         self.source.ext_has_captions = true;
         self.set_active_caption_video(video_id);
@@ -2138,6 +2152,7 @@ impl AppState {
             self.dsp.last_clock_sync = now;
             self.audio_ctrl.sync_clock(
                 self.dsp.track_gen,
+                self.dsp.seek_epoch,
                 self.clock.current_time(),
                 self.clock.playback_rate(),
                 false,
@@ -2331,7 +2346,7 @@ pub(crate) fn build_words_per_line(
     lines
         .iter()
         .map(|line| {
-            if line.word_end_idx > line.word_start_idx && line.word_end_idx <= bubbles.len() {
+            if eligible_word_line(line, bubbles) {
                 bubbles[line.word_start_idx..line.word_end_idx]
                     .iter()
                     .map(|b| b.text.clone())
@@ -2343,96 +2358,68 @@ pub(crate) fn build_words_per_line(
         .collect()
 }
 
-pub(crate) fn count_eligible_word_lines(
-    lines: &[SyncedLine],
-    bubbles: &[LyricWordBubble],
-) -> usize {
-    lines
-        .iter()
-        .filter(|line| {
-            let wc = if line.word_end_idx > line.word_start_idx && line.word_end_idx <= bubbles.len()
-            {
-                line.word_end_idx - line.word_start_idx
-            } else {
-                0
-            };
-            line.start_time.is_finite()
-                && line.end_time.is_finite()
-                && line.end_time > line.start_time + DSP_LEARNER_MIN_LINE_SPAN_SEC
-                && (DSP_LEARNER_MIN_WORDS..=DSP_LEARNER_MAX_WORDS).contains(&wc)
-        })
-        .count()
+fn word_cache_timeline_identity(lines: &[SyncedLine], alignment_key: &str, map: &LyricTimeMap, raw: &str) -> String {
+    let mut normalized = map.clone();
+    // A cold DSP lock updates only the learned global offset; line-relative timing
+    // is still in the same source timeline. Verified CC/provider maps keep identity.
+    if matches!(map.effective_auto_sync_source(), AutoSyncSource::None | AutoSyncSource::AudioDsp)
+        && !map.is_user_customized()
+    {
+        normalized.offset_ms = 0;
+        normalized.set_auto_synced(AutoSyncSource::None);
+    }
+    let bounds: Vec<_> = lines.iter().map(|l| (l.start_time.to_bits(), l.end_time.to_bits(), l.word_start_idx, l.word_end_idx)).collect();
+    format!("v3|{alignment_key}|{normalized:?}|{bounds:?}|{raw}")
+}
+pub(crate) fn count_eligible_word_lines(lines: &[SyncedLine], bubbles: &[LyricWordBubble]) -> usize {
+    lines.iter().filter(|line| eligible_word_line(line, bubbles)).count()
 }
 
+fn eligible_word_line(line: &SyncedLine, bubbles: &[LyricWordBubble]) -> bool {
+    line.start_time.is_finite()
+        && line.end_time.is_finite()
+        && line.end_time > line.start_time + DSP_LEARNER_MIN_LINE_SPAN_SEC
+        && line.word_end_idx <= bubbles.len()
+        && (DSP_LEARNER_MIN_WORDS..=DSP_LEARNER_MAX_WORDS)
+            .contains(&line.word_end_idx.saturating_sub(line.word_start_idx))
+}
+
+fn remember_word_timings(line: &SyncedLine, bubbles: &[LyricWordBubble], snapshot: &mut HashMap<usize, (f64, f64, f32)>) {
+    if let Some(words) = bubbles.get(line.word_start_idx..line.word_end_idx) {
+        for (i, b) in words.iter().enumerate() {
+            snapshot.entry(line.word_start_idx + i).or_insert((b.start_time, b.end_time, b.emphasis));
+        }
+    }
+}
+
+fn restore_word_timings(bubbles: &mut [LyricWordBubble], snapshot: &mut HashMap<usize, (f64, f64, f32)>) -> bool {
+    let saved = std::mem::take(snapshot);
+    if saved.is_empty() || saved.keys().any(|&idx| idx >= bubbles.len()) {
+        return false;
+    }
+    for (idx, (start, end, emphasis)) in saved {
+        let b = &mut bubbles[idx];
+        b.start_time = start;
+        b.end_time = end;
+        b.emphasis = emphasis;
+    }
+    true
+}
 pub(crate) fn apply_dsp_word_cache_entry(
     lines: &[SyncedLine],
     bubbles: &mut [LyricWordBubble],
     entry: &DspWordCacheEntry,
+    snapshot: &mut HashMap<usize, (f64, f64, f32)>,
 ) -> (HashMap<usize, f32>, usize) {
     let mut learned_confidences = HashMap::new();
     let mut applied_count = 0usize;
 
     for (&line_idx, cached) in &entry.lines {
-        if cached.confidence.is_finite()
-            && apply_line_relative_word_timings(lines, bubbles, line_idx, &cached.words)
-        {
+        if !lines.get(line_idx).is_some_and(|line| eligible_word_line(line, bubbles)) || !cached.confidence.is_finite() || !(0.62..=1.0).contains(&cached.confidence) { continue; }
+        remember_word_timings(&lines[line_idx], bubbles, snapshot);
+        if apply_line_relative_word_timings(lines, bubbles, line_idx, &cached.words) {
             learned_confidences.insert(line_idx, cached.confidence);
             applied_count += 1;
-        }
-    }
-
-    if !entry.chorus_templates.is_empty() {
-        for (line_idx, target) in lines.iter().enumerate() {
-            if learned_confidences.contains_key(&line_idx) {
-                continue;
-            }
-            let wc = if target.word_end_idx > target.word_start_idx
-                && target.word_end_idx <= bubbles.len()
-            {
-                target.word_end_idx - target.word_start_idx
-            } else {
-                0
-            };
-            if !(DSP_LEARNER_MIN_WORDS..=DSP_LEARNER_MAX_WORDS).contains(&wc) {
-                continue;
-            }
-            let target_span = target.end_time - target.start_time;
-            if !target_span.is_finite() || target_span <= DSP_LEARNER_MIN_LINE_SPAN_SEC {
-                continue;
-            }
-            let Some(key) = normalized_chorus_key(&target.text) else {
-                continue;
-            };
-            let Some(tpl) = entry.chorus_templates.get(&key) else {
-                continue;
-            };
-            if tpl.words.len() != wc {
-                continue;
-            }
-            let Some(src_span) = tpl
-                .words
-                .last()
-                .map(|&(_, e)| e as f64 / 1000.0)
-                .filter(|&s| s.is_finite() && s > DSP_LEARNER_MIN_LINE_SPAN_SEC)
-            else {
-                continue;
-            };
-            let ratio = target_span / src_span;
-            if !(0.75..=1.25).contains(&ratio) {
-                continue;
-            }
-            let scaled: Vec<(u32, u32)> = tpl
-                .words
-                .iter()
-                .map(|&(rs, re)| {
-                    let s = ((rs as f64) * ratio).round().max(0.0) as u32;
-                    let e = ((re as f64) * ratio).round().max(s as f64) as u32;
-                    (s, e)
-                })
-                .collect();
-            if apply_line_relative_word_timings(lines, bubbles, line_idx, &scaled) {
-                applied_count += 1;
-            }
         }
     }
 
@@ -2696,6 +2683,9 @@ pub(crate) fn should_accept_dsp_event(
     auto_sync_with_audio && has_active_session && current_gen == event_gen
 }
 
+fn should_accept_word_event(auto: bool, active: bool, current_gen: u64, event_gen: u64, current_epoch: u64, event_epoch: u64) -> bool {
+    should_accept_dsp_event(auto, active, current_gen, event_gen) && current_epoch == event_epoch
+}
 pub(crate) fn record_worker_audible_progress(current_worker: &mut f64, reported: f64) {
     if reported.is_finite() && reported > *current_worker {
         *current_worker = reported;
@@ -3087,6 +3077,34 @@ mod tests {
         );
         assert!(toast.is_some());
         assert_eq!(t2.sync_status_badge, "✓ Đồng thuận 2 nguồn");
+    }
+
+    #[test]
+    fn explicit_reference_speedup_is_not_overridden_by_studio_offset_hint() {
+        let mut t = TrackSessionState::new(String::new());
+        t.has_online_lyrics = true;
+        t.is_reference_fallback = true;
+        t.current_version_kind = VersionKind::LinearTempoShift;
+        t.reference_orig_duration = Some(240.);
+        t.candidate_pool = vec![MatchedLyrics { is_reference_fallback: true, ..Default::default() }];
+        let mut map = LyricTimeMap { offset_ms: 1500, ..Default::default() };
+        map.set_auto_synced(AutoSyncSource::CrossProvider);
+        t.pending_provider_sync_hint = Some(crate::align::AlignmentResult {
+            time_map: map,
+            mode: crate::align::SyncMethod::CrossProviderMedian,
+            text_overlap_ratio: 1., matched_lines: 10, total_lines: 10,
+            median_residual_sec: 0.1, summary_label: "synthetic peer offset".into(),
+        });
+        for _ in 0..2 {
+            apply_worker_none_fallbacks(&mut t, 192., "vid", true, false);
+            assert_eq!(t.current_time_map.lyric_rate, 1.25);
+            assert_eq!(t.current_time_map.offset_ms, 0);
+        }
+        t.current_time_map = LyricTimeMap::default();
+        t.current_time_map.set_auto_synced(AutoSyncSource::YoutubeCc);
+        apply_worker_none_fallbacks(&mut t, 192., "vid", true, false);
+        assert_eq!(t.current_time_map.lyric_rate, 1.);
+        assert_eq!(t.current_time_map.effective_auto_sync_source(), AutoSyncSource::YoutubeCc);
     }
 
     #[test]
@@ -3830,7 +3848,67 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_dsp_word_cache_entry_warm_starts_exact_and_chorus_templates() {
+    fn project3_word_event_rejects_prior_seek_even_in_same_track() {
+        let mut dsp = DspSessionState::new(Instant::now());
+        let gen = dsp.track_gen;
+        let old_epoch = dsp.seek_epoch;
+        assert!(should_accept_dsp_event(true, true, gen, gen));
+        dsp.seek_epoch = dsp.seek_epoch.wrapping_add(1);
+        assert!(!should_accept_word_event(true, true, gen, gen, dsp.seek_epoch, old_epoch));
+        assert!(should_accept_word_event(true, true, gen, gen, dsp.seek_epoch, dsp.seek_epoch));
+        dsp.reset_session();
+        assert!(!should_accept_dsp_event(true, true, dsp.track_gen, gen));
+    }
+    #[test]
+    fn project3_source_timing_snapshot_rollback_is_exact() {
+        let mut synced = parse_lrc_full("[00:01.00] aa bb cc\n[00:05.00] dd ee", 9.0);
+        let timing = |b: &[LyricWordBubble]| b.iter().map(|w| (w.start_time, w.end_time, w.emphasis)).collect::<Vec<_>>();
+        let original = timing(&synced.bubbles);
+        let mut snapshot = HashMap::new();
+        remember_word_timings(&synced.lines[0], &synced.bubbles, &mut snapshot);
+        assert!(apply_line_relative_word_timings(&synced.lines, &mut synced.bubbles, 0, &[(0, 250), (250, 900), (900, 1800)]));
+        assert_ne!(timing(&synced.bubbles), original);
+        remember_word_timings(&synced.lines[0], &synced.bubbles, &mut snapshot);
+        assert_eq!(snapshot.len(), 3);
+        assert!(restore_word_timings(&mut synced.bubbles, &mut snapshot));
+        assert_eq!(timing(&synced.bubbles), original);
+        assert!(snapshot.is_empty());
+        assert!(!restore_word_timings(&mut synced.bubbles, &mut snapshot));
+    }
+
+    #[test]
+    fn project3_timeline_cache_identity_survives_cold_lock_but_not_source_changes() {
+        let raw = "[00:01.00] aa bb cc\n[00:05.00] dd ee";
+        let mut synced = parse_lrc_full(raw, 9.0);
+        let mut map = LyricTimeMap::default();
+        let identity = word_cache_timeline_identity(&synced.lines, "", &map, raw);
+        map.offset_ms = 1200;
+        map.set_auto_synced(AutoSyncSource::AudioDsp);
+        assert_eq!(identity, word_cache_timeline_identity(&synced.lines, "", &map, raw));
+        let key_before = dsp_word_cache_key("synthetic-video", "sample", 9.0, "fixture", &identity);
+        let key_after = dsp_word_cache_key("synthetic-video", "sample", 9.0, "fixture", &word_cache_timeline_identity(&synced.lines, "", &map, raw));
+        let mut entry = DspWordCacheEntry::default();
+        let observed = CachedLineWords { confidence: 0.88, words: vec![(0,250),(250,900),(900,1800)] };
+        assert!(entry.merge_session(&[(0, None, observed.clone())], 25.0, 2));
+        let dir = std::env::temp_dir().join(format!("float_lyric_p3_identity_{}", std::process::id()));
+        save_dsp_word_cache_in(&dir, &key_before, &entry);
+        let loaded = load_dsp_word_cache_in(&dir, &key_after).expect("cold lock result must reopen");
+        assert_eq!(loaded.lines.get(&0), Some(&observed));
+        let mut snapshot = HashMap::new();
+        let (conf, count) = apply_dsp_word_cache_entry(&synced.lines, &mut synced.bubbles, &loaded, &mut snapshot);
+        assert_eq!(count, 1);
+        assert_eq!(conf.get(&0), Some(&0.88));
+        assert!(restore_word_timings(&mut synced.bubbles, &mut snapshot));
+        let _ = std::fs::remove_file(dir.join(format!("{key_before}.json")));
+        map.set_auto_synced(AutoSyncSource::YoutubeCc);
+        assert_ne!(identity, word_cache_timeline_identity(&synced.lines, "", &map, raw));
+        map = LyricTimeMap::default();
+        assert_ne!(identity, word_cache_timeline_identity(&synced.lines, "different-cc", &map, raw));
+        synced.lines[0].end_time -= 0.1;
+        assert_ne!(identity, word_cache_timeline_identity(&synced.lines, "", &map, raw));
+    }
+    #[test]
+    fn test_apply_dsp_word_cache_entry_warm_starts_exact_only() {
         let raw = "[00:01.00] shine bright like diamonds\n\
                    [00:03.00] walking through the rain\n\
                    [00:07.00] shine bright like diamonds\n\
@@ -3843,10 +3921,11 @@ mod tests {
         assert_eq!(words_per_line[0].len(), 4);
         assert_eq!(count_eligible_word_lines(&synced.lines, &synced.bubbles), 5);
 
+        let orig_line2_w1_start = synced.bubbles[synced.lines[2].word_start_idx + 1].start_time;
         let orig_line3_w1_start = synced.bubbles[synced.lines[3].word_start_idx + 1].start_time;
 
         let mut entry = DspWordCacheEntry::default();
-        let line0_words = vec![(0, 300), (300, 750), (750, 1200), (1200, 2000)];
+        let line0_words = vec![(0, 300), (300, 750), (750, 1200), (1200, 1840)];
         entry.lines.insert(
             0,
             CachedLineWords {
@@ -3855,7 +3934,7 @@ mod tests {
             },
         );
         entry.chorus_templates.insert(
-            normalized_chorus_key(&synced.lines[0].text).unwrap(),
+            crate::dsp_sync::normalized_chorus_key(&synced.lines[0].text).unwrap(),
             CachedLineWords {
                 confidence: 0.88,
                 words: line0_words,
@@ -3863,13 +3942,12 @@ mod tests {
         );
 
         let (confs, applied) =
-            apply_dsp_word_cache_entry(&synced.lines, &mut synced.bubbles, &entry);
-        assert_eq!(applied, 2, "line 0 (exact) + line 2 (chorus scaled); line 3 outside ±25%");
+            apply_dsp_word_cache_entry(&synced.lines, &mut synced.bubbles, &entry, &mut HashMap::new());
+        assert_eq!(applied, 1, "only the exact line may change");
         assert_eq!(confs.len(), 1);
         assert_eq!(confs.get(&0).copied(), Some(0.88));
         assert!(!confs.contains_key(&2), "chorus fallback must stay learnable");
-        let line2_ratio = (synced.lines[2].end_time - synced.lines[2].start_time) / 2.0;
-        let expected_line2_w1 = synced.lines[2].start_time + 0.30 * line2_ratio;
+        let expected_line2_w1 = orig_line2_w1_start;
         assert!((synced.bubbles[synced.lines[0].word_start_idx + 1].start_time - 1.30).abs() < 0.01);
         assert!(
             (synced.bubbles[synced.lines[2].word_start_idx + 1].start_time - expected_line2_w1)

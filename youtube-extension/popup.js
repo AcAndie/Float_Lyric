@@ -684,8 +684,8 @@
     // Version & Update check status
     const curAppVer = st.appVersion || '';
     appVersionMeta.textContent = EXT_VERSION
-      ? `App v${curAppVer} · Ext v${EXT_VERSION}`
-      : `App v${curAppVer}`;
+      ? `App ${curAppVer ? `v${curAppVer}` : '—'} · Ext v${EXT_VERSION}`
+      : `App ${curAppVer ? `v${curAppVer}` : '—'}`;
     renderUpdateUi(st.updateStatus);
   }
 
@@ -1223,6 +1223,40 @@
   btnAppOpenDir.addEventListener('click', () => void sendAppControl({ action: 'open_data_dir' }));
 
   // Update Check & Tester Feedback controls
+  const btnCaptureFeedback = document.getElementById('btnCaptureFeedback');
+  const captureFeedbackStatus = document.getElementById('captureFeedbackStatus');
+  document.getElementById('btnFeedbackHistory').addEventListener('click', () => {
+    void chrome.tabs.create({ url: chrome.runtime.getURL('feedback.html') });
+  });
+  btnCaptureFeedback.addEventListener('click', async () => {
+    if (btnCaptureFeedback.disabled) return;
+    btnCaptureFeedback.disabled = true;
+    captureFeedbackStatus.classList.add('hidden');
+    try {
+      const F = globalThis.FloatLyricFeedback;
+      const now = Date.now();
+      const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+      // Request both snapshots in parallel before opening a new tab. Never use
+      // the last polled popup state or URL t= as the actual playback position.
+      const [player, app, stored] = await Promise.all([
+        tab?.id !== undefined ? chrome.tabs.sendMessage(tab.id, {type: 'FL_YT_FEEDBACK_SNAPSHOT'}).catch(() => null) : null,
+        fetch(`${BRIDGE_BASE}/state`, {cache: 'no-store', signal: AbortSignal.timeout(1800)})
+          .then(r => r.ok ? r.json() : null).catch(() => null),
+        chrome.storage.local.get(null),
+      ]);
+      if (F.listReports(stored).length >= F.MAX_REPORTS) throw new Error('Đã đủ 100 ghi nhận. Mở Đã lưu để copy và xóa bớt.');
+      const id = crypto.randomUUID();
+      const record = F.capture({ id, now, tab, player, app, extensionVersion: EXT_VERSION });
+      await chrome.storage.local.set({[F.PREFIX + id]: record});
+      await chrome.tabs.create({url: chrome.runtime.getURL(`feedback.html?id=${id}`)});
+    } catch (err) {
+      captureFeedbackStatus.textContent = err?.message || 'Không lưu được ghi nhận. Thử lại.';
+      captureFeedbackStatus.classList.remove('hidden');
+    } finally {
+      btnCaptureFeedback.disabled = false;
+    }
+  });
+
   btnCheckUpdate.addEventListener('click', () => {
     btnCheckUpdate.disabled = true;
     btnCheckUpdateLabel.textContent = 'Đang kiểm tra...';

@@ -47,10 +47,7 @@ pub fn score_lrclib_item_detailed(
     }
     let synced_opt = it.synced_lyrics.as_deref().filter(|s| !s.trim().is_empty());
     let plain_opt = it.plain_lyrics.as_deref().filter(|s| !s.trim().is_empty());
-    if require_synced && synced_opt.is_none() {
-        return None;
-    }
-    let lyric_body = synced_opt.or(plain_opt)?;
+    let lyric_body = if require_synced { synced_opt? } else { plain_opt? };
 
     let mut best_t_sim = 0.0f64;
     let mut best_a_sim: Option<f64> = None;
@@ -90,7 +87,7 @@ pub fn score_lrclib_item_detailed(
         expected_iso_lang,
     )?;
 
-    let is_enhanced = synced_opt.is_some_and(|s| s.contains('<') && s.contains('>'));
+    let is_enhanced = require_synced && synced_opt.is_some_and(|s| s.contains('<') && s.contains('>'));
     if is_enhanced {
         score += 80.0;
     }
@@ -217,5 +214,29 @@ pub async fn fetch_search(
             }
         }
         Err(_) => (false, Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod plain_selection_tests {
+    use super::*;
+
+    #[test]
+    fn plain_scoring_requires_plain_body_and_ignores_synced_bonus() {
+        let mut item = LrclibItem {
+            track_name: "Sample Track".into(), artist_name: "Example Artist".into(),
+            album_name: String::new(), duration: 45.0, instrumental: false,
+            synced_lyrics: Some("[00:01.00]<00:01.00>sample text\n[00:10.00]another test line".into()),
+            plain_lyrics: None,
+        };
+        let hyps = vec![(item.track_name.clone(), item.artist_name.clone())];
+        let tags = HashSet::new();
+        let score = |it: &LrclibItem| score_lrclib_item_detailed(it, &hyps, &tags, Some(45.0), true, ScriptLang::EnglishLatin, "", false).map(|d| d.score);
+        assert!(score(&item).is_none());
+        item.plain_lyrics = Some("Sample text for testing\nAnother test line\nA third test line\nOne more example".into());
+        let with_synced = score(&item);
+        assert!(with_synced.is_some());
+        item.synced_lyrics = None;
+        assert_eq!(score(&item), with_synced);
     }
 }

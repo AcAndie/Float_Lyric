@@ -48,6 +48,18 @@ body {
   display: none !important;
 }
 
+.feedback-quick {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+  margin-bottom: 10px;
+}
+.feedback-quick-status {
+  color: var(--warn);
+  margin: -4px 0 8px;
+  overflow-wrap: anywhere;
+}
+
 /* ==================== SVG ICONS ==================== */
 .ic {
   width: 15px;

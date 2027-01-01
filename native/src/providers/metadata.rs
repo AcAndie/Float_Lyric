@@ -84,6 +84,7 @@ pub struct ResolvedTrack {
     pub canonical_duration: Option<f64>,
     pub base_hyps: Vec<(String, String)>,
     pub remix_hyps: Vec<(String, String)>,
+    pub requested_remix: Option<String>,
     pub query_tags: HashSet<&'static str>,
     pub version_kind: VersionKind,
     pub expected_lang: ScriptLang,
@@ -1437,10 +1438,21 @@ pub fn score_lyric_candidate(
 
     score -= crate::providers::version_tag_penalty(cand_label, query_tags);
     if !lyric_body.is_empty() {
+        // A Latin title does not establish the language of the vocals.
+        let scoring_lang = if expected_lang == ScriptLang::EnglishLatin
+            && expected_iso_lang.is_empty()
+            && title_sim >= 0.90
+            && artist_sim.is_some_and(|a| a >= 0.80)
+            && !has_unrequested_translation_marker(cand_label, query_tags)
+        {
+            ScriptLang::MixedOrUnknown
+        } else {
+            expected_lang
+        };
         score -= lyric_language_penalty(
             lyric_body,
             cand_label,
-            expected_lang,
+            scoring_lang,
             expected_iso_lang,
             query_tags,
         );
@@ -1460,6 +1472,17 @@ pub fn score_lyric_candidate(
 #[cfg(test)]
 mod p2_tests {
     use super::*;
+
+    #[test]
+    fn exact_latin_title_and_artist_allow_unknown_vocal_language() {
+        // Synthetic non-song text to exercise script detection.
+        let body = "テスト用の文章です。\nこれは例文です。\n今日は木曜日です。\n次の項目を確認します。";
+        let tags = HashSet::new();
+        let score = |artist, iso| score_lyric_candidate(1.0, Some(artist), true, Some(45.0), Some(45.0), "Example Track", body, &tags, ScriptLang::EnglishLatin, iso);
+        assert!(score(1.0, "").is_some());
+        assert!(score(0.3, "").is_none());
+        assert!(score(1.0, "en").is_none());
+    }
 
     #[test]
     fn test_yrc_json_credit_only_rejected_as_stub() {
