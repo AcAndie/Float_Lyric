@@ -800,7 +800,7 @@ fn find_line_candidates_in_cc_indexed(
 
         // Evaluate top candidate buckets by vote count
         let mut buckets: Vec<(usize, u8)> = seed_votes.into_iter().collect();
-        buckets.sort_by_key(|a| std::cmp::Reverse(a.1));
+        buckets.sort_by_key(|a| (std::cmp::Reverse(a.1), a.0));
         buckets.truncate(22);
 
         let win_len = (m + (m / 2).clamp(3, 8)).min(26);
@@ -842,17 +842,23 @@ fn find_line_candidates_in_cc_indexed(
             continue;
         }
 
-        // Non-maximum suppression: keep up to 3 distinct positions >= 6.5s apart (handles repeated choruses)
+        // Retain close repetitions but suppress multiple windows around the same tokens.
         raw_hits.sort_by(|a, b| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.score)
+                .then(a.tok_start.cmp(&b.tok_start))
         });
-        let mut kept: Vec<LineCcCandidate> = Vec::with_capacity(3);
+        let mut kept: Vec<LineCcCandidate> = Vec::with_capacity(5);
         for hit in raw_hits {
-            if kept.iter().all(|k| (k.t_media - hit.t_media).abs() >= 6.5) {
+            if kept.iter().all(|k| {
+                let overlap = k
+                    .tok_end
+                    .min(hit.tok_end)
+                    .saturating_sub(k.tok_start.max(hit.tok_start));
+                5 * overlap <= 3 * (k.tok_end - k.tok_start).min(hit.tok_end - hit.tok_start)
+            }) {
                 kept.push(hit);
-                if kept.len() >= 3 {
+                if kept.len() >= 5 {
                     break;
                 }
             }
@@ -907,7 +913,7 @@ pub fn score_candidate_against_cc_prepared(
         .enumerate()
         .map(|(idx, l)| (idx, l.start_time, l.text.as_str()))
         .collect();
-    let (per_line, distinctive, matched) = find_line_candidates_in_cc_indexed(
+    let (per_line, distinctive, _matched) = find_line_candidates_in_cc_indexed(
         &line_refs,
         &prepared.tokens,
         &prepared.index,
@@ -918,18 +924,41 @@ pub fn score_candidate_against_cc_prepared(
         return None;
     }
 
-    // Weight both coverage ratio AND mean similarity of matched lines
-    let coverage = matched as f64 / distinctive as f64;
-    let avg_sim = if matched > 0 {
-        per_line
-            .iter()
-            .filter_map(|cands| cands.iter().map(|c| c.score).reduce(f64::max))
-            .sum::<f64>()
-            / matched as f64
-    } else {
-        0.0
-    };
-    Some((coverage * 0.70 + coverage * avg_sim * 0.30).clamp(0.0, 1.0))
+    let path = run_piecewise_monotonic_dp(&per_line, None);
+    let text = per_line
+        .iter()
+        .filter_map(|v| v.iter().map(|c| c.score).reduce(f64::max))
+        .sum::<f64>()
+        / distinctive as f64;
+    let mut score = 0.40 * text + 0.30 * path.len() as f64 / distinctive as f64;
+    let mut weight = 0.70;
+    let mut tempo = false;
+    if !candidate.is_plain && path.len() >= 3 {
+        let mut pairs = path
+            .windows(2)
+            .filter_map(|w| {
+                let dm = w[1].t_media - w[0].t_media;
+                (dm >= 1.).then_some(((w[1].t_lyric - w[0].t_lyric) / dm, dm))
+            })
+            .collect::<Vec<_>>();
+        if !pairs.is_empty() {
+            let rate = weighted_median(&mut pairs).clamp(0.55, 1.85);
+            let ratio = pairs
+                .iter()
+                .filter(|(r, dt)| ((r / rate - 1.) * dt).abs() <= 0.8)
+                .count() as f64
+                / pairs.len() as f64;
+            tempo = pairs.len() >= 4 && ratio >= 0.8 && (rate - 1.).abs() > 0.02;
+            score += 0.20 * ratio;
+            weight += 0.20;
+        }
+    }
+    let media = (cc_cues.last()?.start_ms + cc_cues.last()?.duration_ms) / 1000.;
+    if !tempo && candidate.duration > 0. && media > 0. {
+        score += 0.10 * (1. - (candidate.duration / media).ln().abs() / 1.5f64.ln()).clamp(0., 1.);
+        weight += 0.10;
+    }
+    Some((score / weight).clamp(0., 1.))
 }
 
 // ================================================================
@@ -994,7 +1023,7 @@ fn evaluate_global_model(
 /// mid-song MV dialogue skits, DJ drops, or cut verses!
 fn run_piecewise_monotonic_dp(
     per_line: &[Vec<LineCcCandidate>],
-    global_rate: f64,
+    global_rate: Option<f64>,
 ) -> Vec<LineCcCandidate> {
     // Flatten non-empty candidates while preserving line index order
     let mut nodes: Vec<LineCcCandidate> = Vec::new();
@@ -1019,7 +1048,7 @@ fn run_piecewise_monotonic_dp(
 
         for j in (0..i).rev() {
             let p = nodes[j];
-            if p.line_idx >= cur.line_idx {
+            if p.line_idx >= cur.line_idx || p.tok_end > cur.tok_start {
                 continue;
             }
             // Don't link across too many skipped lines if unnecessary
@@ -1031,25 +1060,17 @@ fn run_piecewise_monotonic_dp(
             if dm <= 0.25 || dl <= 0.25 {
                 continue;
             }
-            // Reject implausible instantaneous speed faster than 2.4x or reversed jumps
-            if dl / dm > 2.4 && dl > 4.0 {
-                continue;
-            }
-
-            let expected_dl = dm * global_rate;
-            let shift_delta = (dl - expected_dl).abs();
-            let trans = if shift_delta <= 1.5 {
-                // Smooth continuation on same musical segment!
-                4.5 - shift_delta * 1.2
-            } else if shift_delta <= 4.0 {
-                // Minor drift or tempo adjustment
-                -1.8
+            let trans = if let Some(global_rate) = global_rate {
+                let expected_dl = dm * global_rate;
+                let shift_delta = (dl - expected_dl).abs() / global_rate;
+                if shift_delta <= 1.5 {
+                    4.5 - shift_delta * 1.2
+                } else {
+                    -6.2
+                }
             } else {
-                // Structural break (MV dialogue skit / DJ drop / cut verse): penalize moderately so
-                // a single noisy match never creates a fake jump, while >=2 consistent lines after a break do!
-                -6.2
+                0.
             };
-
             let cand_val = dp[j] + base_reward + trans;
             if cand_val > best_val {
                 best_val = cand_val;
@@ -1060,9 +1081,11 @@ fn run_piecewise_monotonic_dp(
         prev[i] = best_prev;
     }
 
-    let Some(mut cur_idx) = (0..n)
-        .max_by(|&a, &b| dp[a].partial_cmp(&dp[b]).unwrap_or(std::cmp::Ordering::Equal))
-    else {
+    let Some(mut cur_idx) = (0..n).max_by(|&a, &b| {
+        dp[a]
+            .partial_cmp(&dp[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) else {
         return Vec::new();
     };
 
@@ -1249,7 +1272,7 @@ pub fn align_synced_to_cc_prepared(
     // 2. Check for Piecewise Structural Breaks (MV mid-song dialogue / DJ drop / cut verse) via DP.
     // Also probe `rate = 1.0` piecewise when RANSAC tilted the slope across a 35-45s MV dialogue break!
     let extract_confirmed_runs = |rate: f64| -> (Vec<Vec<LineCcCandidate>>, usize) {
-        let dp_path = run_piecewise_monotonic_dp(&per_line, rate);
+        let dp_path = run_piecewise_monotonic_dp(&per_line, Some(rate));
         let mut runs: Vec<Vec<LineCcCandidate>> = Vec::new();
         for pt in &dp_path {
             let pt_off = pt.t_lyric - rate * pt.t_media;
@@ -2070,6 +2093,25 @@ mod tests {
             text: text.to_string(),
             segs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ordered_score_never_reuses_chorus_tokens() {
+        let hit = |line_idx, tok_start| LineCcCandidate {
+            line_idx,
+            tok_start,
+            tok_end: tok_start + 3,
+            score: 1.,
+            t_media: tok_start as f64,
+            t_lyric: line_idx as f64,
+            cc_end_sec: 0.,
+        };
+        let path = run_piecewise_monotonic_dp(
+            &[vec![hit(0, 0)], vec![hit(1, 1), hit(1, 4)], vec![hit(2, 0)]],
+            None,
+        );
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[1].tok_start, 4);
     }
 
     #[test]

@@ -1788,14 +1788,16 @@ impl AppState {
                     .track
                     .candidate_pool
                     .iter()
-                    .map(|cand| {
+                    .enumerate().map(|(idx,cand)| {
+                        let active=self.track.active_candidate_idx;
+                        if idx!=active && idx>=if active<5 {5}else{4} {return None;}
                         score_candidate_against_cc_prepared(cand, &cc.cues, prep, cc.is_asr)
                     })
                     .collect();
             }
 
             // If user didn't manually lock a candidate, check if another pooled candidate matches CC far better!
-            if !self.track.user_picked_candidate && self.track.candidate_pool.len() > 1 {
+            if !self.track.user_picked_candidate && !self.track.current_time_map.is_user_customized() && self.track.candidate_pool.len() > 1 {
                 let cur_sc = self
                     .track
                     .candidate_cc_scores
@@ -1812,8 +1814,8 @@ impl AppState {
                 {
                     let cur_val = cur_sc.unwrap_or(0.0);
                     let clearly_better = best_i != self.track.active_candidate_idx
-                        && best_sc >= 0.30
-                        && (cur_val < 0.12 || best_sc >= cur_val + 0.22);
+                        && best_sc >= 0.60
+                        && best_sc >= cur_val + 0.12;
                     if clearly_better && self.apply_online_candidate(best_i, false) {
                         if !self.track.current_time_map.is_user_customized() {
                             self.track.current_time_map = LyricTimeMap::default();
