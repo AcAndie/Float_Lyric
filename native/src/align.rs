@@ -8,7 +8,8 @@
 //!    piecewise break detection for MV intros, mid-video skits, DJ drops, Speed Up / Slowed edits).
 //! 5. YouTube CC <-> Plain Lyrics forced alignment (`align_plain_to_cc`) turning unsynced plain text into synced lyrics!
 
-use crate::clock::{AutoSyncSource, LyricTimeMap, TimeAnchor, MAX_OFFSET_MS, MIN_OFFSET_MS};
+use crate::alignment_quality::{validate, AlignmentQuality, Evidence};
+use crate::clock::{AutoSyncSource, LyricTimeMap, TimeAnchor, MAX_OFFSET_MS};
 use crate::lrc::{
     clean_display_line, finalize_synced_lyrics, is_cjk_char, parse_any_lyrics, push_line_bubbles,
     split_line_into_words, LyricWordBubble, SyncedLine, SyncedLyrics, YoutubeCaptionCue,
@@ -985,6 +986,26 @@ fn weighted_median(pairs: &mut [(f64, f64)]) -> f64 {
     pairs.last().map(|p| p.0).unwrap_or(0.0)
 }
 
+fn margin(c: &LineCcCandidate, row: &[LineCcCandidate]) -> f64 {
+    c.score
+        - row
+            .iter()
+            .filter(|x| x.tok_start != c.tok_start || x.tok_end != c.tok_end)
+            .map(|x| x.score)
+            .fold(0., f64::max)
+}
+fn distinctive_text(text: &str) -> bool {
+    let q = align_tokens(text);
+    q.len() >= 2 && q.iter().map(|t| token_idf_weight(t)).sum::<f64>() >= 1.55
+}
+fn run_offset(run: &[LineCcCandidate], rate: f64) -> f64 {
+    weighted_median(
+        &mut run
+            .iter()
+            .map(|c| (c.t_lyric - rate * c.t_media, c.score))
+            .collect::<Vec<_>>(),
+    )
+}
 fn evaluate_global_model(
     per_line: &[Vec<LineCcCandidate>],
     rate: f64,
@@ -998,7 +1019,7 @@ fn evaluate_global_model(
     for cands in per_line {
         let mut best: Option<(f64, LineCcCandidate)> = None;
         for &c in cands {
-            if c.t_media <= last_media - 0.15 {
+            if c.t_media <= last_media || inliers.last().is_some_and(|p| p.tok_end > c.tok_start) {
                 continue;
             }
             let pred_lyric = rate * c.t_media + offset;
@@ -1066,7 +1087,11 @@ fn run_piecewise_monotonic_dp(
                 if shift_delta <= 1.5 {
                     4.5 - shift_delta * 1.2
                 } else {
-                    -6.2
+                    let skipped = per_line[p.line_idx + 1..cur.line_idx]
+                        .iter()
+                        .filter(|v| !v.is_empty())
+                        .count();
+                    -6. - 2.5 * shift_delta.ln_1p() - 0.8 * skipped.min(8) as f64
                 }
             } else {
                 0.
@@ -1157,10 +1182,8 @@ pub fn align_synced_to_cc_prepared(
     }
 
     // Collect top candidate anchors for RANSAC hypothesis generation
-    let mut flat_cands: Vec<LineCcCandidate> = per_line
-        .iter()
-        .flat_map(|v| v.iter().copied())
-        .collect();
+    let mut flat_cands: Vec<LineCcCandidate> =
+        per_line.iter().flat_map(|v| v.iter().copied()).collect();
     if flat_cands.len() < 2 {
         return None;
     }
@@ -1189,7 +1212,8 @@ pub fn align_synced_to_cc_prepared(
         }
     }
 
-    // 1B. Affine hypotheses (r in 0.68..=1.48) — catches Speed Up / Slowed / Content-ID 1.03x edits!
+    let unit_offset = run_offset(&best_inliers, 1.);
+    // 1B. Affine hypotheses — catches Speed Up / Slowed / Content-ID 1.03x edits!
     let affine_pool: Vec<LineCcCandidate> = sample_cands.iter().copied().take(36).collect();
     for i in 0..affine_pool.len() {
         for j in (i + 1)..affine_pool.len() {
@@ -1264,17 +1288,15 @@ pub fn align_synced_to_cc_prepared(
         .collect();
     let refined_offset = weighted_median(&mut off_samples);
 
-    // Re-evaluate final global inliers cleanly
-    let (_, global_inliers) =
-        evaluate_global_model(&per_line, refined_rate, refined_offset, inlier_tol);
-    let global_count = global_inliers.len().max(best_inliers.len());
-
     // 2. Check for Piecewise Structural Breaks (MV mid-song dialogue / DJ drop / cut verse) via DP.
     // Also probe `rate = 1.0` piecewise when RANSAC tilted the slope across a 35-45s MV dialogue break!
     let extract_confirmed_runs = |rate: f64| -> (Vec<Vec<LineCcCandidate>>, usize) {
         let dp_path = run_piecewise_monotonic_dp(&per_line, Some(rate));
         let mut runs: Vec<Vec<LineCcCandidate>> = Vec::new();
         for pt in &dp_path {
+            if margin(pt, &per_line[pt.line_idx]) < 0.12 {
+                continue;
+            }
             let pt_off = pt.t_lyric - rate * pt.t_media;
             let fits_last = runs.last().is_some_and(|run| {
                 let mut offs: Vec<(f64, f64)> = run
@@ -1292,153 +1314,147 @@ pub fn align_synced_to_cc_prepared(
                 runs.push(vec![*pt]);
             }
         }
-        let confirmed: Vec<Vec<LineCcCandidate>> =
-            runs.into_iter().filter(|r| r.len() >= 2).collect();
+        let confirmed: Vec<Vec<LineCcCandidate>> = runs
+            .into_iter()
+            .filter(|r| {
+                if r.len() < 3 || r.last().unwrap().t_media - r[0].t_media < 6. {
+                    return false;
+                }
+                let off = run_offset(r, rate);
+                weighted_median(
+                    &mut r
+                        .iter()
+                        .map(|c| (((c.t_lyric - rate * c.t_media - off) / rate).abs(), 1.))
+                        .collect::<Vec<_>>(),
+                ) <= 0.45
+            })
+            .collect();
         let total: usize = confirmed.iter().map(Vec::len).sum();
         (confirmed, total)
     };
 
-    let (mut confirmed_runs, mut confirmed_total) = extract_confirmed_runs(refined_rate);
-    let mut piecewise_rate = refined_rate;
-    if (refined_rate - 1.0).abs() >= 0.015 {
-        let (unit_runs, unit_total) = extract_confirmed_runs(1.0);
-        if unit_runs.len() >= 2 && unit_total >= confirmed_total && unit_total >= global_count + 2 {
-            confirmed_runs = unit_runs;
-            confirmed_total = unit_total;
-            piecewise_rate = 1.0;
-        }
-    }
-
-    let use_piecewise = confirmed_runs.len() >= 2
-        && confirmed_total >= global_count + 2
-        && confirmed_runs.windows(2).any(|pair| {
-            let mut o0: Vec<(f64, f64)> = pair[0]
-                .iter()
-                .map(|r| (r.t_lyric - piecewise_rate * r.t_media, r.score))
-                .collect();
-            let mut o1: Vec<(f64, f64)> = pair[1]
-                .iter()
-                .map(|r| (r.t_lyric - piecewise_rate * r.t_media, r.score))
-                .collect();
-            (weighted_median(&mut o1) - weighted_median(&mut o0)).abs() >= 1.8
-        });
-
-    let mut time_map = LyricTimeMap::default();
-
-    let (mode, matched_lines, residuals): (SyncMethod, usize, Vec<f64>) = if use_piecewise {
-        time_map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(piecewise_rate);
-        time_map.offset_ms = 0;
-        let mut anchors: Vec<TimeAnchor> = Vec::new();
-        let mut res_list: Vec<f64> = Vec::new();
-
-        for run in &confirmed_runs {
-            let mut offs: Vec<(f64, f64)> = run
-                .iter()
-                .map(|r| (r.t_lyric - piecewise_rate * r.t_media, r.score))
-                .collect();
-            let run_off = weighted_median(&mut offs);
-            for r in run {
-                res_list.push((r.t_lyric - (piecewise_rate * r.t_media + run_off)).abs());
-            }
-            let first = run.first().unwrap();
-            let last = run.last().unwrap();
-            let a_start = TimeAnchor {
-                media_sec: first.t_media,
-                lyric_sec: (piecewise_rate * first.t_media + run_off).max(0.0),
+    let mut models = Vec::new();
+    let bounds = (lines.first()?.start_time, lines.last()?.start_time);
+    let mut consider = |mode, mut map: LyricTimeMap, cuts: &[f64]| {
+        map.set_auto_synced(AutoSyncSource::YoutubeCc);
+        // Do not hide outliers by validating only RANSAC inliers.
+        let mut evidence = Vec::new();
+        let mut independent = 0;
+        let mut end = 0;
+        for row in &per_line {
+            let Some(best) = row.iter().max_by(|a, b| a.score.total_cmp(&b.score)) else {
+                continue;
             };
-            if anchors
-                .last()
-                .is_none_or(|prev| (a_start.media_sec - prev.media_sec).abs() >= 2.0)
-            {
-                anchors.push(a_start);
+            let c = if margin(best, row) >= 0.12 {
+                independent += 1;
+                best
+            } else {
+                let mut fits = row
+                    .iter()
+                    .filter(|c| (map.lyric_to_media(c.t_lyric) - c.t_media).abs() <= 0.65);
+                let Some(one) = fits.next() else { continue };
+                if fits.next().is_some() {
+                    continue;
+                }
+                one
+            };
+            if c.tok_start < end {
+                return;
             }
-            if (last.t_media - first.t_media) >= 8.0 {
-                let a_end = TimeAnchor {
-                    media_sec: last.t_media,
-                    lyric_sec: (piecewise_rate * last.t_media + run_off).max(0.0),
-                };
-                anchors.push(a_end);
-            }
+            end = c.tok_end;
+            evidence.push(Evidence {
+                index: c.line_idx,
+                media: c.t_media,
+                lyric: c.t_lyric,
+            });
         }
-        time_map.anchors = anchors;
-        (SyncMethod::YtCcPiecewise, confirmed_total, res_list)
-    } else {
-        let used = if !global_inliers.is_empty() {
-            &global_inliers
-        } else {
-            &best_inliers
-        };
-        let res_list: Vec<f64> = used
-            .iter()
-            .map(|c| (c.t_lyric - (refined_rate * c.t_media + refined_offset)).abs())
-            .collect();
-        if !refined_offset.is_finite() || !refined_rate.is_finite() {
-            return None;
+        if independent < 3 {
+            return;
         }
-        let abs_offset_ms = (refined_offset * 1000.0).abs();
-        let offset_ms_clamped = (refined_offset * 1000.0)
-            .round()
-            .clamp(MIN_OFFSET_MS as f64, MAX_OFFSET_MS as f64) as i32;
-        let is_rate_changed = (refined_rate - 1.0).abs() >= 0.012;
-
-        if abs_offset_ms > (MAX_OFFSET_MS - 1000) as f64 {
-            // Very long MV intro (>59s): store as a clean TimeAnchor so ±60s offset clamp never truncates it!
-            time_map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(refined_rate);
-            time_map.offset_ms = 0;
-            let mid = used[used.len() / 2];
-            time_map.anchors = vec![TimeAnchor {
-                media_sec: mid.t_media,
-                lyric_sec: (refined_rate * mid.t_media + refined_offset).max(0.0),
-            }];
-            (
-                if is_rate_changed {
-                    SyncMethod::YtCcTempoWarp
-                } else {
-                    SyncMethod::YtCcGlobalOffset
-                },
-                used.len(),
-                res_list,
-            )
-        } else if !is_rate_changed && abs_offset_ms <= 140.0 {
-            // Already dead-on synced within ±0.14s -> verify cleanly without jittering offset!
-            time_map.lyric_rate = 1.0;
-            time_map.offset_ms = 0;
-            (SyncMethod::YtCcVerified, used.len(), res_list)
-        } else {
-            time_map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(refined_rate);
-            time_map.offset_ms = offset_ms_clamped;
-            (
-                if is_rate_changed {
-                    SyncMethod::YtCcTempoWarp
-                } else {
-                    SyncMethod::YtCcGlobalOffset
-                },
-                used.len(),
-                res_list,
-            )
+        let d = validate(&map, &evidence, distinctive, bounds, cuts);
+        if d.quality == AlignmentQuality::Verified {
+            models.push((mode, map, evidence.len(), d));
         }
     };
-    time_map.set_auto_synced(AutoSyncSource::YoutubeCc);
-
-    if residuals.is_empty() {
-        return None;
+    consider(SyncMethod::YtCcVerified, LyricTimeMap::default(), &[]);
+    for (rate, off) in [(1., unit_offset), (refined_rate, refined_offset)] {
+        let mut map = LyricTimeMap {
+            lyric_rate: rate,
+            ..Default::default()
+        };
+        if off.abs() > 59. {
+            let mid = best_inliers[best_inliers.len() / 2];
+            map.anchors.push(TimeAnchor {
+                media_sec: mid.t_media,
+                lyric_sec: (rate * mid.t_media + off).max(0.),
+            });
+        } else {
+            map.offset_ms = (off * 1000.).round() as i32;
+        }
+        consider(
+            if rate == 1. {
+                SyncMethod::YtCcGlobalOffset
+            } else {
+                SyncMethod::YtCcTempoWarp
+            },
+            map,
+            &[],
+        );
     }
-    let mut res_pairs: Vec<(f64, f64)> = residuals.iter().map(|&r| (r, 1.0)).collect();
-    let median_res = weighted_median(&mut res_pairs);
-    if median_res > 1.35 {
-        return None;
+    for rate in [1., refined_rate] {
+        let (runs, _) = extract_confirmed_runs(rate);
+        if runs.len() < 2 {
+            continue;
+        }
+        let mut cuts = Vec::new();
+        let supported = runs.windows(2).all(|w| {
+            let a = w[0].last().unwrap();
+            let b = w[1][0];
+            let shift = (b.t_lyric - a.t_lyric) / rate - (b.t_media - a.t_media);
+            let skipped = lines[a.line_idx + 1..b.line_idx]
+                .iter()
+                .filter(|l| distinctive_text(&l.text))
+                .count();
+            if shift > 1.5 && skipped >= 2 {
+                cuts.push(b.t_media);
+                return true;
+            }
+            if shift.abs() <= 4. {
+                return true;
+            }
+            // A pause or dialogue must not hide another matched verse.
+            shift < 0.
+                && b.t_media - a.cc_end_sec >= -shift - 1.5
+                && !per_line
+                    .iter()
+                    .flatten()
+                    .any(|c| c.tok_start >= a.tok_end && c.tok_end <= b.tok_start)
+        });
+        if !supported {
+            continue;
+        }
+        let mut map = LyricTimeMap {
+            lyric_rate: rate,
+            ..Default::default()
+        };
+        for run in runs {
+            let off = run_offset(&run, rate);
+            for p in [&run[0], run.last().unwrap()] {
+                map.anchors.push(TimeAnchor {
+                    media_sec: p.t_media,
+                    lyric_sec: (rate * p.t_media + off).max(0.),
+                });
+            }
+        }
+        consider(SyncMethod::YtCcPiecewise, map, &cuts);
     }
-
-    let coverage_factor = (matched_lines as f64 / distinctive.max(1) as f64).clamp(0.0, 1.0);
-    let residual_factor = (1.0 - (median_res / 1.6)).clamp(0.2, 1.0);
-    let count_factor = (matched_lines as f64 / 8.0).clamp(0.35, 1.0);
-    let confidence = (0.45 * coverage_factor + 0.35 * residual_factor + 0.20 * count_factor)
-        .clamp(0.0, 1.0) as f32;
-
-    if confidence < 0.38 {
-        return None;
-    }
-
+    let coverage = models.iter().map(|m| m.3.coverage).reduce(f64::max)?;
+    models.retain(|m| m.3.coverage >= coverage - 0.05);
+    let p90 = models.iter().filter_map(|m| m.3.p90).reduce(f64::min)?;
+    let (mode, time_map, matched_lines, diag) = models
+        .into_iter()
+        .find(|m| m.3.p90.is_some_and(|p| p <= p90 + 0.10))?;
+    let median_res = diag.median?;
     let cc_tag = if is_asr { "YT ASR" } else { "YT CC" };
     let summary_label = match mode {
         SyncMethod::YtCcVerified => format!("✓ Khớp chuẩn {cc_tag} ({matched_lines} câu)"),
@@ -1483,11 +1499,12 @@ pub fn align_synced_to_cc_prepared(
         matched_lines,
         total_lines: lines.len(),
         median_residual_sec: median_res,
-        summary_label,
+        summary_label: format!("{} · P90 {:.2}s", summary_label, diag.p90?),
     })
 }
 
 // ================================================================
+
 // 5. Plain (Unsynced) Lyrics <-> YouTube CC Forced Alignment
 // ================================================================
 
@@ -2092,6 +2109,19 @@ mod tests {
             duration_ms: dur_sec * 1000.0,
             text: text.to_string(),
             segs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prefer_simplest_verified_clock_and_reject_local_drift() {
+        let words=["amber paper garden","bright copper raven","coral wind ocean","distant sky maple","evening candle yellow","forest mist valley"];
+        let raw=words.iter().enumerate().map(|(i,w)|format!("[00:{:02}.00] {w}",5+9*i)).collect::<Vec<_>>().join("\n");
+        let lines=parse_lrc_full(&raw,60.).lines;
+        for (r,b,expected) in [(1.,0.,SyncMethod::YtCcVerified),(1.,3.,SyncMethod::YtCcGlobalOffset),(1.15,40.,SyncMethod::YtCcTempoWarp),(0.8,0.,SyncMethod::YtCcTempoWarp)] {
+            let mut cc:Vec<_>=lines.iter().map(|l|make_cue(l.start_time/r+b,2.,&l.text)).collect();
+            assert_eq!(align_synced_to_cc(&lines,&cc,false).unwrap().mode,expected);
+            cc[2].start_ms+=5000.;
+            assert!(align_synced_to_cc(&lines,&cc,false).is_none());
         }
     }
 
