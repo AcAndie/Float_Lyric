@@ -12,7 +12,7 @@ use crate::alignment_quality::{validate, AlignmentQuality, Evidence};
 use crate::clock::{AutoSyncSource, LyricTimeMap, TimeAnchor, MAX_OFFSET_MS};
 use crate::lrc::{
     clean_display_line, finalize_synced_lyrics, is_cjk_char, parse_any_lyrics, push_line_bubbles,
-    split_line_into_words, LyricWordBubble, SyncedLine, SyncedLyrics, YoutubeCaptionCue,
+    split_line_into_words, SyncedLine, SyncedLyrics, YoutubeCaptionCue,
 };
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{
@@ -52,6 +52,7 @@ pub struct ConsensusScore {
 
 #[derive(Debug, Clone)]
 pub struct TimedToken {
+    cue_idx:usize,
     pub norm: String,
     pub start_sec: f64,
     pub end_sec: f64,
@@ -283,26 +284,32 @@ pub(crate) fn token_match_sim_with_lang(a: &str, b: &str, use_vn_phonetics: bool
     0.0
 }
 
+fn valid_offsets(c: &YoutubeCaptionCue) -> bool {
+    c.segs.len() > 1
+        && c.segs.iter().all(|s| {
+            s.offset_ms.is_finite()
+                && s.offset_ms >= 0.
+                && (c.duration_ms <= 0. || s.offset_ms < c.duration_ms)
+        })
+        && c.segs.windows(2).all(|p| p[0].offset_ms <= p[1].offset_ms)
+        && c.segs.iter().any(|s| s.offset_ms > 20.)
+}
+
 /// Flattens YouTube CC cues (preserving exact word-level `tOffsetMs` when present!)
 /// into a strictly monotonic stream of timed normalized tokens.
 pub fn build_cc_token_stream(cues: &[YoutubeCaptionCue]) -> Vec<TimedToken> {
-    let mut sorted: Vec<&YoutubeCaptionCue> = cues
+    let mut sorted: Vec<_> = cues
         .iter()
-        .filter(|c| c.start_ms.is_finite() && c.start_ms >= 0.0 && !is_bracketed_sfx(&c.text))
+        .enumerate()
+        .filter(|(_, c)| (0.0..=86_400_000.).contains(&c.start_ms) && !is_bracketed_sfx(&c.text))
         .collect();
-    sorted.sort_by(|a, b| {
-        a.start_ms
-            .partial_cmp(&b.start_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut tokens: Vec<TimedToken> = Vec::new();
+    sorted.sort_by(|a, b| a.1.start_ms.total_cmp(&b.1.start_ms));
+    let mut tokens = Vec::new();
     let mut last_start = 0.0f64;
-
     for i in 0..sorted.len() {
-        let cue = sorted[i];
-        let cue_start = cue.start_ms / 1000.0;
-        let next_start = sorted.get(i + 1).map(|n| n.start_ms / 1000.0);
+        let (cue_idx, cue) = sorted[i];
+        let cue_start = cue.start_ms / 1000.;
+        let next_start = sorted.get(i + 1).map(|n| n.1.start_ms / 1000.);
         let raw_dur = if cue.duration_ms > 100.0 {
             cue.duration_ms / 1000.0
         } else if let Some(ns) = next_start {
@@ -316,7 +323,7 @@ pub fn build_cc_token_stream(cues: &[YoutubeCaptionCue]) -> Vec<TimedToken> {
         };
         let cue_end = cue_start + bounded_dur;
 
-        let has_word_offsets = cue.segs.len() > 1 && cue.segs.iter().any(|s| s.offset_ms > 20.0);
+        let has_word_offsets = valid_offsets(cue);
         if has_word_offsets {
             let hard_end = match next_start {
                 Some(ns) if ns > cue_start + 0.10 => cue_end.min(ns - 0.01),
@@ -343,6 +350,7 @@ pub fn build_cc_token_stream(cues: &[YoutubeCaptionCue]) -> Vec<TimedToken> {
                     let st = cur.max(last_start);
                     let en = (cur + step).max(st + 0.04);
                     tokens.push(TimedToken {
+                        cue_idx,
                         norm: tok,
                         start_sec: st,
                         end_sec: en,
@@ -368,6 +376,7 @@ pub fn build_cc_token_stream(cues: &[YoutubeCaptionCue]) -> Vec<TimedToken> {
                 let st = cur.max(last_start);
                 let en = (cur + share).max(st + 0.04);
                 tokens.push(TimedToken {
+                    cue_idx,
                     norm: tok,
                     start_sec: st,
                     end_sec: en,
@@ -1530,294 +1539,211 @@ pub fn align_plain_to_cc_prepared(
     is_asr: bool,
     duration: f64,
 ) -> Option<(SyncedLyrics, AlignmentResult)> {
-    let mut clean_lines: Vec<String> = Vec::new();
-    for raw in plain_text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
-            continue;
-        }
-        let disp = clean_display_line(trimmed);
-        if !disp.is_empty() && !split_line_into_words(&disp).is_empty() {
-            clean_lines.push(disp);
-        }
+    let parsed = crate::lrc::parse_plain_lyrics_full(plain_text, duration);
+    let h = hybrid_cc(&parsed.lines, cc_cues, prepared, is_asr)?;
+    Some((h.synced, h.info))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineTimingSource {
+    CcWordOffsets,
+    CcLine,
+    CcFallback,
+}
+pub struct HybridAlignment {
+    pub synced: SyncedLyrics,
+    pub info: AlignmentResult,
+    pub sources: Vec<LineTimingSource>,
+}
+
+fn contextual_margin(
+    path: &[LineCcCandidate],
+    i: usize,
+    rows: &[Vec<LineCcCandidate>],
+) -> Option<f64> {
+    let c = &path[i];
+    let row = &rows[c.line_idx];
+    let raw = margin(c, row);
+    if raw >= 0.12 {
+        return Some(raw);
     }
-    if clean_lines.len() < 3 || cc_cues.is_empty() || prepared.tokens.len() < 10 {
+    let independent = |p: &&LineCcCandidate| margin(p, &rows[p.line_idx]) >= 0.12;
+    let left = path[..i].iter().rev().take(2).find(independent)?;
+    let right = path[i + 1..].iter().take(2).find(independent)?;
+    let fraction = (c.t_lyric - left.t_lyric) / (right.t_lyric - left.t_lyric);
+    let predicted = left.t_media + fraction * (right.t_media - left.t_media);
+    if !predicted.is_finite() || (predicted - c.t_media).abs() > 0.65 {
         return None;
     }
+    let other = row
+        .iter()
+        .filter(|p| {
+            p.tok_start != c.tok_start
+                && p.tok_start >= left.tok_end
+                && p.tok_end <= right.tok_start
+                && (predicted - p.t_media).abs() <= 0.65
+        })
+        .map(|p| p.score)
+        .fold(0., f64::max);
+    (c.score - other >= 0.06).then_some(c.score - other)
+}
 
-    let sample: String = clean_lines
+/// Rebuild on video time. A cue with incomplete span evidence stays intact.
+pub fn hybrid_cc(
+    lines: &[SyncedLine],
+    cues: &[YoutubeCaptionCue],
+    prep: &PreparedCcIndex,
+    asr: bool,
+) -> Option<HybridAlignment> {
+    let sample = lines
         .iter()
         .take(45)
-        .map(String::as_str)
+        .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    if !is_cc_compatible_with_lyrics(&sample, cc_cues) {
+    if lines.len() < 3 || cues.len() < 3 || !is_cc_compatible_with_lyrics(&sample, cues) {
         return None;
     }
-
-    let cc_tokens = &prepared.tokens;
-
-    let line_refs: Vec<(usize, f64, &str)> = clean_lines
+    let refs = lines
         .iter()
         .enumerate()
-        .map(|(i, s)| (i, i as f64 * 3.0, s.as_str()))
-        .collect();
-    let (per_line, distinctive, _matched) = find_line_candidates_in_cc_indexed(
-        &line_refs,
-        cc_tokens,
-        &prepared.index,
-        is_asr,
-        prepared.cc_is_vietnamese,
-    );
-    if distinctive == 0 {
-        return None;
-    }
-
-    // Monotonic DP using character-count pacing prior (no prior timestamps exist!)
-    let char_counts: Vec<f64> = clean_lines
-        .iter()
-        .map(|s| s.chars().count().max(4) as f64)
-        .collect();
-    let mut cum_chars = vec![0.0f64; clean_lines.len() + 1];
-    for i in 0..clean_lines.len() {
-        cum_chars[i + 1] = cum_chars[i] + char_counts[i];
-    }
-
-    let nodes: Vec<LineCcCandidate> = per_line
-        .iter()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    let n = nodes.len();
-    if n < 3 {
-        return None;
-    }
-
-    let mut dp = vec![0.0f64; n];
-    let mut prev: Vec<Option<usize>> = vec![None; n];
-    for i in 0..n {
-        let cur = nodes[i];
-        let reward = cur.score * 10.0;
-        let mut best_v = reward;
-        let mut best_p: Option<usize> = None;
-
-        for j in (0..i).rev() {
-            let p = nodes[j];
-            if p.line_idx >= cur.line_idx || cur.line_idx - p.line_idx > 24 {
+        .map(|(i, l)| (i, l.start_time, l.text.as_str()))
+        .collect::<Vec<_>>();
+    let tokens = &prep.tokens;
+    let (rows, _, _) =
+        find_line_candidates_in_cc_indexed(&refs, tokens, &prep.index, asr, prep.cc_is_vietnamese);
+    let path = run_piecewise_monotonic_dp(&rows, None);
+    let mut accepted = HashMap::new();
+    for (i, c) in path.iter().enumerate() {
+        let Some(delta) = contextual_margin(&path, i, &rows) else {
+            continue;
+        };
+        let mut near = 0;
+        let mut total = 0;
+        for (j, p) in path.iter().enumerate().skip(i.saturating_sub(2)).take(5) {
+            if i == j || i.abs_diff(j) > 2 {
                 continue;
             }
-            let dm = cur.t_media - p.t_media;
-            if dm < 0.35 {
-                continue;
+            total += 1;
+            if c.line_idx.abs_diff(p.line_idx) <= i.abs_diff(j) + 1
+                && margin(p, &rows[p.line_idx]) >= 0.12
+            {
+                near += 1;
             }
-            let d_lines = (cur.line_idx - p.line_idx) as f64;
-            let d_chars = (cum_chars[cur.line_idx] - cum_chars[p.line_idx]).max(4.0);
-            // Plausible singing pace: 0.9s..7.5s per line (or allow up to 35s instrumental break)
-            let min_dt = (d_lines * 0.65).max(d_chars / 35.0);
-            if dm < min_dt {
-                continue;
-            }
-            let expected_dt = (d_lines * 3.1).max(d_chars / 11.0);
-            let ratio = dm / expected_dt.max(1.0);
-            let trans = if (0.45..=2.2).contains(&ratio) {
-                2.8
-            } else if ratio <= 5.5 {
-                0.5 // instrumental break between verses
-            } else {
-                -3.0
+        }
+        let order = near as f64 / total.max(1) as f64;
+        // CC is the only clock here. Omit timing when there is no independent timestamp.
+        let confidence = (0.40 * c.score + 0.25 * order + 0.10 * (delta / 0.12).min(1.)) / 0.75;
+        if c.score >= 0.65 && (confidence >= 0.80 || (confidence >= 0.65 && near > 0)) {
+            accepted.insert(c.tok_start, c);
+        }
+    }
+    let mut synced = SyncedLyrics::default();
+    let mut sources = Vec::new();
+    let mut global = 0;
+    let mut start = 0;
+    let mut matched = 0;
+    while start < tokens.len() {
+        let id = tokens[start].cue_idx;
+        let cue = &cues[id];
+        let end = start
+            + tokens[start..]
+                .iter()
+                .take_while(|t| t.cue_idx == id)
+                .count();
+        let word_offsets = valid_offsets(cue);
+        let mut groups = Vec::new();
+        let mut k = start;
+        while k < end {
+            let Some(&c) = accepted.get(&k) else {
+                break;
             };
-            let v = dp[j] + reward + trans;
-            if v > best_v {
-                best_v = v;
-                best_p = Some(j);
+            if c.tok_end > end || (!word_offsets && c.tok_end != end) {
+                break;
             }
+            groups.push((k, c.tok_end, Some(&lines[c.line_idx])));
+            k = c.tok_end;
         }
-        dp[i] = best_v;
-        prev[i] = best_p;
-    }
-
-    let mut cur_idx = (0..n)
-        .max_by(|&a, &b| dp[a].partial_cmp(&dp[b]).unwrap_or(std::cmp::Ordering::Equal))?;
-    let mut anchors: Vec<LineCcCandidate> = Vec::new();
-    loop {
-        anchors.push(nodes[cur_idx]);
-        match prev[cur_idx] {
-            Some(p) => cur_idx = p,
-            None => break,
+        if k != end {
+            groups.clear();
+            groups.push((start, end, None));
         }
-    }
-    anchors.reverse();
-
-    let min_needed = if clean_lines.len() < 10 { 3 } else { 4 };
-    if anchors.len() < min_needed || (anchors.len() as f64 / distinctive as f64) < 0.18 {
-        return None;
-    }
-
-    // Estimate average line duration from consecutive matched anchors for leading/trailing extrapolation
-    let mut paces: Vec<(f64, f64)> = Vec::new();
-    for pair in anchors.windows(2) {
-        let dl = (pair[1].line_idx - pair[0].line_idx) as f64;
-        let dm = pair[1].t_media - pair[0].t_media;
-        if dl > 0.0 && dm > 0.5 {
-            let p = dm / dl;
-            if (1.2..=6.5).contains(&p) {
-                paces.push((p, 1.0));
+        for (lo, hi, online) in groups {
+            let slice = &tokens[lo..hi];
+            let ls = slice[0].start_sec;
+            let le = tokens.get(hi).map_or(tokens[hi - 1].end_sec, |n| {
+                tokens[hi - 1].end_sec.min(n.start_sec)
+            });
+            if le <= ls {
+                continue;
             }
+            let text = online.map_or_else(|| clean_display_line(&cue.text), |l| l.text.clone());
+            let words = split_line_into_words(&text);
+            if words.is_empty() {
+                continue;
+            }
+            let mut timed = map_line_words_to_cc_span(&words, ls, le, slice, 0.);
+            let mut cursor = ls;
+            for (_, s, e) in &mut timed {
+                *s = s.max(cursor).min(le);
+                *e = e.max(*s).min(le);
+                cursor = *e;
+            }
+            if timed.iter().any(|(_, s, e)| e <= s) {
+                let step = (le - ls) / words.len() as f64;
+                timed = words
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, w)| (w, ls + i as f64 * step, ls + (i + 1) as f64 * step))
+                    .collect();
+            }
+            let word_start_idx = synced.bubbles.len();
+            push_line_bubbles(&mut synced.bubbles, &mut global, synced.lines.len(), timed);
+            synced.lines.push(SyncedLine {
+                start_time: ls,
+                end_time: le,
+                text,
+                secondary: online.and_then(|l| l.secondary.clone()),
+                word_start_idx,
+                word_end_idx: synced.bubbles.len(),
+            });
+            matched += usize::from(online.is_some());
+            sources.push(if online.is_none() {
+                LineTimingSource::CcFallback
+            } else if word_offsets {
+                LineTimingSource::CcWordOffsets
+            } else {
+                LineTimingSource::CcLine
+            });
         }
+        start = end;
     }
-    let avg_line_sec = if paces.is_empty() {
-        3.2
-    } else {
-        weighted_median(&mut paces).clamp(1.6, 5.2)
-    };
-
-    let mut anchor_map: HashMap<usize, LineCcCandidate> = HashMap::with_capacity(anchors.len());
-    for a in &anchors {
-        anchor_map.insert(a.line_idx, *a);
-    }
-
-    // Compute (start, end) for every line by anchoring matched lines and interpolating gaps smoothly
-    let total_m = clean_lines.len();
-    let mut line_times: Vec<(f64, f64)> = vec![(0.0, 0.0); total_m];
-
-    // 1. Fill anchored lines directly
-    for a in &anchors {
-        let natural_end = a.cc_end_sec.max(a.t_media + 0.85);
-        line_times[a.line_idx] = (a.t_media, natural_end);
-    }
-
-    // 2. Leading unanchored lines before first anchor
-    let first_a = anchors[0];
-    if first_a.line_idx > 0 {
-        let n_lead = first_a.line_idx;
-        let lead_total = (n_lead as f64 * avg_line_sec).min(first_a.t_media);
-        let start_t = (first_a.t_media - lead_total).max(0.0);
-        let span = (first_a.t_media - start_t).max(0.4);
-        let total_w: f64 = (0..n_lead).map(|k| char_counts[k]).sum::<f64>().max(1.0);
-        let mut cur = start_t;
-        for k in 0..n_lead {
-            let dur = (char_counts[k] / total_w) * span;
-            line_times[k] = (cur, (cur + dur * 0.92).max(cur + 0.35));
-            cur += dur;
-        }
-    }
-
-    // 3. Interior gaps between consecutive anchors
-    for pair in anchors.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        if b.line_idx <= a.line_idx + 1 {
-            // Clamp line `a` end so it doesn't overlap `b`
-            line_times[a.line_idx].1 = line_times[a.line_idx]
-                .1
-                .min((b.t_media - 0.05).max(a.t_media + 0.4));
-            continue;
-        }
-        let gap_start = (line_times[a.line_idx].1 + 0.12).min((b.t_media - 0.25).max(a.t_media + 0.3));
-        let gap_end = (b.t_media - 0.08).max(gap_start + 0.35);
-        let gap_span = gap_end - gap_start;
-        let count = b.line_idx - a.line_idx - 1;
-        let max_sing_span = count as f64 * avg_line_sec * 1.45;
-        let used_span = gap_span.min(max_sing_span);
-        // Center or start cleanly if there's an instrumental break in the gap
-        let seg_start = gap_start;
-        let total_w: f64 = ((a.line_idx + 1)..b.line_idx)
-            .map(|k| char_counts[k])
-            .sum::<f64>()
-            .max(1.0);
-        let mut cur = seg_start;
-        for k in (a.line_idx + 1)..b.line_idx {
-            let dur = (char_counts[k] / total_w) * used_span;
-            line_times[k] = (cur, (cur + dur * 0.90).max(cur + 0.35));
-            cur += dur;
-        }
-    }
-
-    // 4. Trailing unanchored lines after last anchor
-    let last_a = *anchors.last().unwrap();
-    if last_a.line_idx + 1 < total_m {
-        let safe_dur = if duration > last_a.t_media + 2.0 {
-            duration
-        } else {
-            last_a.cc_end_sec + (total_m - last_a.line_idx) as f64 * avg_line_sec
-        };
-        let mut cur = (line_times[last_a.line_idx].1 + 0.15).max(last_a.t_media + 0.6);
-        let avail = (safe_dur - cur).max(1.0);
-        let n_tail = total_m - last_a.line_idx - 1;
-        let used = avail.min(n_tail as f64 * avg_line_sec * 1.25);
-        let total_w: f64 = ((last_a.line_idx + 1)..total_m)
-            .map(|k| char_counts[k])
-            .sum::<f64>()
-            .max(1.0);
-        for k in (last_a.line_idx + 1)..total_m {
-            let dur = (char_counts[k] / total_w) * used;
-            line_times[k] = (cur, (cur + dur * 0.90).max(cur + 0.35));
-            cur += dur;
-        }
-    }
-
-    // Build unified SyncedLyrics (refining word timing on anchored lines from CC token timestamps!)
-    let mut bubbles: Vec<LyricWordBubble> = Vec::new();
-    let mut lines: Vec<SyncedLine> = Vec::with_capacity(total_m);
-    let mut global_idx = 0usize;
-    let bias = if is_asr { ASR_ONSET_BIAS_SEC } else { 0.0 };
-
-    for (li, text) in clean_lines.into_iter().enumerate() {
-        let (ls, le) = line_times[li];
-        let words = split_line_into_words(&text);
-        if words.is_empty() {
-            continue;
-        }
-        let word_start_idx = bubbles.len();
-        let line_idx = lines.len();
-
-        let timed_words = if let Some(anc) = anchor_map.get(&li) {
-            map_line_words_to_cc_span(
-                &words,
-                ls,
-                le,
-                &cc_tokens[anc.tok_start..anc.tok_end],
-                bias,
-            )
-        } else {
-            distribute_words_weighted(&words, ls, le)
-        };
-
-        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed_words);
-        lines.push(SyncedLine {
-            start_time: ls,
-            end_time: le.max(ls + 0.35),
-            text,
-            secondary: None,
-            word_start_idx,
-            word_end_idx: bubbles.len(),
-        });
-    }
-
-    let mut synced = SyncedLyrics { bubbles, lines };
     finalize_synced_lyrics(&mut synced);
-    if synced.bubbles.is_empty() {
+    let total = synced.lines.len();
+    if total < 3 {
         return None;
     }
-
-    let overlap_ratio = (anchors.len() as f64 / distinctive as f64).clamp(0.0, 1.0);
-    let cc_tag = if is_asr { "YT ASR" } else { "YT CC" };
     let mut time_map = LyricTimeMap::default();
     time_map.set_auto_synced(AutoSyncSource::YoutubeCc);
-
-    let res = AlignmentResult {
+    let label = if matched > 0 {
+        "Hybrid CC"
+    } else {
+        "CC theo video"
+    };
+    let info = AlignmentResult {
         time_map,
         mode: SyncMethod::YtCcPlainForced,
-        text_overlap_ratio: overlap_ratio,
-        matched_lines: anchors.len(),
-        total_lines: synced.lines.len(),
-        median_residual_sec: 0.0,
-        summary_label: format!(
-            "🎯 Đồng bộ lời thuần qua {cc_tag} ({}/{} câu)",
-            anchors.len(),
-            synced.lines.len()
-        ),
+        text_overlap_ratio: matched as f64 / total as f64,
+        matched_lines: matched,
+        total_lines: total,
+        median_residual_sec: 0.,
+        summary_label: format!("{label} · {matched}/{total} câu online"),
     };
-    Some((synced, res))
+    Some(HybridAlignment {
+        synced,
+        info,
+        sources,
+    })
 }
 
 fn distribute_words_weighted(words: &[String], start: f64, end: f64) -> Vec<(String, f64, f64)> {
@@ -2267,7 +2193,7 @@ Dải ánh sáng trượt nhẹ qua từng chữ";
                 ],
             },
             make_cue(18.0, 4.0, "Từng giọt sáng lơ lửng giữa bầu trời"),
-            // Line 3 intentionally missing from CC to verify smooth interior interpolation!
+            // Missing line spans an 8s gap. Never invent its timing.
             make_cue(30.0, 4.0, "Nghe thanh âm ngân vang trong im lặng"),
             make_cue(36.0, 4.0, "Dải ánh sáng trượt nhẹ qua từng chữ"),
         ];
@@ -2275,13 +2201,27 @@ Dải ánh sáng trượt nhẹ qua từng chữ";
         let (synced, info) = align_plain_to_cc(plain, &cc, false, 45.0)
             .expect("should force-align plain lyrics onto YT CC");
         assert_eq!(info.mode, SyncMethod::YtCcPlainForced);
-        assert_eq!(synced.lines.len(), 5);
+        assert_eq!(synced.lines.len(), 4);
         assert!((synced.lines[0].start_time - 12.0).abs() < 0.2);
         assert!((synced.lines[1].start_time - 18.0).abs() < 0.2);
-        // Line 2 (index 2) interpolated cleanly between 22s and 30s
-        assert!(synced.lines[2].start_time > 21.5 && synced.lines[2].start_time < 29.5);
-        assert!((synced.lines[3].start_time - 30.0).abs() < 0.2);
-        assert!((synced.lines[4].start_time - 36.0).abs() < 0.2);
+        assert!((synced.lines[2].start_time-30.).abs()<0.2);
+        assert!((synced.lines[3].start_time-36.).abs()<0.2);
+        assert!(synced.bubbles.iter().all(|b|b.end_time<=22. || b.start_time>=30.));
+    }
+
+    #[test]
+    fn hybrid_keeps_translation_only_on_confirmed_lines_and_ignores_intro() {
+        let mut lines=parse_lrc_full("[00:01]Alpha violet garden\n[00:05]Copper river bank\n[00:12]Amber orchid cloud\n[00:14]Deep winter storm",20.).lines;
+        lines[0].secondary=Some("translation".into());
+        let mut cues=vec![make_cue(20.,3.,"alpha violet garden"),make_cue(24.,3.,"some unrelated subtitle"),make_cue(105.,2.,"amber orchid cloud"),make_cue(109.,2.,"deep winter storm")];
+        cues.push(make_cue(120.,2.,"[Music]"));
+        let h=hybrid_cc(&lines,&cues,&PreparedCcIndex::build(&cues).unwrap(),true).unwrap();
+        assert_eq!(h.sources.len(),4);
+        assert_eq!(h.sources[1],LineTimingSource::CcFallback);
+        assert_eq!(h.synced.lines[0].secondary.as_deref(),Some("translation"));
+        assert_eq!(h.synced.lines[0].start_time,20.);
+        assert!(h.info.time_map.is_identity());
+        assert!(h.synced.bubbles.iter().all(|b|b.end_time<=27. || b.start_time>=105.));
     }
 
     #[test]
