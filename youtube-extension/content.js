@@ -25,6 +25,7 @@
   let observedCcBtn = null;
   let boundVideoEl = null;
   let boundVideoAbort = null;
+  let playbackSample = null;
   let captionObserverTimer = null;
   let navFinishTimer = null;
   let wasReportingActive = false;
@@ -413,7 +414,7 @@
     let active = null;
     for (const tr of tracklistInfo.tracks) {
       if (tr.startSec === null || typeof tr.startSec !== 'number') continue;
-      if (tr.startSec <= videoSec + 0.5) {
+      if (tr.startSec <= videoSec) {
         active = tr;
       } else {
         break;
@@ -426,6 +427,26 @@
       duration: active.durationSec || 240,
       isManual: false,
     };
+  }
+
+  // YouTube timestamps use the full mix. Native yttrk sessions start at zero.
+  function trackCaptions(cues, startSec, durationSec) {
+    const start = Math.round(startSec * 1000);
+    const end = start + Math.round(durationSec * 1000);
+    const result = [];
+    for (const cue of cues) {
+      if (cue.startMs < start || cue.startMs >= end) continue;
+      const durationMs = Math.min(cue.durationMs, end - cue.startMs);
+      if (durationMs <= 0) continue;
+      const local = { ...cue, startMs: cue.startMs - start, durationMs };
+      if (cue.durationMs > durationMs && cue.segs?.length) {
+        local.segs = cue.segs.filter(seg => seg.offsetMs < durationMs);
+        if (!local.segs.length) continue;
+        local.text = local.segs.map(seg => seg.text).join(' ');
+      }
+      result.push(local);
+    }
+    return result;
   }
 
   function formatTrackQueryTitle(label, parentVersionTag) {
@@ -450,6 +471,7 @@
       boundVideoAbort = null;
     }
     boundVideoEl = null;
+    playbackSample = null;
   }
 
   function teardownOnInvalidated() {
@@ -686,7 +708,26 @@
       },
       opts,
     );
+    video.addEventListener('waiting', () => {
+      if (!video.seeking && !video.paused) pushUpdate(true);
+    }, opts);
+    video.addEventListener('playing', () => pushUpdate(true), opts);
     video.addEventListener('seeked', () => pushUpdate(true, true), opts);
+    // Compare against the last published media position, never against the
+    // start of the video. Ordinary timeupdates do not wake the desktop app.
+    video.addEventListener('timeupdate', () => {
+      const sample = playbackSample;
+      if (!sample || video.seeking || video.paused || video.ended) return;
+      const advancing = video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+      if (advancing !== sample.playing) {
+        pushUpdate(true);
+        return;
+      }
+      if (!advancing || video.playbackRate !== sample.rate) return;
+      const elapsed = (performance.now() - sample.at) / 1000;
+      const drift = video.currentTime - sample.position - elapsed * sample.rate;
+      if (elapsed >= 0.25 && Math.abs(drift) > 0.18) pushUpdate(true, true);
+    }, opts);
     for (const evName of ['ratechange', 'ended']) {
       video.addEventListener(evName, () => pushUpdate(true), opts);
     }
@@ -757,10 +798,13 @@
       videoId,
       title: rawTitle,
       artist: rawArtist,
+      capturedAtMs: Date.now(),
+      sampledAt: performance.now(),
       position: isAd ? 0 : video.currentTime || 0,
       duration: isAd ? 0 : video.duration || 0,
       playbackRate,
-      isPlaying: !isAd && !video.paused && !video.ended,
+      isPlaying: !isAd && !video.paused && !video.ended && !video.seeking &&
+        video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA,
       isAd,
       sourceSite: location.hostname,
     };
@@ -875,12 +919,22 @@
       effectiveSite = `List (${tr.idx + 1}/${tracklistInfo.tracks.length})`;
     }
 
-    const shouldAttachCaptions =
-      !useTracklistMode &&
-      !state.isAd &&
-      Array.isArray(cachedCaptions) &&
-      cachedCaptions.length > 0 &&
-      sentCaptionsForVideo !== state.videoId;
+    const trackStart = activeTrackMatch?.track.startSec ?? manualTrackAnchorSec;
+    const nextStart = activeTrackMatch && tracklistInfo.tracks[activeTrackMatch.track.idx + 1]?.startSec;
+    const captionDuration = nextStart > trackStart ? nextStart - trackStart : effectiveDur;
+    const captionKey = useTracklistMode
+      ? `${effectiveVideoId}|${trackStart}|${captionDuration}`
+      : effectiveVideoId;
+    let outgoingCaptions;
+    if (!state.isAd && cachedCaptions?.length && sentCaptionsForVideo !== captionKey &&
+        sentCaptionsForVideo !== `empty:${captionKey}`) {
+      outgoingCaptions = useTracklistMode
+        ? trackCaptions(cachedCaptions, trackStart, captionDuration)
+        : cachedCaptions;
+      // Remember empty chapters too, avoiding a full mix scan on each DOM mutation.
+      if (!outgoingCaptions.length) sentCaptionsForVideo = `empty:${captionKey}`;
+    }
+    const shouldAttachCaptions = Boolean(outgoingCaptions?.length);
 
     // Attach rich metadata (description, keywords, Content ID, category) ONLY ONCE per video/meta change
     const hasVerifiedMeta = verifiedMeta.videoId === state.videoId;
@@ -920,15 +974,15 @@
       isPlaying: state.isPlaying,
       isAd: state.isAd,
       forceSnap: forceSnap || undefined,
-      capturedAtMs: Date.now(),
-      ccFetchState: !useTracklistMode && cachedCcFetchState ? cachedCcFetchState : undefined,
+      capturedAtMs: state.capturedAtMs,
+      ccFetchState: cachedCcFetchState || undefined,
       sourceSite: effectiveSite,
-      captions: shouldAttachCaptions ? cachedCaptions : undefined,
+      captions: shouldAttachCaptions ? outgoingCaptions : undefined,
       captionsLang: shouldAttachCaptions ? cachedLang : undefined,
-      ccUserEnabled: !useTracklistMode && (ccToggleOn || (shouldAttachCaptions && cachedCcUserEnabled)),
+      ccUserEnabled: ccToggleOn || (!useTracklistMode && shouldAttachCaptions && cachedCcUserEnabled),
       ccIsAsr: shouldAttachCaptions ? cachedCcIsAsr : undefined,
       liveCaptionText:
-        !useTracklistMode && (!cachedCaptions || cachedCcFetchState === 'pot_gated') && (liveChanged || (ccToggleOn && liveText))
+        (useTracklistMode || !cachedCaptions || cachedCcFetchState === 'pot_gated') && (liveChanged || (ccToggleOn && liveText))
           ? liveText
           : undefined,
       description: descForBridge && descForBridge.length > 0 ? descForBridge : undefined,
@@ -950,8 +1004,14 @@
           : undefined,
     };
 
+    playbackSample = state.isAd ? null : {
+      position: state.position,
+      rate: state.playbackRate,
+      playing: state.isPlaying,
+      at: state.sampledAt,
+    };
     if (shouldAttachCaptions) {
-      sentCaptionsForVideo = state.videoId;
+      sentCaptionsForVideo = captionKey;
     }
     if (shouldAttachMeta) {
       sentMetaKey = curMetaSig;
@@ -972,7 +1032,7 @@
           resp && typeof resp.preferredCcLang === 'string'
             ? resp.preferredCcLang.trim().toLowerCase()
             : '';
-        if (prefLang && !state.videoId.startsWith('ytm:')) {
+        if (prefLang && !useTracklistMode && !state.videoId.startsWith('ytm:')) {
           const curLangPrefix = (cachedLang || '').toLowerCase().split(/[-_]/)[0];
           if (curLangPrefix && curLangPrefix !== prefLang) {
             cachedCaptions = null;
@@ -997,7 +1057,7 @@
           resp.needCaptions &&
           Array.isArray(cachedCaptions) &&
           cachedCaptions.length > 0 &&
-          sentCaptionsForVideo === state.videoId
+          sentCaptionsForVideo === captionKey
         ) {
           sentCaptionsForVideo = '';
           setTimeout(() => pushUpdate(true), 40);

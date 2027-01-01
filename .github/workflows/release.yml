@@ -99,6 +99,10 @@ jobs:
           console.log('Extension verification PASSED');
           '@ | node
           if ($LASTEXITCODE -ne 0) { throw "Extension verification failed" }
+          node tests/playback-clock.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Playback checks failed" }
+          node tests/tracklist-cc.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Tracklist CC verification failed" }
 
       - name: Build & Package Release ZIP
         shell: pwsh
