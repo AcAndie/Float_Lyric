@@ -89,6 +89,7 @@ Nhận diện: {} — {} [{}]\n\
 Lời đang khớp: {} — {} [{}]\n\
 Đồng bộ: offset={}{:.2}s | rate={:.2}x | anchors={} | auto={}\n\
 Trạng thái Sync: {}\n\
+Căn CC v2: {}\n\
 Audio DSP: {}\n\
 YouTube CC ref: {cc_desc}\n\
 Ứng viên: {cands_summary}\n\
@@ -122,6 +123,12 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 "Bình thường"
             } else {
                 &self.track.sync_status_badge
+            },
+            if self.track.cc_sources.is_empty() {
+                format!("map={:?}", self.track.current_time_map.effective_auto_sync_source())
+            } else {
+                let fallback = self.track.cc_sources.iter().filter(|s| **s == crate::align::LineTimingSource::Fallback).count();
+                format!("timeline video, {} câu online, {} câu CC", self.track.cc_sources.len() - fallback, fallback)
             },
             self.audio_dsp_diag_summary(),
         ));

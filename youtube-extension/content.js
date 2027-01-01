@@ -435,15 +435,23 @@
     const end = start + Math.round(durationSec * 1000);
     const result = [];
     for (const cue of cues) {
-      if (cue.startMs < start || cue.startMs >= end) continue;
-      const durationMs = Math.min(cue.durationMs, end - cue.startMs);
-      if (durationMs <= 0) continue;
-      const local = { ...cue, startMs: cue.startMs - start, durationMs };
-      if (cue.durationMs > durationMs && cue.segs?.length) {
-        local.segs = cue.segs.filter(seg => seg.offsetMs < durationMs);
+      const stop = Math.min(cue.startMs + cue.durationMs, end);
+      const from = Math.max(start, cue.startMs);
+      if (!(stop > from)) continue;
+      const local = { ...cue, startMs: from - start, durationMs: stop - from };
+      // Assign each segment to the chapter containing its onset. Without offsets
+      // a crossing cue belongs only to the chapter where it began.
+      if (cue.segs?.length && (from > cue.startMs || stop < cue.startMs + cue.durationMs)) {
+        local.segs = cue.segs
+          .filter(seg => cue.startMs + seg.offsetMs >= from && cue.startMs + seg.offsetMs < stop)
+          .map(seg => ({ ...seg, offsetMs: cue.startMs + seg.offsetMs - from }));
         if (!local.segs.length) continue;
+        const lead = local.segs[0].offsetMs;
+        local.startMs += lead;
+        local.durationMs -= lead;
+        for (const seg of local.segs) seg.offsetMs -= lead;
         local.text = local.segs.map(seg => seg.text).join(' ');
-      }
+      } else if (cue.startMs < start) continue;
       result.push(local);
     }
     return result;
@@ -1020,6 +1028,7 @@
     try {
       chrome.runtime.sendMessage({ type: 'FLOAT_LYRIC_UPDATE', payload }, (resp) => {
         if (chrome.runtime.lastError) return;
+        if (state.videoId !== cachedVideoId || !lastSentKey.startsWith(effectiveVideoId + '|')) return;
         if (resp && resp.ok === false) {
           // Desktop app closed or restarted -> re-send captions next time it connects
           sentCaptionsForVideo = '';
@@ -1054,7 +1063,7 @@
         }
         if (
           resp &&
-          resp.needCaptions &&
+          resp.needCaptions && !shouldAttachCaptions && !state.isAd &&
           Array.isArray(cachedCaptions) &&
           cachedCaptions.length > 0 &&
           sentCaptionsForVideo === captionKey

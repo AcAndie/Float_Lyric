@@ -147,7 +147,8 @@ fn evaluate(job: &Request) -> Option<AlignmentDecision> {
         }
     }
     let h = hybrid_cc(&parsed.lines, &cc.cues, &prep, cc.is_asr)?;
-    if h.info.matched_lines == 0 && !job.allow_timed {
+    let best_cc_score = scores.iter().flatten().copied().fold(0.0_f64, f64::max);
+    if h.info.matched_lines == 0 && !(job.allow_timed && best_cc_score >= 0.60) {
         return None;
     }
     Some(AlignmentDecision {
@@ -175,6 +176,27 @@ impl AppState {
         if !force && self.track.last_auto_aligned_key == key {
             return false;
         }
+        if !force {
+            if let Some(cached) = self.cfg.get_cc_v2_time_map(&key).cloned() {
+                if !cached.is_identity()
+                    && cached.effective_auto_sync_source() == AutoSyncSource::YoutubeCc
+                {
+                    self.alignment.invalidate();
+                    self.reset_audio_dsp_session();
+                    self.track.cc_sources.clear();
+                    self.track.plain_upgraded_by_cc = false;
+                    self.track.current_time_map = cached;
+                    self.track.current_offset_ms = self.track.current_time_map.offset_ms;
+                    self.track.last_auto_aligned_key = key;
+                    self.track.sync_status_badge = "🎯 Tự căn YT CC (cache v2)".into();
+                    self.renderer.clear_word_cache();
+                    self.renderer.reset_prosody();
+                    self.apply_dsp_word_cache_if_eligible();
+                    self.ensure_pacer();
+                    return false;
+                }
+            }
+        }
         self.alignment.invalidate();
         self.track.last_auto_aligned_key = key.clone();
         let pool = self
@@ -193,7 +215,7 @@ impl AppState {
             active,
             locked: self.track.user_picked_candidate,
             force,
-            allow_timed: self.source.ext_cc_user_enabled || force,
+            allow_timed: self.source.ext_cc_user_enabled,
             duration: if self.clock.duration > 5. {
                 self.clock.duration
             } else {
@@ -273,7 +295,23 @@ impl AppState {
                 self.track.sync_status_badge = "CC chưa đủ tin cậy · Dùng lời gốc".into();
                 actions.extend(self.refresh_audio_dsp_state());
             }
+            if !r.force {
+                let had_identity = self.track.current_time_map.is_identity();
+                if let Some(msg) = apply_worker_none_fallbacks(
+                    &mut self.track,
+                    self.clock.duration,
+                    &self.source.last_ext_video_id,
+                    self.cfg.auto_sync_with_cc,
+                    false,
+                ) {
+                    self.show_toast(msg);
+                }
+                if had_identity && !self.track.current_time_map.is_identity() {
+                    self.persist_current_time_map();
+                }
+            }
             self.apply_dsp_word_cache_if_eligible();
+            self.ensure_pacer();
             return;
         };
         let Some(cand) = self.track.candidate_pool.get(d.index).cloned() else {
@@ -347,6 +385,169 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn synthetic(count: usize) -> Request {
+        let mut raw = String::new();
+        let mut cues = vec![];
+        for i in 0..count {
+            let t = i * 4;
+            let text = format!("sample{i} item{i} group{i} feature{i} unit{i} index{i}");
+            raw.push_str(&format!("[{:02}:{:02}.00] {text}\n", t / 60, t % 60));
+            cues.push(YoutubeCaptionCue {
+                start_ms: t as f64 * 1000.,
+                duration_ms: 3000.,
+                text,
+                segs: vec![],
+            });
+        }
+        let duration = (count * 4) as f64;
+        let pool = (0..5)
+            .map(|i| {
+                (
+                    i,
+                    MatchedLyrics {
+                        raw_lrc: raw.clone(),
+                        duration,
+                        provider: format!("test{i}"),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        Request {
+            generation: 1,
+            token: 1,
+            key: "test".into(),
+            cc: ReferenceCc {
+                video_id: "yttrk:test:0".into(),
+                cues,
+                lang: None,
+                is_asr: false,
+            },
+            active: 0,
+            locked: false,
+            force: false,
+            allow_timed: true,
+            duration,
+            pool,
+            count: 5,
+        }
+    }
+    #[test]
+    fn worker_switches_to_hybrid_for_a_local_five_second_error() {
+        let mut job = synthetic(20);
+        for c in &mut job.cc.cues[8..12] {
+            c.start_ms += 5000.;
+        }
+        job.cc
+            .cues
+            .sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+        let decision = evaluate(&job).unwrap();
+        assert!(decision.info.time_map.is_identity());
+        assert!(!decision.sources.is_empty());
+        assert_eq!(decision.sources.len(), decision.synced.lines.len());
+    }
+    #[test]
+    fn untrusted_repeats_keep_video_order_and_export_once() {
+        let mut job = synthetic(12);
+        let duplicate = job.cc.cues[0].text.clone();
+        for i in [4, 8] {
+            job.cc.cues[i].text = duplicate.clone();
+        }
+        let a = job.cc.cues[3].text.clone();
+        job.cc.cues[3].text = job.cc.cues[9].text.clone();
+        job.cc.cues[9].text = a;
+        let d = evaluate(&job).unwrap();
+        assert_eq!(d.info.mode, crate::align::SyncMethod::HybridCc);
+        assert_eq!(d.sources[0], LineTimingSource::Fallback);
+        assert_eq!(d.sources[8], LineTimingSource::Fallback);
+        assert_eq!(d.synced.lines.len(), job.cc.cues.len());
+        for (i, l) in d.synced.lines.iter().enumerate() {
+            assert_eq!(l.start_time, job.cc.cues[i].start_ms / 1000.);
+        }
+        let export =
+            crate::lrc::export_warped_lrc(&d.synced.lines, &d.synced.bubbles, &d.info.time_map);
+        let roundtrip = crate::lrc::parse_lrc_full(&export, job.duration);
+        assert_eq!(roundtrip.lines.len(), d.synced.lines.len());
+        for (a, b) in roundtrip.lines.iter().zip(&d.synced.lines) {
+            assert!((a.start_time - b.start_time).abs() < 0.02);
+        }
+    }
+    #[test]
+    fn wrong_variant_loses_unless_locked_and_tiny_cc_is_ignored() {
+        let mut job = synthetic(10);
+        job.pool[0].1.raw_lrc = job.pool[0]
+            .1
+            .raw_lrc
+            .lines()
+            .enumerate()
+            .map(|(i, _)| format!("[00:{:02}.00] unrelated content example", 4 * i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(evaluate(&job).unwrap().index, 1);
+        job.locked = true;
+        let d = evaluate(&job).unwrap();
+        assert_eq!(d.index, 0);
+        assert_eq!(d.info.mode, crate::align::SyncMethod::TimedCc);
+        job.cc.cues.truncate(2);
+        assert!(evaluate(&job).is_none());
+    }
+    #[test]
+    fn force_resync_and_cc_on_never_overwrite_online_lyrics_with_zero_match_cc() {
+        let mut job = synthetic(10);
+        for (i, c) in job.cc.cues.iter_mut().enumerate() {
+            c.text = format!("commentary unrelated podcast speech episode{i}");
+        }
+        // Even with YouTube [CC] enabled OR manual Resync click, 0%-match CC must NEVER wipe online lyrics
+        job.allow_timed = true;
+        job.force = false;
+        assert!(
+            evaluate(&job).is_none(),
+            "YouTube [CC] ON must not replace good online lyrics with 0%-match captions"
+        );
+        job.allow_timed = false;
+        job.force = true;
+        assert!(
+            evaluate(&job).is_none(),
+            "Manual Resync must return None so safety toast fires instead of wiping online lyrics"
+        );
+    }
+    #[test]
+    fn invalidate_drops_waiting_and_ready_jobs() {
+        let mut w = AlignmentWorker::new(HWND::default());
+        let req = synthetic(4);
+        w.ready = Some((
+            Completed {
+                generation: w.generation,
+                token: req.token,
+                key: req.key.clone(),
+                video: req.cc.video_id.clone(),
+                force: false,
+                decision: None,
+            },
+            Instant::now(),
+            1.,
+        ));
+        w.pending = Some(req);
+        let generation = w.generation;
+        w.invalidate();
+        assert_ne!(generation, w.generation);
+        assert!(w.ready.is_none() && w.pending.is_none());
+    }
+    #[test]
+    fn synthetic_alignment_cost() {
+        for n in [75, 225] {
+            let job = synthetic(n);
+            let started = Instant::now();
+            let d = evaluate(&job).unwrap();
+            println!(
+                "{}s, five sources: {:?}, {:?}",
+                n * 4,
+                started.elapsed(),
+                d.info.mode
+            );
+            assert_eq!(d.info.mode, crate::align::SyncMethod::YtCcVerified);
+        }
+    }
     #[test]
     fn locked_source_and_small_margins_stay_put() {
         assert_eq!(select(&[Some(0.2), Some(0.9)], 0, true), 0);

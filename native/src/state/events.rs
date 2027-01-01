@@ -87,6 +87,7 @@ impl AppState {
                         new_off_ms,
                     );
                     self.track.current_offset_ms = new_off_ms;
+                    self.track.drift_warning = None;
                     self.dsp.pause_hold_sec = None;
                     self.dsp.last_lock_kind = Some(update.kind);
                     self.persist_current_time_map();
@@ -271,6 +272,12 @@ impl AppState {
                     } else {
                         outcome.candidates
                     };
+                    self.alignment.invalidate();
+                    self.reset_audio_dsp_session();
+                    if reset_time_map_if_source_matches(&mut self.track.current_time_map, AutoSyncSource::YoutubeCc) {
+                        self.track.current_offset_ms = 0;
+                        self.track.sync_status_badge.clear();
+                    }
                     self.track.drift_warning = None;
                     self.track.cc_sources.clear();
                     self.track.plain_upgraded_by_cc = false;
@@ -303,39 +310,6 @@ impl AppState {
                     let pending = self.reconcile_lyrics_and_cc(false);
                     if !pending {
                         self.apply_dsp_word_cache_if_eligible();
-                    }
-
-                    if !pending && m.is_reference_fallback
-                        && !self.track.has_manual_override
-                        && self.track.current_time_map.is_identity()
-                    {
-                        if self.track.current_version_kind == VersionKind::LinearTempoShift {
-                            if let Some(auto_rate) =
-                                self.track.reference_orig_duration.and_then(|od| {
-                                    LyricTimeMap::estimate_linear_tempo_rate(
-                                        od,
-                                        self.clock.duration,
-                                    )
-                                })
-                            {
-                                self.track.current_time_map.lyric_rate =
-                                    LyricTimeMap::sanitize_lyric_rate(auto_rate);
-                                self.track
-                                    .current_time_map
-                                    .set_auto_synced(AutoSyncSource::CrossProvider);
-                                self.persist_current_time_map();
-                                self.show_toast(format!(
-                                    "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",
-                                    auto_rate
-                                ));
-                            }
-                        } else if self.track.current_time_map.anchors.is_empty()
-                            && (self.track.current_time_map.lyric_rate - 1.0).abs() < 0.01
-                        {
-                            self.show_toast(
-                                "Đang dùng lời gốc cho Remix · Bấm Ctrl+Alt+T hoặc Popup để neo nhịp",
-                            );
-                        }
                     }
                 }
             } else {
@@ -631,16 +605,13 @@ impl AppState {
             if let Some(ref cues) = pkt.captions {
                 if !cues.is_empty() {
                     // 1. ALWAYS store YouTube CC (Manual CC & Auto-ASR) as hidden timing/verification reference
-                    let upgraded = should_upgrade_ref_cc(
+                    let upgraded = should_replace_ref_cc(
                         self.track.ref_cc.as_ref(),
                         &pkt.video_id,
                         pkt.cc_is_asr,
-                        cues.len(),
-                    ) || self.track.ref_cc.as_ref().is_some_and(|old| {
-                        old.is_asr == pkt.cc_is_asr && cues.len() >= old.cues.len()
-                            && alignment::fingerprint(&old.cues, old.lang.as_deref(), old.is_asr)
-                            != alignment::fingerprint(cues, pkt.captions_lang.as_deref(), pkt.cc_is_asr)
-                    });
+                        pkt.captions_lang.as_deref(),
+                        cues,
+                    );
                     if upgraded {
                         self.track.drift_warning = None;
                         self.track.ref_cc = Some(ReferenceCc {
@@ -704,6 +675,12 @@ impl AppState {
                         }
                     }
                 }
+            }
+
+            if self.track.has_online_lyrics && pkt.cc_user_enabled && !prev_cc_user
+                && self.track.ref_cc.is_some() && self.track.current_time_map.effective_auto_sync_source()!=AutoSyncSource::YoutubeCc {
+                self.track.last_auto_aligned_key.clear();
+                self.reconcile_lyrics_and_cc(false);
             }
 
             // 3. Live YouTube [CC] button toggle synchronization

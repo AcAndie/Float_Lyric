@@ -600,7 +600,7 @@ fn strip_line_timing_tags(line: &str) -> String {
     out
 }
 
-fn is_credit_or_meta_line(trimmed: &str) -> bool {
+pub(crate) fn is_credit_or_meta_line(trimmed: &str) -> bool {
     let low = trimmed.to_lowercase();
     let prefixes = [
         "作词", "作曲", "编曲", "制作人", "混音", "录音", "监制", "出品", "发行", "和声", "吉他",

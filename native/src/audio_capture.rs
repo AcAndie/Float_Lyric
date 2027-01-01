@@ -1083,6 +1083,7 @@ impl ActiveDspRuntime {
                 learner.reset_active_line();
             }
         }
+        self.monitor = Default::default();
         let _ = event_tx.send(DspSyncEvent::LockUpdated {
             track_gen: self.session.track_gen,
             update,
@@ -1100,6 +1101,24 @@ impl ActiveDspRuntime {
         }
         if let Some(ref mut learner) = self.word_learner {
             learner.reset_active_line();
+        }
+        self.monitor = Default::default();
+    }
+
+    fn step_frame(&mut self, frame: VocalFrame, event_tx: &WakeSender<DspSyncEvent>) {
+        if self.aligner.as_ref().is_none_or(LiveDspAligner::is_aligned) {
+            if let Some(delta) =
+                self.monitor
+                    .push(frame, &self.session_time_map, &self.session.monitor_spans)
+            {
+                let _ = event_tx.send(DspSyncEvent::DriftWarning {
+                    track_gen: self.session.track_gen,
+                    delta,
+                });
+            }
+        }
+        if !matches!(self.session.mode, DspSessionMode::ProsodyOnly { .. }) {
+            self.process_vocal_frame(frame, event_tx);
         }
     }
 
@@ -1119,12 +1138,7 @@ impl ActiveDspRuntime {
         let mut latest = None;
         for &frame in &frames {
             latest = Some(self.prosody.update(frame));
-            if let Some(delta) = self.monitor.push(frame, &self.session_time_map, &self.session.monitor_spans) {
-                let _ = event_tx.send(DspSyncEvent::DriftWarning { track_gen: self.session.track_gen, delta });
-            }
-            if !matches!(self.session.mode, DspSessionMode::ProsodyOnly { .. }) {
-                self.process_vocal_frame(frame, event_tx);
-            }
+            self.step_frame(frame, event_tx);
         }
         if let Some(p) = latest {
             store_prosody(prosody_slot, p);
@@ -1903,6 +1917,92 @@ mod tests {
         assert!(
             max_reported >= 12.0,
             "expected max reported audible_sec >= 12.0, got {max_reported}"
+        );
+    }
+
+    #[test]
+    fn monitor_waits_for_aligner_lock_and_resets_on_lock_update() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DspSyncEvent>();
+        let wake_tx = WakeSender::new(tx, windows::Win32::Foundation::HWND(std::ptr::null_mut()));
+        let spans = vec![
+            (1., 2.1),
+            (3., 4.7),
+            (6., 7.2),
+            (8., 9.4),
+            (11., 11.9),
+            (13., 15.),
+            (16., 16.6),
+        ];
+        let lines = spans
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e))| SyncedLine {
+                start_time: s,
+                end_time: e,
+                text: format!("line {i}"),
+                secondary: None,
+                word_start_idx: 0,
+                word_end_idx: 0,
+            })
+            .collect();
+        let session = DspTrackSession {
+            track_gen: 21,
+            smtc_app_id: "Spotify.exe".into(),
+            ext_driving: false,
+            mode: DspSessionMode::LiveAlignAndLearn,
+            duration_sec: 120.0,
+            initial_offset_sec: 0.0,
+            lyric_rate: 1.0,
+            anchors: Vec::new(),
+            start_in_mid_mode: false,
+            media_anchor_sec: 0.0,
+            playback_rate: 1.0,
+            lines,
+            words_per_line: Vec::new(),
+            monitor_spans: spans.clone(),
+            learned_confidences: HashMap::new(),
+        };
+        let mut rt = ActiveDspRuntime::new(session);
+        // Feed 17s of shifted vocal frames BEFORE the aligner has locked
+        for i in 0..850 {
+            let t = i as f64 / 50.0;
+            let on = spans.iter().any(|(a, b)| *a <= t - 1.6 && t - 1.6 < *b);
+            let frame = VocalFrame {
+                media_t: t,
+                vocal_prob: if on { 0.95 } else { 0.05 },
+                is_audible_audio: true,
+                ..Default::default()
+            };
+            if rt.aligner.as_ref().is_some_and(LiveDspAligner::is_aligned) {
+                break;
+            }
+            rt.step_frame(frame, &wake_tx);
+        }
+        let mut saw_premature_drift = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, DspSyncEvent::DriftWarning { .. }) {
+                saw_premature_drift = true;
+            }
+        }
+        assert!(
+            !saw_premature_drift && !rt.monitor.blocked,
+            "monitor must not emit DriftWarning or block word learning before LiveDspAligner locks"
+        );
+
+        // Even if monitor had previously tripped, applying a fresh lock update must reset it
+        rt.monitor.blocked = true;
+        rt.apply_aligner_lock_update(
+            DspLockUpdate {
+                offset_sec: -1.6,
+                confidence: 0.9,
+                kind: crate::dsp_sync::DspLockKind::IntroLock,
+            },
+            18.0,
+            &wake_tx,
+        );
+        assert!(
+            !rt.monitor.blocked,
+            "apply_aligner_lock_update must reset AlignmentMonitor"
         );
     }
 }

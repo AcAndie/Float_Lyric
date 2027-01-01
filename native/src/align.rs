@@ -676,8 +676,14 @@ fn score_ordered_window(
     };
     let norm_score = (raw_score / total_q_weight) * (0.78 + 0.22 * compactness) * lead_bonus;
 
-    // Back-project onset if token 0 of the line was missed by ASR but token 1 matched
-    let est_start_j = fj.saturating_sub(fi);
+    // Back-project onset only within the same CC cue so a dropped leading word never crosses an inter-cue gap.
+    let mut est_start_j = fj;
+    for _ in 0..fi {
+        if est_start_j == 0 || window[est_start_j - 1].cue_idx != window[fj].cue_idx {
+            break;
+        }
+        est_start_j -= 1;
+    }
     Some((norm_score, est_start_j, lj + 1))
 }
 
@@ -728,7 +734,7 @@ impl PreparedCcIndex {
     }
 }
 
-/// Finds up to 3 well-separated high-confidence CC matches for each distinctive lyric line.
+/// Finds up to 5 distinct high-confidence CC matches for each distinctive lyric line.
 /// Returns `(candidates_per_line, total_distinctive_lines, lines_with_any_match)`.
 fn find_line_candidates_in_cc_indexed(
     line_texts: &[(usize, f64, &str)],
@@ -757,6 +763,9 @@ fn find_line_candidates_in_cc_indexed(
     let mut matched_distinctive = 0usize;
 
     for (slot, &(line_idx, t_lyric, text)) in line_texts.iter().enumerate() {
+        if crate::providers::metadata::is_credit_or_meta_line(text.trim()) {
+            continue;
+        }
         let mut query = align_tokens(text);
         if query.len() > 18 {
             query.truncate(18);
@@ -1005,8 +1014,18 @@ fn margin(c: &LineCcCandidate, row: &[LineCcCandidate]) -> f64 {
             .fold(0., f64::max)
 }
 fn distinctive_text(text: &str) -> bool {
+    if crate::providers::metadata::is_credit_or_meta_line(text.trim()) {
+        return false;
+    }
     let q = align_tokens(text);
-    q.len() >= 2 && q.iter().map(|t| token_idf_weight(t)).sum::<f64>() >= 1.55
+    let is_cjk = q
+        .first()
+        .is_some_and(|t| t.chars().next().is_some_and(is_cjk_family_char));
+    if is_cjk {
+        q.len() >= 3
+    } else {
+        q.len() >= 2 && q.iter().map(|t| token_idf_weight(t)).sum::<f64>() >= 1.55
+    }
 }
 fn run_offset(run: &[LineCcCandidate], rate: f64) -> f64 {
     weighted_median(
@@ -1300,7 +1319,7 @@ pub fn align_synced_to_cc_prepared(
 
     // 2. Check for Piecewise Structural Breaks (MV mid-song dialogue / DJ drop / cut verse) via DP.
     // Also probe `rate = 1.0` piecewise when RANSAC tilted the slope across a 35-45s MV dialogue break!
-    let extract_confirmed_runs = |rate: f64| -> (Vec<Vec<LineCcCandidate>>, usize) {
+    let extract_confirmed_runs = |rate: f64| -> Vec<Vec<LineCcCandidate>> {
         let dp_path = run_piecewise_monotonic_dp(&per_line, Some(rate));
         let mut runs: Vec<Vec<LineCcCandidate>> = Vec::new();
         for pt in &dp_path {
@@ -1324,7 +1343,7 @@ pub fn align_synced_to_cc_prepared(
                 runs.push(vec![*pt]);
             }
         }
-        let confirmed: Vec<Vec<LineCcCandidate>> = runs
+        runs
             .into_iter()
             .filter(|r| {
                 if r.len() < 3 || r.last().unwrap().t_media - r[0].t_media < 6. {
@@ -1338,26 +1357,24 @@ pub fn align_synced_to_cc_prepared(
                         .collect::<Vec<_>>(),
                 ) <= 0.45
             })
-            .collect();
-        let total: usize = confirmed.iter().map(Vec::len).sum();
-        (confirmed, total)
+            .collect()
     };
 
     let mut models = Vec::new();
-    let bounds = (lines.first()?.start_time, lines.last()?.start_time);
+    let mut sung = lines.iter().filter(|l| distinctive_text(&l.text));
+    let first_sung = sung.next()?.start_time;
+    let last_sung = sung.next_back().map_or(first_sung, |l| l.start_time);
+    let bounds = (first_sung, last_sung);
     let mut consider = |mode, mut map: LyricTimeMap, cuts: &[f64]| {
         map.set_auto_synced(AutoSyncSource::YoutubeCc);
         // Do not hide outliers by validating only RANSAC inliers.
-        let mut evidence = Vec::new();
-        let mut independent = 0;
-        let mut end = 0;
+        let mut chosen: Vec<(LineCcCandidate, bool)> = Vec::new();
         for row in &per_line {
             let Some(best) = row.iter().max_by(|a, b| a.score.total_cmp(&b.score)) else {
                 continue;
             };
-            let c = if margin(best, row) >= 0.12 {
-                independent += 1;
-                best
+            if margin(best, row) >= 0.12 {
+                chosen.push((*best, true));
             } else {
                 let mut fits = row
                     .iter()
@@ -1366,12 +1383,47 @@ pub fn align_synced_to_cc_prepared(
                 if fits.next().is_some() {
                     continue;
                 }
-                one
-            };
-            if c.tok_start < end {
+                chosen.push((*one, false));
+            }
+        }
+        let mut filtered: Vec<(LineCcCandidate, bool)> = Vec::with_capacity(chosen.len());
+        for &(c, ind) in &chosen {
+            let err = (map.lyric_to_media(c.t_lyric) - c.t_media).abs();
+            // A missed repeat (e.g. ASR dropped chorus #2) pointing back to tokens already owned by
+            // another well-fitting line is missing coverage, not a structural inversion.
+            let owned_by_better_fit = chosen.iter().any(|&(other, _)| {
+                other.line_idx != c.line_idx
+                    && {
+                        let ov = c
+                            .tok_end
+                            .min(other.tok_end)
+                            .saturating_sub(c.tok_start.max(other.tok_start));
+                        ov * 2 > (c.tok_end - c.tok_start).max(1)
+                    }
+                    && {
+                        let oerr = (map.lyric_to_media(other.t_lyric) - other.t_media).abs();
+                        oerr <= 0.65 && oerr + 0.5 < err
+                    }
+            });
+            if owned_by_better_fit || (c.score < 0.65 && err > 1.5) {
+                continue;
+            }
+            filtered.push((c, ind));
+        }
+        let mut evidence = Vec::with_capacity(filtered.len());
+        let mut independent = 0usize;
+        let mut prev_end = 0usize;
+        let mut prev_media = f64::NEG_INFINITY;
+        for (c, ind) in filtered {
+            // Allow <=2-token same-cue back-projection overlap while rejecting temporal/structural swaps.
+            if c.t_media <= prev_media || c.tok_start + 2 < prev_end || c.tok_end <= prev_end {
                 return;
             }
-            end = c.tok_end;
+            if ind {
+                independent += 1;
+            }
+            prev_end = c.tok_end;
+            prev_media = c.t_media;
             evidence.push(Evidence {
                 index: c.line_idx,
                 media: c.t_media,
@@ -1411,8 +1463,8 @@ pub fn align_synced_to_cc_prepared(
             &[],
         );
     }
-    for rate in [1., refined_rate] {
-        let (runs, _) = extract_confirmed_runs(rate);
+    for rate in [1., refined_rate].into_iter().take(if refined_rate == 1. { 1 } else { 2 }) {
+        let runs = extract_confirmed_runs(rate);
         if runs.len() < 2 {
             continue;
         }
@@ -1570,8 +1622,11 @@ fn contextual_margin(
         return Some(raw);
     }
     let independent = |p: &&LineCcCandidate| margin(p, &rows[p.line_idx]) >= 0.12;
-    let left = path[..i].iter().rev().take(2).find(independent)?;
-    let right = path[i + 1..].iter().take(2).find(independent)?;
+    let left = path[..i].iter().rev().take(10).find(independent)?;
+    let right = path[i + 1..].iter().take(10).find(independent)?;
+    if right.t_media - left.t_media > 60.0 || right.t_lyric <= left.t_lyric {
+        return None;
+    }
     let fraction = (c.t_lyric - left.t_lyric) / (right.t_lyric - left.t_lyric);
     let predicted = left.t_media + fraction * (right.t_media - left.t_media);
     if !predicted.is_finite() || (predicted - c.t_media).abs() > 0.65 {
@@ -1590,7 +1645,34 @@ fn contextual_margin(
     (c.score - other >= 0.06).then_some(c.score - other)
 }
 
-/// Rebuild on video time. A cue with incomplete span evidence stays intact.
+fn sub_cue_fallback_text(cue: &YoutubeCaptionCue, cue_lo: usize, lo: usize, hi: usize) -> String {
+    if cue.segs.is_empty() {
+        return clean_display_line(&cue.text);
+    }
+    let mut t_idx = cue_lo;
+    let mut parts = Vec::new();
+    for seg in &cue.segs {
+        let n = align_tokens(&seg.text).len();
+        if n == 0 {
+            continue;
+        }
+        if t_idx + n > lo && t_idx < hi {
+            let trimmed = seg.text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+        t_idx += n;
+    }
+    if parts.is_empty() {
+        clean_display_line(&cue.text)
+    } else {
+        clean_display_line(&parts.join(" "))
+    }
+}
+
+/// Rebuild on video time. Keeps confirmed online lines across cue boundaries and inside
+/// word-offset cues while leaving unverified regions intact as CC fallback.
 pub fn hybrid_cc(
     lines: &[SyncedLine],
     cues: &[YoutubeCaptionCue],
@@ -1615,110 +1697,215 @@ pub fn hybrid_cc(
     let (rows, _, _) =
         find_line_candidates_in_cc_indexed(&refs, tokens, &prep.index, asr, prep.cc_is_vietnamese);
     let path = run_piecewise_monotonic_dp(&rows, None);
-    let mut accepted = HashMap::new();
+    let deltas: Vec<Option<f64>> = (0..path.len())
+        .map(|i| contextual_margin(&path, i, &rows))
+        .collect();
+    let mut accepted_list: Vec<&LineCcCandidate> = Vec::new();
     for (i, c) in path.iter().enumerate() {
-        let Some(delta) = contextual_margin(&path, i, &rows) else {
+        let Some(delta) = deltas[i] else {
             continue;
         };
-        let mut near = 0;
-        let mut total = 0;
+        let mut near = 0usize;
+        let mut measured = 0usize;
         for (j, p) in path.iter().enumerate().skip(i.saturating_sub(2)).take(5) {
             if i == j || i.abs_diff(j) > 2 {
                 continue;
             }
-            total += 1;
-            if c.line_idx.abs_diff(p.line_idx) <= i.abs_diff(j) + 1
-                && margin(p, &rows[p.line_idx]) >= 0.12
+            if (p.t_media - c.t_media).abs() <= 15.0
+                || c.line_idx.abs_diff(p.line_idx) <= i.abs_diff(j) + 2
             {
-                near += 1;
+                measured += 1;
+                if c.line_idx.abs_diff(p.line_idx) <= i.abs_diff(j) + 1 && deltas[j].is_some() {
+                    near += 1;
+                }
             }
         }
-        let order = near as f64 / total.max(1) as f64;
-        // CC is the only clock here. Omit timing when there is no independent timestamp.
-        let confidence = (0.40 * c.score + 0.25 * order + 0.10 * (delta / 0.12).min(1.)) / 0.75;
+        // CC is the only clock here. Omit unmeasurable timing/order terms and renormalize per spec.
+        let m_term = (delta / 0.12).min(1.);
+        let confidence = if measured > 0 {
+            let order = near as f64 / measured as f64;
+            (0.40 * c.score + 0.25 * order + 0.10 * m_term) / 0.75
+        } else {
+            (0.40 * c.score + 0.10 * m_term) / 0.50
+        };
         if c.score >= 0.65 && (confidence >= 0.80 || (confidence >= 0.65 && near > 0)) {
-            accepted.insert(c.tok_start, c);
+            accepted_list.push(c);
         }
     }
+
+    // Precompute token bounds `(lo, hi)` for each cue index present in `tokens`.
+    let mut cue_bounds: Vec<(usize, usize)> = vec![(0, 0); cues.len()];
+    {
+        let mut idx = 0;
+        while idx < tokens.len() {
+            let cid = tokens[idx].cue_idx;
+            let end = idx
+                + tokens[idx..]
+                    .iter()
+                    .take_while(|t| t.cue_idx == cid)
+                    .count();
+            cue_bounds[cid] = (idx, end);
+            idx = end;
+        }
+    }
+
+    // Resolve non-overlapping confirmed spans without splitting cues that lack valid word offsets.
+    let mut confirmed: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut prev_end = 0usize;
+    for (pos_idx, c) in accepted_list.iter().enumerate() {
+        let mut lo = c.tok_start;
+        let mut hi = c.tok_end;
+        if lo >= hi || hi > tokens.len() || lo < prev_end {
+            continue;
+        }
+        let start_cid = tokens[lo].cue_idx;
+        let end_cid = tokens[hi - 1].cue_idx;
+        let (s_lo, s_hi) = cue_bounds[start_cid];
+        let (_e_lo, e_hi) = cue_bounds[end_cid];
+        let left_clean = lo == s_lo || valid_offsets(&cues[start_cid]);
+        let right_clean = hi == e_hi || valid_offsets(&cues[end_cid]);
+        if !left_clean || !right_clean {
+            // Never split a cue without valid offsets; allow absorbing whole single cue if >=70% covered.
+            let next_in_same_cue = accepted_list
+                .get(pos_idx + 1)
+                .is_some_and(|n| n.tok_start < e_hi);
+            if start_cid == end_cid
+                && s_lo >= prev_end
+                && !next_in_same_cue
+                && (hi - lo) * 10 >= (s_hi - s_lo).max(1) * 7
+            {
+                lo = s_lo;
+                hi = s_hi;
+            } else {
+                continue;
+            }
+        }
+        let mut all_offsets = true;
+        let mut cur = lo;
+        while cur < hi {
+            let cid = tokens[cur].cue_idx;
+            if !valid_offsets(&cues[cid]) {
+                all_offsets = false;
+                break;
+            }
+            cur = cue_bounds[cid].1.min(hi);
+        }
+        confirmed.push((lo, hi, c.line_idx, all_offsets));
+        prev_end = hi;
+    }
+
+    // Interleave unconfirmed fallback regions (split by cue) and confirmed online lines.
+    struct HybridSpan<'a> {
+        lo: usize,
+        hi: usize,
+        online: Option<&'a SyncedLine>,
+        word_offsets: bool,
+        fallback_text: Option<String>,
+    }
+    let mut spans: Vec<HybridSpan<'_>> = Vec::new();
+    let push_fallbacks = |spans: &mut Vec<HybridSpan<'_>>, from: usize, to: usize| {
+        let mut cur = from;
+        while cur < to {
+            let cid = tokens[cur].cue_idx;
+            let (c_lo, c_hi) = cue_bounds[cid];
+            let seg_end = c_hi.min(to);
+            let text = if cur == c_lo && seg_end == c_hi {
+                clean_display_line(&cues[cid].text)
+            } else {
+                sub_cue_fallback_text(&cues[cid], c_lo, cur, seg_end)
+            };
+            spans.push(HybridSpan {
+                lo: cur,
+                hi: seg_end,
+                online: None,
+                word_offsets: false,
+                fallback_text: Some(text),
+            });
+            cur = seg_end;
+        }
+    };
+
+    let mut cursor_tok = 0usize;
+    for (lo, hi, line_idx, word_offsets) in confirmed {
+        if cursor_tok < lo {
+            push_fallbacks(&mut spans, cursor_tok, lo);
+        }
+        spans.push(HybridSpan {
+            lo,
+            hi,
+            online: Some(&lines[line_idx]),
+            word_offsets,
+            fallback_text: None,
+        });
+        cursor_tok = hi;
+    }
+    if cursor_tok < tokens.len() {
+        push_fallbacks(&mut spans, cursor_tok, tokens.len());
+    }
+
     let mut synced = SyncedLyrics::default();
     let mut sources = Vec::new();
     let mut global = 0;
-    let mut start = 0;
     let mut matched = 0;
-    while start < tokens.len() {
-        let id = tokens[start].cue_idx;
-        let cue = &cues[id];
-        let end = start
-            + tokens[start..]
-                .iter()
-                .take_while(|t| t.cue_idx == id)
-                .count();
-        let word_offsets = valid_offsets(cue);
-        let mut groups = Vec::new();
-        let mut k = start;
-        while k < end {
-            let Some(&c) = accepted.get(&k) else {
-                break;
-            };
-            if c.tok_end > end || (!word_offsets && c.tok_end != end) {
-                break;
-            }
-            groups.push((k, c.tok_end, Some(&lines[c.line_idx])));
-            k = c.tok_end;
+    for HybridSpan {
+        lo,
+        hi,
+        online,
+        word_offsets,
+        fallback_text,
+    } in spans
+    {
+        let slice = &tokens[lo..hi];
+        let ls = slice[0].start_sec;
+        let raw_end = tokens[hi - 1].end_sec;
+        let le = tokens
+            .get(hi)
+            .filter(|n| n.start_sec > ls)
+            .map_or(raw_end, |n| raw_end.min(n.start_sec));
+        if le <= ls {
+            continue;
         }
-        if k != end {
-            groups.clear();
-            groups.push((start, end, None));
+        let text = match online {
+            Some(l) => l.text.clone(),
+            None => fallback_text.unwrap_or_default(),
+        };
+        let words = split_line_into_words(&text);
+        if words.is_empty() {
+            continue;
         }
-        for (lo, hi, online) in groups {
-            let slice = &tokens[lo..hi];
-            let ls = slice[0].start_sec;
-            let le = tokens.get(hi).map_or(tokens[hi - 1].end_sec, |n| {
-                tokens[hi - 1].end_sec.min(n.start_sec)
-            });
-            if le <= ls {
-                continue;
-            }
-            let text = online.map_or_else(|| clean_display_line(&cue.text), |l| l.text.clone());
-            let words = split_line_into_words(&text);
-            if words.is_empty() {
-                continue;
-            }
-            let mut timed = map_line_words_to_cc_span(&words, ls, le, slice, 0.);
-            let mut cursor = ls;
-            for (_, s, e) in &mut timed {
-                *s = s.max(cursor).min(le);
-                *e = e.max(*s).min(le);
-                cursor = *e;
-            }
-            if timed.iter().any(|(_, s, e)| e <= s) {
-                let step = (le - ls) / words.len() as f64;
-                timed = words
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, w)| (w, ls + i as f64 * step, ls + (i + 1) as f64 * step))
-                    .collect();
-            }
-            let word_start_idx = synced.bubbles.len();
-            push_line_bubbles(&mut synced.bubbles, &mut global, synced.lines.len(), timed);
-            synced.lines.push(SyncedLine {
-                start_time: ls,
-                end_time: le,
-                text,
-                secondary: online.and_then(|l| l.secondary.clone()),
-                word_start_idx,
-                word_end_idx: synced.bubbles.len(),
-            });
-            matched += usize::from(online.is_some());
-            sources.push(if online.is_none() {
-                LineTimingSource::Fallback
-            } else if word_offsets {
-                LineTimingSource::WordOffsets
-            } else {
-                LineTimingSource::Cue
-            });
+        let mut timed = map_line_words_to_cc_span(&words, ls, le, slice, 0.);
+        let mut cursor = ls;
+        for (_, s, e) in &mut timed {
+            *s = s.max(cursor).min(le);
+            *e = e.max(*s).min(le);
+            cursor = *e;
         }
-        start = end;
+        if timed.iter().any(|(_, s, e)| e <= s) {
+            let step = (le - ls) / words.len() as f64;
+            timed = words
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| (w, ls + i as f64 * step, ls + (i + 1) as f64 * step))
+                .collect();
+        }
+        let word_start_idx = synced.bubbles.len();
+        push_line_bubbles(&mut synced.bubbles, &mut global, synced.lines.len(), timed);
+        synced.lines.push(SyncedLine {
+            start_time: ls,
+            end_time: le,
+            text,
+            secondary: online.and_then(|l| l.secondary.clone()),
+            word_start_idx,
+            word_end_idx: synced.bubbles.len(),
+        });
+        matched += usize::from(online.is_some());
+        sources.push(if online.is_none() {
+            LineTimingSource::Fallback
+        } else if word_offsets {
+            LineTimingSource::WordOffsets
+        } else {
+            LineTimingSource::Cue
+        });
     }
     finalize_synced_lyrics(&mut synced);
     let total = synced.lines.len();
@@ -2051,6 +2238,144 @@ mod tests {
             cc[2].start_ms+=5000.;
             assert!(align_synced_to_cc(&lines,&cc,false).is_none());
         }
+    }
+
+    #[test]
+    fn verified_model_tolerates_asr_dropped_first_word_and_missed_chorus_repeat() {
+        let raw = "\
+[00:05.00] golden river flows quietly tonight
+[00:11.00] neon harbor chorus shining bright
+[00:17.00] silver lantern hanging above roof
+[00:23.00] velvet shadows walking beside bridge
+[00:29.00] crystal raindrop falling over stone
+[00:35.00] neon harbor chorus shining bright
+[00:41.00] autumn breeze carries distant voice
+[00:47.00] morning sunlight wakes sleepy street";
+        let lines = parse_lrc_full(raw, 60.0).lines;
+        // Simulate real YouTube Auto-ASR:
+        // - line 3 drops word 0 ("velvet") so back-projection overlaps line 2's last token
+        // - line 5 (2nd chorus repeat) is completely missed by ASR (only line 1's occurrence exists)
+        let cc = vec![
+            make_cue(5.0, 4.0, "golden river flows quietly tonight"),
+            make_cue(11.0, 4.0, "neon harbor chorus shining bright"),
+            make_cue(17.0, 4.0, "silver lantern hanging above roof"),
+            make_cue(23.6, 3.5, "shadows walking beside bridge"),
+            make_cue(29.0, 4.0, "crystal raindrop falling over stone"),
+            make_cue(41.0, 4.0, "autumn breeze carries distant voice"),
+            make_cue(47.0, 4.0, "morning sunlight wakes sleepy street"),
+        ];
+        let res = align_synced_to_cc(&lines, &cc, true)
+            .expect("normal ASR with dropped leading word and missed chorus repeat must stay Verified");
+        assert!(matches!(
+            res.mode,
+            SyncMethod::YtCcVerified | SyncMethod::YtCcGlobalOffset
+        ));
+
+        // Genuine structural swap (lines 2 and 4 swapped in video) must STILL be rejected!
+        let mut swapped = cc.clone();
+        swapped[2].text = "crystal raindrop falling over stone".into();
+        swapped[4].text = "silver lantern hanging above roof".into();
+        assert!(
+            align_synced_to_cc(&lines, &swapped, true).is_none(),
+            "swapped verse order must NOT pass verified clock alignment"
+        );
+    }
+
+    #[test]
+    fn lrc_credit_headers_and_intro_fillers_do_not_disqualify_verified_alignment() {
+        let raw = "\
+[00:00.00] 作词 : Test Lyricist
+[00:01.00] 作曲 : Test Composer
+[00:03.00] Oh
+[00:15.00] amber paper garden glowing softly
+[00:21.00] bright copper raven crossing valley
+[00:27.00] coral wind ocean calling loudly
+[00:33.00] distant sky maple turning crimson
+[00:39.00] evening candle yellow burning steady
+[00:45.00] forest mist valley sleeping gently";
+        let lines = parse_lrc_full(raw, 60.0).lines;
+        let cc: Vec<_> = lines[3..]
+            .iter()
+            .map(|l| make_cue(l.start_time, 3.5, &l.text))
+            .collect();
+        let res = align_synced_to_cc(&lines, &cc, false)
+            .expect("LRC credit headers 15s before first sung line must not disqualify Verified");
+        assert_eq!(res.mode, SyncMethod::YtCcVerified);
+    }
+
+    #[test]
+    fn hybrid_cc_keeps_confirmed_lines_across_cues_within_segmented_cues_and_repeated_chorus() {
+        let raw = "\
+[00:05.00] unique opening verse river moonlight
+[00:10.00] chorus first line glowing midnight
+[00:15.00] chorus second line drifting slowly
+[00:20.00] chorus third line calling softly
+[00:25.00] chorus fourth line fading gently
+[00:30.00] unique bridge verse emerald mountain
+[00:35.00] chorus first line glowing midnight
+[00:40.00] chorus second line drifting slowly
+[00:45.00] chorus third line calling softly
+[00:50.00] chorus fourth line fading gently
+[00:55.00] unique closing verse lantern harbor
+[01:05.00] missed neighbor one silver cloud
+[01:10.00] missed neighbor two velvet ocean
+[01:15.00] isolated unique final line beacon";
+        let mut lines = parse_lrc_full(raw, 90.0).lines;
+        lines[0].secondary = Some("dịch mở đầu".into());
+        lines[5].secondary = Some("dịch đoạn nối".into());
+
+        // Cues combine:
+        // - line 0 split across TWO consecutive cues (cross-cue confirmed line!)
+        // - 4-line repeated chorus (both occurrences bracketed by unique verses)
+        // - line 5 inside a segmented ASR cue that ALSO has 1 extra leading ASR word
+        // - line 13 isolated after 2 missed lines + 20s gap
+        let cues = vec![
+            make_cue(10.0, 2.0, "unique opening verse"),
+            make_cue(12.2, 2.0, "river moonlight"),
+            make_cue(15.0, 3.0, "chorus first line glowing midnight"),
+            make_cue(20.0, 3.0, "chorus second line drifting slowly"),
+            make_cue(25.0, 3.0, "chorus third line calling softly"),
+            make_cue(30.0, 3.0, "chorus fourth line fading gently"),
+            YoutubeCaptionCue {
+                start_ms: 34_000.0,
+                duration_ms: 4_500.0,
+                text: "yeah unique bridge verse emerald mountain".into(),
+                segs: vec![
+                    YoutubeCaptionSeg { text: "yeah".into(), offset_ms: 0.0 },
+                    YoutubeCaptionSeg { text: "unique".into(), offset_ms: 800.0 },
+                    YoutubeCaptionSeg { text: "bridge".into(), offset_ms: 1500.0 },
+                    YoutubeCaptionSeg { text: "verse".into(), offset_ms: 2200.0 },
+                    YoutubeCaptionSeg { text: "emerald".into(), offset_ms: 2900.0 },
+                    YoutubeCaptionSeg { text: "mountain".into(), offset_ms: 3600.0 },
+                ],
+            },
+            make_cue(40.0, 3.0, "chorus first line glowing midnight"),
+            make_cue(45.0, 3.0, "chorus second line drifting slowly"),
+            make_cue(50.0, 3.0, "chorus third line calling softly"),
+            make_cue(55.0, 3.0, "chorus fourth line fading gently"),
+            make_cue(60.0, 3.0, "unique closing verse lantern harbor"),
+            make_cue(85.0, 3.0, "isolated unique final line beacon"),
+        ];
+        let prep = PreparedCcIndex::build(&cues).unwrap();
+        let h = hybrid_cc(&lines, &cues, &prep, true).unwrap();
+        assert_eq!(h.info.mode, SyncMethod::HybridCc);
+        // 1. Cross-cue line 0 preserved with its translation
+        let l0 = h.synced.lines.iter().find(|l| l.text == lines[0].text);
+        assert!(l0.is_some(), "cross-cue confirmed line 0 must be kept");
+        assert_eq!(l0.unwrap().secondary.as_deref(), Some("dịch mở đầu"));
+        // 2. Segmented cue with 1 stray leading word keeps line 5 + translation + WordOffsets
+        let l5_idx = h.synced.lines.iter().position(|l| l.text == lines[5].text);
+        assert!(l5_idx.is_some(), "line 5 inside segmented ASR cue must be kept");
+        assert_eq!(h.synced.lines[l5_idx.unwrap()].secondary.as_deref(), Some("dịch đoạn nối"));
+        assert_eq!(h.sources[l5_idx.unwrap()], LineTimingSource::WordOffsets);
+        // 3. Repeated 4-line chorus (lines 2 & 3 in middle of chorus) kept via contextual margin
+        let chorus_mid = h.synced.lines.iter().filter(|l| l.text == lines[2].text || l.text == lines[3].text).count();
+        assert!(chorus_mid >= 4, "all 4 middle chorus occurrences should be confirmed, got {chorus_mid}");
+        // 4. Isolated unique final line kept even when both prior lines were dropped
+        assert!(
+            h.synced.lines.iter().any(|l| l.text == lines[13].text),
+            "isolated exact unique line must not be dropped when adjacent lines are missing"
+        );
     }
 
     #[test]

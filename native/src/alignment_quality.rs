@@ -142,7 +142,8 @@ pub fn validate(
         && map.lyric_rate == 1.
         && errors[n - 1] <= 0.60
         && median <= 0.25;
-    let edge = (first.lyric - bounds.0).max(bounds.1 - last.lyric) / map.lyric_rate > 8.;
+    let edge = (first.lyric - bounds.0).max(bounds.1 - last.lyric) / map.lyric_rate > 8.
+        && (map.lyric_rate != 1. || map.anchors.len() > 1 || n + 1 < distinctive);
     let slow_support = extreme && (p90 > 0.65 || last.lyric - first.lyric < duration * 0.6);
     (d.quality, d.reason) = if n < 3 || d.coverage < 0.40 || median > 0.65 || p90 > 1.5 {
         (Rejected, "insufficient_fit")

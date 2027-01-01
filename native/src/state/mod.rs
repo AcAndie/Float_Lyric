@@ -246,6 +246,108 @@ fn should_upgrade_ref_cc(
     }
 }
 
+pub(super) fn should_replace_ref_cc(
+    existing: Option<&ReferenceCc>,
+    video_id: &str,
+    incoming_is_asr: bool,
+    incoming_lang: Option<&str>,
+    incoming_cues: &[YoutubeCaptionCue],
+) -> bool {
+    should_upgrade_ref_cc(existing, video_id, incoming_is_asr, incoming_cues.len())
+        || existing.is_some_and(|old| {
+            old.video_id == video_id
+                && old.is_asr == incoming_is_asr
+                && (old.lang.as_deref() != incoming_lang || incoming_cues.len() >= old.cues.len())
+                && alignment::fingerprint(&old.cues, old.lang.as_deref(), old.is_asr)
+                    != alignment::fingerprint(incoming_cues, incoming_lang, incoming_is_asr)
+        })
+}
+
+pub(super) fn reset_track_time_anchors(track: &mut TrackSessionState, reset_rate: bool) -> bool {
+    track.current_time_map.anchors.clear();
+    let mut restore_online = false;
+    if reset_rate {
+        track.current_time_map.lyric_rate = 1.0;
+        track.current_time_map.offset_ms = 0;
+        track.current_offset_ms = 0;
+        if !track.cc_sources.is_empty() || track.plain_upgraded_by_cc {
+            track.cc_sources.clear();
+            track.plain_upgraded_by_cc = false;
+            track.last_auto_aligned_key.clear();
+            track.sync_status_badge.clear();
+            restore_online = track.has_online_lyrics;
+        }
+    }
+    track
+        .current_time_map
+        .set_auto_synced(AutoSyncSource::None);
+    restore_online
+}
+
+pub(super) fn apply_worker_none_fallbacks(
+    track: &mut TrackSessionState,
+    duration: f64,
+    last_ext_video_id: &str,
+    auto_sync_with_cc: bool,
+    force: bool,
+) -> Option<String> {
+    if force
+        || !track.has_online_lyrics
+        || track.candidate_pool.is_empty()
+        || track.has_manual_override
+        || track.current_time_map.is_user_customized()
+    {
+        return None;
+    }
+    let active_cand = &track.candidate_pool[track.active_candidate_idx];
+    if active_cand.is_plain {
+        track.sync_status_badge = "Lời thuần (ước lượng thời gian)".into();
+        return None;
+    }
+    if let Some(hint) = track.pending_provider_sync_hint.clone() {
+        track.current_time_map = hint.time_map;
+        track.current_offset_ms = track.current_time_map.offset_ms;
+        track.sync_status_badge = hint.summary_label;
+        return None;
+    }
+    if active_cand.consensus_count >= 1 {
+        track.sync_status_badge =
+            format!("✓ Đồng thuận {} nguồn", active_cand.consensus_count + 1);
+    } else if !last_ext_video_id.is_empty()
+        && auto_sync_with_cc
+        && track.cc_fetch_state == "pot_gated"
+        && track.ref_cc.is_none()
+    {
+        track.sync_status_badge = "⚠ Bật nút CC trên YouTube 1s để tự căn giờ".to_string();
+    } else if !track.sync_status_badge.starts_with("CC chưa đủ tin cậy") {
+        track.sync_status_badge.clear();
+    }
+    if track.is_reference_fallback && track.current_time_map.is_identity() {
+        if track.current_version_kind == VersionKind::LinearTempoShift {
+            if let Some(auto_rate) = track
+                .reference_orig_duration
+                .and_then(|od| LyricTimeMap::estimate_linear_tempo_rate(od, duration))
+            {
+                track.current_time_map.lyric_rate = LyricTimeMap::sanitize_lyric_rate(auto_rate);
+                track
+                    .current_time_map
+                    .set_auto_synced(AutoSyncSource::CrossProvider);
+                return Some(format!(
+                    "Tự chỉnh nhịp Speed Up/Slowed: {:.2}x (Ctrl+Alt+T để neo)",
+                    auto_rate
+                ));
+            }
+        } else if track.current_time_map.anchors.is_empty()
+            && (track.current_time_map.lyric_rate - 1.0).abs() < 0.01
+        {
+            return Some(
+                "Đang dùng lời gốc cho Remix · Bấm Ctrl+Alt+T hoặc Popup để neo nhịp".to_string(),
+            );
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CcPolicyDecision {
     ApplyImmediately,
@@ -1185,7 +1287,9 @@ impl AppState {
         } else if reset_time_map_if_source_matches(
             &mut self.track.current_time_map,
             AutoSyncSource::YoutubeCc,
-        ) {
+        ) || !self.track.cc_sources.is_empty()
+            || self.track.plain_upgraded_by_cc
+        {
             self.track.current_offset_ms = 0;
             self.reset_audio_dsp_session();
             self.apply_online_candidate(self.track.active_candidate_idx, false);
@@ -1220,19 +1324,30 @@ impl AppState {
         )
     }
 
-    fn persist_current_time_map(&mut self) {
+    pub(super) fn persist_current_time_map(&mut self) {
         if !self.track.sig.is_empty()
             && !self.source.showcase_active
             && self.track.sig != "showcase"
         {
-            let mut scope = self.source.last_ext_video_id.clone();
-            if self.track.current_time_map.effective_auto_sync_source() == AutoSyncSource::YoutubeCc {
-                if !self.track.cc_sources.is_empty() || !self.track.last_auto_aligned_key.starts_with("cc2|") {
+            if self.track.current_time_map.effective_auto_sync_source() == AutoSyncSource::YoutubeCc
+            {
+                if !self.track.cc_sources.is_empty()
+                    || !self.track.last_auto_aligned_key.starts_with("cc2|")
+                {
                     return;
                 }
-                scope = self.track.last_auto_aligned_key.clone();
+                if self.cfg.set_cc_v2_time_map(
+                    &self.track.last_auto_aligned_key,
+                    &self.track.current_time_map,
+                ) {
+                    save_config(&self.cfg);
+                }
+                return;
             }
-            if self.cfg.track_time_maps.get(&format!("vid:{scope}")) == Some(&self.track.current_time_map) {
+            let scope = self.source.last_ext_video_id.clone();
+            if self.cfg.track_time_maps.get(&format!("vid:{scope}"))
+                == Some(&self.track.current_time_map)
+            {
                 return;
             }
             self.cfg.set_track_time_map_for(
@@ -1350,20 +1465,17 @@ impl AppState {
     }
 
     pub fn clear_time_anchors(&mut self, reset_rate: bool) {
-        self.track.current_time_map.anchors.clear();
+        self.alignment.invalidate();
+        let restore_online = reset_track_time_anchors(&mut self.track, reset_rate);
         if reset_rate {
-            self.track.current_time_map.lyric_rate = 1.0;
-            self.track.current_time_map.offset_ms = 0;
-            self.track.current_offset_ms = 0;
             self.delete_current_dsp_word_cache();
-            if self.dsp.applied_word_timings {
+            if restore_online {
+                self.apply_online_candidate(self.track.active_candidate_idx, false);
+            } else if self.dsp.applied_word_timings {
                 self.restore_active_candidate_lrc_bubbles();
             }
             self.reset_dsp_word_cache_state();
         }
-        self.track
-            .current_time_map
-            .set_auto_synced(AutoSyncSource::None);
         self.reset_audio_dsp_session();
         self.persist_current_time_map();
         self.show_toast(if reset_rate {
@@ -1785,35 +1897,22 @@ impl AppState {
             }
         }
         if force_resync { return false; }
-        let align_key = String::new();
-        let active_cand = &self.track.candidate_pool[self.track.active_candidate_idx];
-        if active_cand.is_plain {
-            self.track.sync_status_badge = "Lời thuần (ước lượng thời gian)".into();
-            return false;
-        }
-        if let Some(hint) = self.track.pending_provider_sync_hint.clone() {
-            self.track.current_time_map = hint.time_map;
-            self.track.current_offset_ms = self.track.current_time_map.offset_ms;
+        let had_identity = self.track.current_time_map.is_identity();
+        let toast = apply_worker_none_fallbacks(
+            &mut self.track,
+            self.clock.duration,
+            &self.source.last_ext_video_id,
+            self.cfg.auto_sync_with_cc,
+            false,
+        );
+        self.track.last_auto_aligned_key.clear();
+        if had_identity && !self.track.current_time_map.is_identity() {
             self.persist_current_time_map();
-            self.track.sync_status_badge = hint.summary_label;
-            self.track.last_auto_aligned_key = align_key;
-            self.ensure_pacer();
-            return false;
         }
-
-        if active_cand.consensus_count >= 1 {
-            self.track.sync_status_badge =
-                format!("✓ Đồng thuận {} nguồn", active_cand.consensus_count + 1);
-        } else if !self.source.last_ext_video_id.is_empty()
-            && self.cfg.auto_sync_with_cc
-            && self.track.cc_fetch_state == "pot_gated"
-            && matching_cc.is_none()
-        {
-            self.track.sync_status_badge = "⚠ Bật nút CC trên YouTube 1s để tự căn giờ".to_string();
-        } else {
-            self.track.sync_status_badge.clear();
+        if let Some(msg) = toast {
+            self.show_toast(msg);
         }
-        self.track.last_auto_aligned_key = align_key;
+        self.ensure_pacer();
         false
     }
 
@@ -2904,6 +3003,90 @@ mod tests {
         assert!(!should_upgrade_ref_cc(Some(&manual_ref), "vid1", true, 50));
         // New video always accepted
         assert!(should_upgrade_ref_cc(Some(&manual_ref), "vid2", true, 10));
+
+        // Same-tier language switch (e.g. 12-cue EN manual -> 8-cue VI manual) must replace ref_cc
+        let en_manual = ReferenceCc {
+            lang: Some("en".into()),
+            ..manual_ref
+        };
+        let vi_cues = vec![
+            YoutubeCaptionCue {
+                start_ms: 1000.0,
+                duration_ms: 2000.0,
+                text: "xin chao".into(),
+                segs: vec![],
+            };
+            8
+        ];
+        assert!(
+            should_replace_ref_cc(Some(&en_manual), "vid1", false, Some("vi"), &vi_cues),
+            "same-tier language switch with fewer cues must replace ref_cc"
+        );
+    }
+
+    #[test]
+    fn test_clear_time_anchors_escapes_hybrid_cc_and_worker_none_restores_fallbacks() {
+        // Finding #6: reset_track_time_anchors(reset_rate = true) during Hybrid CC must signal online restore
+        let mut track = TrackSessionState::new(String::new());
+        track.has_online_lyrics = true;
+        track.cc_sources = vec![crate::align::LineTimingSource::Fallback];
+        track.plain_upgraded_by_cc = true;
+        track.last_auto_aligned_key = "cc2|vid|0|h|f".into();
+        track.sync_status_badge = "Hybrid CC · 4/10 câu online".into();
+        assert!(
+            reset_track_time_anchors(&mut track, true),
+            "resetting time anchors during Hybrid CC must request restoring online lyrics"
+        );
+        assert!(track.cc_sources.is_empty());
+        assert!(!track.plain_upgraded_by_cc);
+        assert!(track.last_auto_aligned_key.is_empty());
+        assert!(track.sync_status_badge.is_empty());
+
+        // Finding #7: worker returning None (!force) must still apply cross-provider hint / linear tempo / consensus badge
+        let mut t1 = TrackSessionState::new(String::new());
+        t1.has_online_lyrics = true;
+        t1.candidate_pool = vec![MatchedLyrics {
+            consensus_count: 2,
+            ..Default::default()
+        }];
+        let mut hint_map = LyricTimeMap {
+            offset_ms: 2500,
+            ..Default::default()
+        };
+        hint_map.set_auto_synced(AutoSyncSource::CrossProvider);
+        t1.pending_provider_sync_hint = Some(crate::align::AlignmentResult {
+            time_map: hint_map,
+            mode: crate::align::SyncMethod::CrossProviderMedian,
+            text_overlap_ratio: 1.0,
+            matched_lines: 10,
+            total_lines: 10,
+            median_residual_sec: 0.1,
+            summary_label: "🎯 Đồng bộ đa nguồn (+2.5s)".into(),
+        });
+        apply_worker_none_fallbacks(&mut t1, 200.0, "vid1", true, false);
+        assert_eq!(
+            t1.current_offset_ms, 2500,
+            "cross-provider sync hint must apply when CC worker returns None"
+        );
+        assert_eq!(t1.sync_status_badge, "🎯 Đồng bộ đa nguồn (+2.5s)");
+
+        let mut t2 = TrackSessionState::new(String::new());
+        t2.has_online_lyrics = true;
+        t2.is_reference_fallback = true;
+        t2.current_version_kind = VersionKind::LinearTempoShift;
+        t2.reference_orig_duration = Some(240.0);
+        t2.candidate_pool = vec![MatchedLyrics {
+            is_reference_fallback: true,
+            consensus_count: 1,
+            ..Default::default()
+        }];
+        let toast = apply_worker_none_fallbacks(&mut t2, 200.0, "vid1", true, false);
+        assert!(
+            (t2.current_time_map.lyric_rate - 1.2).abs() < 0.02,
+            "linear tempo shift rate must be estimated when CC worker returns None"
+        );
+        assert!(toast.is_some());
+        assert_eq!(t2.sync_status_badge, "✓ Đồng thuận 2 nguồn");
     }
 
     #[test]

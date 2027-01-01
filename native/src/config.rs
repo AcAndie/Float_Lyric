@@ -178,6 +178,11 @@ pub struct AppConfig {
     /// Persistent user-corrected `(title, artist)` query overrides keyed by raw track/video key
     pub track_query_overrides: HashMap<String, (String, String)>,
     pub track_query_override_order: Vec<String>,
+    /// Verified Project 2.5 YouTube CC time maps, isolated from manual/DSP `track_time_maps`
+    #[serde(default)]
+    pub cc_v2_time_maps: HashMap<String, LyricTimeMap>,
+    #[serde(default)]
+    pub cc_v2_time_map_order: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -222,6 +227,8 @@ impl Default for AppConfig {
             smtc_blocked_apps: Vec::new(),
             track_query_overrides: HashMap::new(),
             track_query_override_order: Vec::new(),
+            cc_v2_time_maps: HashMap::new(),
+            cc_v2_time_map_order: Vec::new(),
         }
     }
 }
@@ -317,6 +324,35 @@ impl AppConfig {
         } else {
             m.clone()
         }
+    }
+
+    pub fn get_cc_v2_time_map(&self, key: &str) -> Option<&LyricTimeMap> {
+        self.cc_v2_time_maps.get(key)
+    }
+
+    pub fn set_cc_v2_time_map(&mut self, key: &str, map: &LyricTimeMap) -> bool {
+        let k = key.trim();
+        if k.is_empty() {
+            return false;
+        }
+        if map.is_identity() {
+            let removed = self.cc_v2_time_maps.remove(k).is_some();
+            if removed {
+                self.cc_v2_time_map_order.retain(|x| x != k);
+            }
+            return removed;
+        }
+        if self.cc_v2_time_maps.get(k) == Some(map) {
+            return false;
+        }
+        lru_upsert(
+            &mut self.cc_v2_time_maps,
+            &mut self.cc_v2_time_map_order,
+            k.to_string(),
+            map.clone(),
+            200,
+        );
+        true
     }
 
     pub fn get_track_time_map_for(&self, video_id: &str, sig: &str, duration: f64) -> LyricTimeMap {
@@ -818,5 +854,50 @@ mod tests {
         let saved = serde_json::to_string(&cfg).unwrap();
         assert!(!saved.contains("ai_provider"));
         assert!(!saved.contains("ai_api_key"));
+    }
+
+    #[test]
+    fn cc_v2_time_maps_isolated_from_manual_maps_and_skip_identity() {
+        let mut cfg = AppConfig::default();
+        let mut manual = LyricTimeMap::default();
+        manual.set_offset_ms(1250);
+        cfg.set_track_time_map_for("manual_vid", "artist|manual", 200.0, &manual);
+
+        // Identity YouTube CC map must NOT mark config dirty for disk write
+        let mut identity_cc = LyricTimeMap::default();
+        identity_cc.set_auto_synced(crate::clock::AutoSyncSource::YoutubeCc);
+        assert!(
+            !cfg.set_cc_v2_time_map("cc2|vid0|0|abc|123", &identity_cc),
+            "identity verified CC map must not trigger save_config"
+        );
+
+        // Writing 520 verified CC maps must NEVER evict the user's manual map in `track_time_maps`
+        let mut shifted_cc = LyricTimeMap {
+            offset_ms: -4500,
+            ..Default::default()
+        };
+        shifted_cc.set_auto_synced(crate::clock::AutoSyncSource::YoutubeCc);
+        for i in 0..520 {
+            let key = format!("cc2|vid{i}|0|abc|{i}");
+            assert!(cfg.set_cc_v2_time_map(&key, &shifted_cc));
+        }
+        assert_eq!(
+            cfg.get_track_time_map_for("manual_vid", "artist|manual", 200.0)
+                .offset_ms,
+            1250,
+            "YouTube CC v2 cache must never evict manual track_time_maps entries"
+        );
+        assert!(
+            !cfg.track_time_maps.keys().any(|k| k.contains("cc2|")),
+            "cc2| entries must stay out of track_time_maps"
+        );
+        // Second identical write must be a no-op (no extra disk write)
+        assert!(!cfg.set_cc_v2_time_map("cc2|vid519|0|abc|519", &shifted_cc));
+        // Cached v2 map must be readable back on exact key match
+        assert_eq!(
+            cfg.get_cc_v2_time_map("cc2|vid519|0|abc|519")
+                .map(|m| m.offset_ms),
+            Some(-4500)
+        );
     }
 }
