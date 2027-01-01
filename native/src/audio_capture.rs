@@ -79,6 +79,7 @@ pub enum DspSessionMode {
 
 #[derive(Debug, Clone)]
 pub enum DspSyncEvent {
+    DriftWarning { track_gen: u64, delta: f64 },
     StateChanged {
         track_gen: u64,
         state: AudioCaptureState,
@@ -121,6 +122,7 @@ pub struct DspTrackSession {
     pub playback_rate: f64,
     pub lines: Vec<SyncedLine>,
     pub words_per_line: Vec<Vec<String>>,
+    pub monitor_spans: Vec<(f64, f64)>,
     pub learned_confidences: HashMap<usize, f32>,
 }
 
@@ -798,6 +800,7 @@ struct ActiveDspRuntime {
     word_learner: Option<SyllableWordLearner>,
     audible_progress_sent: bool,
     last_audible_progress_sec: f64,
+    monitor: crate::alignment_monitor::AlignmentMonitor,
     session_time_map: LyricTimeMap,
     drop_shift_sec: f64,
     active_offset_sec: f64,
@@ -892,6 +895,7 @@ impl ActiveDspRuntime {
             clock_anchor_sec: session.media_anchor_sec.max(0.0),
             clock_anchor_instant: now,
             playback_rate,
+            monitor: Default::default(),
             session_time_map,
             drop_shift_sec: 0.0,
             active_offset_sec: initial_offset_sec,
@@ -940,6 +944,7 @@ impl ActiveDspRuntime {
         }
         let large_jump = is_seek || (media_t - est).abs() > 0.75;
         if large_jump {
+            self.monitor = Default::default();
             self.prosody.reset();
             self.frontend = VocalFrontEnd::new_with_mode(
                 CAPTURE_SAMPLE_RATE,
@@ -1030,7 +1035,7 @@ impl ActiveDspRuntime {
                 .aligner
                 .as_ref()
                 .is_some_and(LiveDspAligner::is_aligned);
-        if can_learn {
+        if can_learn && !self.monitor.blocked {
             if let Some(ref mut learner) = self.word_learner {
                 let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
                 let pause_holding = self.pause_gate.active_hold_lyric_sec().is_some();
@@ -1114,6 +1119,9 @@ impl ActiveDspRuntime {
         let mut latest = None;
         for &frame in &frames {
             latest = Some(self.prosody.update(frame));
+            if let Some(delta) = self.monitor.push(frame, &self.session_time_map, &self.session.monitor_spans) {
+                let _ = event_tx.send(DspSyncEvent::DriftWarning { track_gen: self.session.track_gen, delta });
+            }
             if !matches!(self.session.mode, DspSessionMode::ProsodyOnly { .. }) {
                 self.process_vocal_frame(frame, event_tx);
             }
@@ -1563,6 +1571,7 @@ mod tests {
             lyric_rate: 1.,
             anchors: vec![],
             words_per_line: vec![],
+            monitor_spans: vec![],
             learned_confidences: HashMap::new(),
             duration_sec: 120.,
             initial_offset_sec: 0.,
@@ -1614,6 +1623,7 @@ mod tests {
             lyric_rate: 1.0,
             anchors: Vec::new(),
             words_per_line,
+            monitor_spans: vec![],
             learned_confidences: HashMap::new(),
             duration_sec: 120.0,
             initial_offset_sec: -3.0,
@@ -1674,7 +1684,7 @@ mod tests {
                 } => {
                     audible_progress.push((track_gen, audible_sec));
                 }
-                DspSyncEvent::StateChanged { .. } => {}
+                DspSyncEvent::StateChanged { .. } | DspSyncEvent::DriftWarning { .. } => {}
             }
         }
 
@@ -1723,6 +1733,7 @@ mod tests {
                 word_end_idx: 0,
             }],
             words_per_line: Vec::new(),
+            monitor_spans: vec![],
             learned_confidences: HashMap::new(),
         };
 
@@ -1784,6 +1795,7 @@ mod tests {
                 word_end_idx: 0,
             }],
             words_per_line: Vec::new(),
+            monitor_spans: vec![],
             learned_confidences: HashMap::new(),
         };
 
@@ -1852,6 +1864,7 @@ mod tests {
             playback_rate: 1.0,
             lines: Vec::new(),
             words_per_line: Vec::new(),
+            monitor_spans: vec![],
             learned_confidences: HashMap::new(),
         };
 

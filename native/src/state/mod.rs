@@ -762,7 +762,8 @@ impl AppState {
         else {
             return false;
         };
-        self.track.cc_sources.is_empty()
+        self.track.drift_warning.is_none()
+            && self.track.cc_sources.is_empty()
             && cand.format == LyricFormat::Lrc
             && !cand.is_plain
             && cand.provider != "override"
@@ -860,6 +861,7 @@ impl AppState {
     }
 
     pub fn flush_dsp_word_cache(&mut self) {
+        if self.track.drift_warning.is_some() { return; }
         let dir = dsp_word_cache_dir();
         let total_audible_sec = self.dsp.session_audible_sec + self.dsp.worker_audible_sec;
         let saved = flush_dsp_word_cache_in(
@@ -1122,6 +1124,11 @@ impl AppState {
                         } else {
                             self.track.lines.clone()
                         },
+                        monitor_spans: if self.track.has_online_lyrics && !self.track.has_manual_override
+                            && !self.track.current_time_map.is_user_customized() && !self.active_candidate_is_plain()
+                            && self.track.drift_warning.is_none() && !matches!(mode, DspSessionMode::ProsodyOnly { is_speech: true }) {
+                            self.track.lines.iter().map(|l| (l.start_time, l.end_time)).collect()
+                        } else { Vec::new() },
                         words_per_line,
                         learned_confidences,
                     };
@@ -1726,6 +1733,7 @@ impl AppState {
         }
         self.flush_dsp_word_cache();
         self.reset_dsp_word_cache_state();
+        self.track.drift_warning = None;
         self.track.cc_sources.clear();
         self.track.plain_upgraded_by_cc = forced_cc_aligned;
         self.track.active_candidate_idx = idx;
@@ -2688,6 +2696,7 @@ pub(crate) fn apply_saved_warped_override_reset(
     track.plain_upgraded_by_cc = false;
     track.pending_provider_sync_hint = None;
     track.sync_status_badge.clear();
+    track.drift_warning = None;
     track.cc_sources.clear();
     track.last_auto_aligned_key.clear();
     track.current_time_map = LyricTimeMap::default();

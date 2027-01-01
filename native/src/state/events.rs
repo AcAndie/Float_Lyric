@@ -26,6 +26,19 @@ impl AppState {
         while let Ok(ev) = self.dsp_rx.try_recv() {
             let has_active = !self.dsp.active_session_key.is_empty();
             match ev {
+                DspSyncEvent::DriftWarning { track_gen, delta } => {
+                    if !should_accept_dsp_event(self.cfg.auto_sync_with_audio, has_active, self.dsp.track_gen, track_gen)
+                        || self.track.drift_warning.is_some() || self.track.current_time_map.is_user_customized() {
+                        continue;
+                    }
+                    self.track.drift_warning = Some((Instant::now(), delta));
+                    self.track.sync_status_badge = format!("⚠ Có thể lệch {:.1}s · Tạm dừng học từ", delta.abs());
+                    self.reset_dsp_word_cache_state();
+                    if self.cfg.auto_sync_with_cc && self.track.ref_cc.is_some() {
+                        self.track.last_auto_aligned_key.clear();
+                        self.reconcile_lyrics_and_cc(false);
+                    }
+                }
                 DspSyncEvent::StateChanged { track_gen, state } => {
                     if state == AudioCaptureState::Idle {
                         if !has_active || track_gen == self.dsp.track_gen {
@@ -258,6 +271,7 @@ impl AppState {
                     } else {
                         outcome.candidates
                     };
+                    self.track.drift_warning = None;
                     self.track.cc_sources.clear();
                     self.track.plain_upgraded_by_cc = false;
                     self.track.candidate_pool = pool;
@@ -628,6 +642,7 @@ impl AppState {
                             != alignment::fingerprint(cues, pkt.captions_lang.as_deref(), pkt.cc_is_asr)
                     });
                     if upgraded {
+                        self.track.drift_warning = None;
                         self.track.ref_cc = Some(ReferenceCc {
                             video_id: pkt.video_id.clone(),
                             cues: cues.clone(),

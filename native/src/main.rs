@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod align;
+mod alignment_monitor;
 mod alignment_quality;
 mod audio_capture;
 mod bridge_http;

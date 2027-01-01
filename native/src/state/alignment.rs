@@ -295,7 +295,17 @@ impl AppState {
         self.track.source_badge = format_display_badge(&cand, false, cand.is_plain);
         self.track.current_time_map = d.info.time_map;
         self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-        self.track.sync_status_badge = d.info.summary_label;
+        if r.force {
+            self.track.drift_warning = None;
+        }
+        self.track.sync_status_badge = match self.track.drift_warning {
+            Some((_, delta)) => format!(
+                "⚠ Lệch nghi ngờ {:.1}s · {}",
+                delta.abs(),
+                d.info.summary_label
+            ),
+            None => d.info.summary_label,
+        };
         let cc_words = self
             .track
             .cc_sources

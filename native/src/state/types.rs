@@ -34,6 +34,7 @@ pub struct TrackSessionState {
     pub user_picked_candidate: bool,
     pub pending_provider_sync_hint: Option<AlignmentResult>,
     pub sync_status_badge: String,
+    pub drift_warning: Option<(Instant, f64)>,
     pub cc_sources: Vec<crate::align::LineTimingSource>,
     pub last_auto_aligned_key: String,
     /// True once online synced lyrics have loaded for the active track (blocks YT CC & Live DOM CC from overwriting!)
@@ -81,6 +82,7 @@ impl TrackSessionState {
             user_picked_candidate: false,
             pending_provider_sync_hint: None,
             sync_status_badge: String::new(),
+            drift_warning: None,
             cc_sources: Vec::new(),
             last_auto_aligned_key: String::new(),
             has_online_lyrics: false,
@@ -133,6 +135,7 @@ impl TrackSessionState {
         self.user_picked_candidate = false;
         self.pending_provider_sync_hint = None;
         self.sync_status_badge.clear();
+        self.drift_warning = None;
         self.cc_sources.clear();
         self.last_auto_aligned_key.clear();
         self.has_online_lyrics = false;
