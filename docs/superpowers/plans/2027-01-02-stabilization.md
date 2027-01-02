@@ -43,7 +43,7 @@ Mỗi ô là một đầu việc, có thể chia thành nhiều commit. Giữ m�
 
 - [x] Milestone 1 — Kiểm chứng tự động và review branch: 255/255 Rust, Clippy sạch, toàn bộ CI extension, release build và package cô lập đạt. Review phát hiện thêm H9 (các thao tác ghi cache cần Origin) và sửa có regression test. [Báo cáo chi tiết](../reports/2027-01-02-stabilization-milestone1.md).
 - [ ] Milestone 1 — Nghiệm thu thủ công Chrome/Edge/Windows; chưa đủ bằng chứng phát hành hoặc xác nhận chất lượng nghe.
-- [ ] Commit 1.4 + review: `git add` sau kiểm chứng bị chặn tại `.git/index.lock` (Permission denied, exit 128). Mã và docs đã lưu trong working tree; HEAD vẫn `9396c12`. Tiếp tục từ đây, kiểm `git status` trước.
+- [x] Commit 1.4 + review: đã commit gộp cùng F2 và Đợt 2 (2.1–2.4 + sửa review Milestone 2) tại `38bf0c2` trên nhánh `fix/post-v0.6.0-stabilization`.
 
 ### Đợt 2 · Phiên bản bài, cấu trúc câu và xuất file
 
@@ -52,31 +52,31 @@ Mỗi ô là một đầu việc, có thể chia thành nhiều commit. Giữ m�
   - [x] 2.1b: tách key phiên bản, catalog chỉ nhận đúng version; lyric studio fallback vẫn được gắn nhãn, không lấy alternate khác làm match chính.
   - [x] 2.1c: phân biệt response lỗi/malformed/timeout/thiếu probe với miss; kiểm timeout mô phỏng → retry, cache tự động cũ bằng fixture đĩa, override cũ vẫn đọc được, catalog TTL âm 30 phút, AMLL cold + catalog rebase.
   - [x] 2.1d: 268/268 Rust, Clippy sạch, toàn CI extension đạt; release build và ZIP cô lập đủ 15 entry, hash 13 file extension và EXE khớp.
-  - [ ] Nghiệm thu provider thật, kiểm chi phí scan AMLL trên index thực, commit 2.1 (Git vẫn giới hạn quyền ghi). Các phần M5.3 cấu hình, hash CC/DSP và autostart ở Đợt 3 vẫn mở.
+  - [ ] Nghiệm thu provider thật, kiểm chi phí scan AMLL trên index thực (đã commit tại `38bf0c2`). Các phần M5.3 cấu hình, hash CC/DSP và autostart ở Đợt 3 vẫn mở.
   - [x] Review M2-R1a/R1b/R2: sửa version theo nguồn có điều kiện và so tên remixer đầy đủ; 3 probe RED → PASS, thêm đối chứng version/cache. Cache lyrics r4, catalog cat_v4; giữ khóa override người dùng. [Báo cáo Verify Milestone 2](../reports/2027-01-02-stabilization-milestone2.md).
 - [x] 2.2 M4. Sửa parser và xuất Enhanced LRC, tokenizer đa ngôn ngữ; chia fixture theo định dạng. [Báo cáo 2.2](../reports/2027-01-02-stabilization-task-2.2.md).
   - [x] Giữ phần đầu Enhanced LRC, tag kết thúc/gap, dòng một từ, offset âm/dương; ghép bilingual trước clamp, không bỏ dòng có lời khi trùng timestamp marker.
   - [x] YRC/KRC/TTML/CC không có bubble nhạc cụ mồ côi; giữ secondary KRC và timestamp span TTML; giữ chữ CJK, dấu câu và secondary khi round-trip.
   - [x] Plain dày 300/600 từ trong 20s; tokenizer Thai/Hebrew/Ả Rập và B9 header CJK, giữ display và key legacy.
   - [x] 13 fixture PASS, 280/280 Rust, Clippy sạch, CI extension PASS; release build offline locked và ZIP cô lập (15 entry, hash 13 file extension + EXE khớp) PASS.
-  - [ ] Nghiệm thu thực tế và commit 2.2 (Git chưa có quyền ghi); H7/H4/H5 và F3 vẫn thuộc mục riêng.
+  - [ ] Nghiệm thu thực tế 2.2 (đã commit tại `38bf0c2`); H7/H4/H5 và F3 vẫn thuộc mục riêng.
   - [x] Review M2-R3: timed TTML wrapper ưu tiên timing child, giữ secondary, dùng timing cha fallback; 1 probe RED → PASS, round-trip/role fixture PASS; CC cache r3. [Báo cáo Verify Milestone 2](../reports/2027-01-02-stabilization-milestone2.md).
 - [x] 2.3 H7 trước H4/H5. Xác định miền rate toàn cục và độ dốc cục bộ riêng. Kiểm hai biên 0,55–1,85×. Với loop, ánh xạ ngược cần biết lượt lặp. Với đoạn cắt, định nghĩa rõ câu bị bỏ. Khi xuất phải duyệt theo thứ tự phát, đủ số lần lặp, không đặt câu vào đoạn bị cắt. Nếu chưa biểu diễn được thì báo rõ và giữ file cũ. [Báo cáo 2.3](../reports/2027-01-02-stabilization-task-2.3.md).
   - [x] 290/290 Rust, Clippy, CI extension, release/package cô lập PASS theo nhật ký 2.3.
-  - [ ] Nghiệm thu thực tế và commit 2.3; sửa checkbox triển khai bị bỏ sót ở lượt trước, không coi là đã nghiệm thu thủ công.
+  - [ ] Nghiệm thu thực tế 2.3 (đã commit tại `38bf0c2`); không coi gate tự động là đã nghiệm thu thủ công.
 - [x] 2.4 H4, H5, R3b. Kiểm jitter ±100 ms quanh thoại, khoảng nghỉ >20 s, câu đệm và điệp khúc có biến thể. So với ca âm sai phiên bản, thiếu đoạn, loop dài. Mốc không lùi trong cùng phân đoạn. Không nới toàn bộ ngưỡng validate để cứu một mẫu. [Báo cáo 2.4](../reports/2027-01-02-stabilization-task-2.4.md).
   - [x] H4: neo theo mô hình run tại lyric onset thật, inverse/cut cùng biên; jitter ±100 ms, export và monotonic PASS.
   - [x] H5: rank distinctive cho hole, đếm occurrence ba câu với ad-lib biên được giới hạn; thiếu verse và loop thừa vẫn không Verified.
   - [x] R3b (CC có bằng chứng): đo period/phase cục bộ theo cặp occurrence, chỉ phục hồi cue quan sát được; loop 8 chu kỳ, restart mô phỏng, export và cache revision PASS.
   - [x] 293/293 Rust, Clippy, CI extension, release build offline locked và ZIP cô lập PASS.
-  - [ ] Nghiệm thu phát/seek/restart thực tế trên video dài, đo hiệu năng, đánh giá ca CC thiếu bằng chứng/audio-only riêng; commit, nghiệm thu thủ công Milestone 2 và F3 vẫn mở.
+  - [ ] Nghiệm thu phát/seek/restart thực tế trên video dài, đo hiệu năng, đánh giá ca CC thiếu bằng chứng/audio-only riêng (đã commit tại `38bf0c2`); nghiệm thu thủ công Milestone 2 và F3 vẫn mở.
 
 **Mốc kiểm tra thứ hai — Milestone 2**
 
 - [x] Chạy lại regression hiện hành: 293/293 Rust, Clippy sạch, toàn block CI extension + 5 CJS, release và ZIP cô lập PASS. Đối chiếu 255 → 293 test (7 tên cũ đổi/thay bằng fixture, không mất test không giải thích được).
 - [x] Review các đường metadata/cache → parser → time-map/CC → export; 4 probe mới RED (M2-R1a/R1b/R2/R3), lưu bằng chứng và khôi phục file test tạm. [Báo cáo Verify Milestone 2](../reports/2027-01-02-stabilization-milestone2.md).
 - [x] **Gate Milestone 2 tự động đã đạt**: 4 probe RED → PASS + 5 test đối chứng, Rust 302/302, không mất 293 test cũ; Clippy, CI extension + 5 CJS, release build offline locked, ZIP cô lập và git diff --check PASS. [Báo cáo Verify Milestone 2](../reports/2027-01-02-stabilization-milestone2.md).
-- [ ] Milestone 2 — Nghiệm thu thực tế provider, overlay, nghe/seek/restart video dài và audio-only/CC thiếu bằng chứng; không coi gate tự động là chứng nhận chất lượng nghe. Commit còn mở.
+- [ ] Milestone 2 — Nghiệm thu thực tế provider, overlay, nghe/seek/restart video dài và audio-only/CC thiếu bằng chứng; không coi gate tự động là chứng nhận chất lượng nghe (đã commit tại `38bf0c2`).
 
 ### Đợt 3 · Giao diện, thiết bị và P3
 
@@ -118,7 +118,7 @@ Số dòng vật lý đo ngày 02/01, tính cả test chưa commit. Cột test t
   - [x] F2c: audio_capture thành 4 module; giữ session clock trong runtime (401 dòng) để tránh tạo thêm API nội bộ cho cùng một state; không đổi Win32/COM/worker.
   - [x] F2d: kiểm source theo thứ tự từng nhóm và danh sách test trước/sau; 255/255 Rust, Clippy đạt. Một test chuyển namespace, không mất test.
   - [x] F2e: toàn block CI extension + 5 CJS đạt, release build đạt, ZIP cô lập đủ 15 entry và hash EXE/13 file extension khớp.
-  - [ ] Git commit riêng F2; còn 1.4/review chưa commit (Git bị giới hạn quyền ghi), giữ snapshot trước F2 để phân biệt. Nghiệm thu Chrome/Edge/Windows vẫn mở.
+  - [x] Đã commit F2 cùng 1.4/review và Đợt 2 tại `38bf0c2` (không tách riêng do các thay đổi nối tiếp đã nằm chung working tree). Nghiệm thu Chrome/Edge/Windows vẫn mở ở mục Thủ công A/B.
 - [ ] F3 sau từng phần đợt 2. Tách parser → provider → lookup → align. So cùng fixture trước/sau về thứ tự ứng viên, số dòng, bubble, nguồn timing, map, file xuất và cache. Không đổi schema trong commit di chuyển.
 - [ ] F4 sau 1.4 và 3.2. Chuyển kiểm tra cú pháp CI sang duyệt file, kiểm DOM trên mọi script popup, thay kiểm tra phụ thuộc vị trí hàm bằng test hành vi. Cập nhật thứ tự script trong manifest, popup.html, hot-attach và môi trường VM của test. Giữ tách biệt script trang và content script, không mở rộng permissions. Thử cài mới, reload và gắn vào tab đang mở.
 - [ ] F5 sau 3.1. Tách window và renderer cuối cùng khi đã có mốc so sánh trên máy thật. Rà tiếp resolver.rs, config.rs, state/events.rs, injected.js và smtc.rs nếu còn nhiều trách nhiệm. Kiểm ZIP có đủ module và EXE trùng bản release.
@@ -162,3 +162,4 @@ Số dòng vật lý đo ngày 02/01, tính cả test chưa commit. Cột test t
 - [x] 02/01/2027 — Verify Milestone 2 và review phạm vi 2.1–2.4 từ HEAD `9396c12`: Rust 293/293 (chạy lại cả sau khi hoàn nguyên probe tạm), Clippy, CI extension + 5 CJS, release build, ZIP cô lập 15 entry/13 extension + EXE hash khớp, git diff --check PASS. 255 → 293 test, 7 tên thay có giải thích. Review 4 probe RED: manual override & Content ID Acoustic mất version, tên remix khác có hậu tố chung vẫn khớp, TTML timed wrapper gom hai timed child thành một bubble. Không sửa runtime trong lượt Verify; chưa commit/push, chưa thủ công. Gate chưa đóng; sửa M2-R1a/R1b/R2/R3 rồi Verify lại trước F3. [Báo cáo Verify Milestone 2](../reports/2027-01-02-stabilization-milestone2.md).
 
 - [x] 02/01/2027 — Sửa M2-R1a/R1b/R2/R3 từ HEAD `9396c12`: lưu snapshot trước sửa, giữ 4 probe làm test chính thức (4 RED → PASS). Version nguồn manual explicit → video explicit → attribution được chấp nhận; manual không tag giữ version video; Original tường minh riêng key, named remixer so tên đầy đủ có ranh giới; TTML ưu tiên timed child/giữ secondary và timing cha fallback. Cache lyrics v4 r4, catalog cat_v4, CC r3; giữ override/schema. Thêm 5 test đối chứng; 302/302 Rust, 293 tên cũ không mất; Clippy, CI extension, release build offline locked, ZIP 15 entry/13 extension + EXE hash khớp, git diff --check PASS. Gate tự động Milestone 2 đóng; chưa commit/push, chưa manual, không đổi EXE/dist sản phẩm. Tiếp theo F3 với baseline 302; xem [Báo cáo Verify Milestone 2](../reports/2027-01-02-stabilization-milestone2.md).
+- [x] 02/01/2027 — Commit toàn bộ thay đổi sau `9396c12` (1.4 + review Milestone 1, F2, 2.1–2.4 và sửa review Milestone 2) tại `38bf0c2` trên nhánh `fix/post-v0.6.0-stabilization` (81 file). Xác minh lại trực tiếp trước commit: `cargo test --offline --locked` 302/302 PASS, `cargo clippy --offline --locked --all-targets -- -D warnings` PASS, kiểm extension JS/manifest/DOM + 5 CJS PASS, `git diff --check` PASS. Sai khác: gộp 1.4/F2/Đợt 2 thành một commit vì toàn bộ đã tích lũy trong cùng working tree khi Git chỉ đọc trước đó. Nghiệm thu thủ công A/B/C, F3 và Đợt 3 vẫn mở. Tiếp theo: push nhánh lên `origin`, sau đó tiếp tục F3 hoặc nghiệm thu thủ công.
