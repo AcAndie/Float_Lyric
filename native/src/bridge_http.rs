@@ -331,14 +331,15 @@ fn is_json_content_type(ct: Option<&str>) -> bool {
 
 /// Every host-sensitive, config-persisting, cache/override-mutating, or external-network
 /// `/control` patch must originate from the pinned companion browser extension context.
-/// Pure in-memory ephemeral actions (`visible`, `select_candidate_idx`, `toggle_play`,
-/// `toggle_showcase`, `resync_cc`) do not write or delete files.
+/// Visibility, candidate selection, showcase and CC resync can flush/persist timing caches.
+/// Keep direct transport (`toggle_play`) and read-only requests compatible with local clients.
 pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool {
     if patch.adjust_offset_ms.is_some()
         || patch.offset_ms.is_some()
         || patch.lyric_rate.is_some()
         || patch.anchor_line_idx.is_some()
         || patch.locked.is_some()
+        || patch.visible.is_some()
         || patch.always_on_top.is_some()
         || patch.corner.is_some()
         || patch.display_mode.is_some()
@@ -365,6 +366,7 @@ pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool
         || patch.enable_kugou.is_some()
         || patch.auto_sync_with_cc.is_some()
         || patch.auto_sync_with_audio.is_some()
+        || patch.select_candidate_idx.is_some()
         || patch.override_query_title.is_some()
         || patch.override_query_artist.is_some()
     {
@@ -383,6 +385,8 @@ pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool
                 | "clear_query_override"
                 | "reset_time_map"
                 | "tap_sync_first"
+                | "resync_with_cc"
+                | "toggle_showcase"
         )
     )
 }
@@ -700,19 +704,35 @@ async fn handle_control_roundtrip(
     }
 }
 
-fn build_update_response_json(need_captions: bool, preferred_cc_lang: Option<&str>) -> String {
+fn build_update_response_json(
+    video_id: Option<&str>,
+    need_meta: bool,
+    need_captions: bool,
+    preferred_cc_lang: Option<&str>,
+) -> String {
     let mut resp_obj = serde_json::json!({
         "ok": true,
         "needCaptions": need_captions,
+        "needMeta": need_meta,
+        "ignored": video_id.is_none(),
     });
+    if let Some(video_id) = video_id.filter(|id| !id.is_empty()) {
+        resp_obj["videoId"] = serde_json::Value::String(video_id.to_string());
+    }
     if let Some(lang) = preferred_cc_lang {
         resp_obj["preferredCcLang"] = serde_json::Value::String(lang.to_string());
     }
     resp_obj.to_string()
 }
 
+pub struct BridgeUpdateRequest {
+    pub packet: ExtensionMediaPacket,
+    // None: ignored by source arbitration; Some: accepted, with needMeta flag.
+    pub reply: oneshot::Sender<Option<bool>>,
+}
+
 pub struct BridgeDeps {
-    pub tx: WakeSender<ExtensionMediaPacket>,
+    pub tx: WakeSender<BridgeUpdateRequest>,
     pub control_tx: WakeSender<BridgeControlRequest>,
     pub diag_tx: WakeSender<oneshot::Sender<DiagnosticsResponse>>,
     pub active_caption_video: Arc<Mutex<String>>,
@@ -962,9 +982,22 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                         None
                                     }
                                 });
-                                let _ = tx_clone.send(packet);
-                                let resp_body =
-                                    build_update_response_json(need_captions, pref_lang.as_deref());
+                                let resp_video_id = packet.video_id.clone();
+                                let (reply, rx) = oneshot::channel();
+                                if tx_clone.send(BridgeUpdateRequest { packet, reply }).is_err() {
+                                    write_response(&mut stream, 503, "Service Unavailable", r#"{"ok":false}"#, cors_origin).await;
+                                    return;
+                                }
+                                let Ok(Ok(accepted)) = tokio::time::timeout(CONTROL_REPLY_TIMEOUT, rx).await else {
+                                    write_response(&mut stream, 504, "Gateway Timeout", r#"{"ok":false}"#, cors_origin).await;
+                                    return;
+                                };
+                                let resp_body = build_update_response_json(
+                                    accepted.map(|_| resp_video_id.as_str()),
+                                    accepted.unwrap_or(false),
+                                    accepted.is_some() && need_captions,
+                                    pref_lang.as_deref(),
+                                );
                                 write_response(
                                     &mut stream,
                                     200,
@@ -1194,7 +1227,7 @@ mod tests {
             offset_ms: Some(500),
             ..Default::default()
         }));
-        assert!(!requires_extension_origin_for_control(&RemoteControlPatch {
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
             visible: Some(false),
             ..Default::default()
         }));
@@ -1210,16 +1243,21 @@ mod tests {
 
     #[test]
     fn test_update_response_json_escapes_preferred_cc_lang() {
-        let raw = build_update_response_json(true, Some("zh\"\\-Hans\n<script>"));
+        let raw = build_update_response_json(Some("vid12345678"), true, true, Some("zh\"\\-Hans\n<script>"));
         let val: serde_json::Value =
             serde_json::from_str(&raw).expect("response MUST always be valid JSON");
         assert_eq!(val["ok"], serde_json::Value::Bool(true));
+        assert_eq!(val["videoId"], "vid12345678");
+        assert_eq!(val["ignored"], false);
+        assert_eq!(val["needMeta"], true);
         assert_eq!(val["needCaptions"], serde_json::Value::Bool(true));
         assert!(val.get("allowVideoFrame").is_none());
         assert_eq!(val["preferredCcLang"], "zh\"\\-Hans\n<script>");
 
-        let no_lang = build_update_response_json(false, None);
+        let no_lang = build_update_response_json(None, false, false, None);
         let val2: serde_json::Value = serde_json::from_str(&no_lang).unwrap();
+        assert!(val2.get("videoId").is_none());
+        assert_eq!(val2["ignored"], true);
         assert_eq!(val2["needCaptions"], serde_json::Value::Bool(false));
         assert!(val2.get("preferredCcLang").is_none());
     }

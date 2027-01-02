@@ -377,3 +377,103 @@ fn test_diagnostics_redacts_urls_and_tokens() {
     assert!(!redacted.contains("sk-live-1234567890abcdef"));
     assert!(redacted.contains("[REDACTED]"));
 }
+
+#[test]
+fn test_h12_duration_zero_to_known_reloads_offset_and_override_without_clobbering_manual() {
+    crate::config::with_temp_app_data_dir("t14_dur_zero", |_tmp| {
+        assert!(did_duration_become_known(0.0, 215.0));
+        assert!(!did_duration_become_known(210.0, 215.0));
+        assert!(!did_duration_become_known(0.0, 3.0));
+
+        let mut cfg = AppConfig::default();
+        let mut saved_map = LyricTimeMap::default();
+        saved_map.set_offset_ms(-1400);
+        cfg.set_track_time_map("artist|track", 215.0, &saved_map);
+        save_manual_override_for("", "artist|track", 215.0, "[00:10.00] Saved override line");
+
+        // Initial snapshot arrived with duration=0 -> bucket d0 missed saved offset & override
+        let mut track = TrackSessionState::new(String::new());
+        track.title = "Track".into();
+        track.artist = "Artist".into();
+        track.sig = "artist|track".into();
+        track.ctx.title = "Track".into();
+        track.ctx.duration = 0.0;
+        assert!(cfg.get_track_time_map("artist|track", 0.0).is_identity());
+        assert!(!has_manual_override_for("", "artist|track", 0.0));
+
+        // 100ms later duration becomes 215.0 -> reloads saved offset & override & requests lookup!
+        let should_relookup = apply_duration_became_known(&mut track, &cfg, "", 215.0);
+        assert!(should_relookup);
+        assert!(track.has_manual_override);
+        assert_eq!(track.current_offset_ms, -1400);
+        assert_eq!(track.current_time_map.offset_ms, -1400);
+        assert!((track.ctx.duration - 215.0).abs() < 1e-6);
+
+        // If user ALREADY manually edited offset before duration arrived, do NOT clobber their edit!
+        let mut track2 = TrackSessionState::new(String::new());
+        track2.sig = "artist|track".into();
+        track2.ctx.title = "Track".into();
+        track2.has_online_lyrics = true;
+        track2.current_time_map.set_offset_ms(600);
+        track2.current_offset_ms = 600;
+        let _ = apply_duration_became_known(&mut track2, &cfg, "", 215.0);
+        assert_eq!(track2.current_offset_ms, 600, "User manual offset must not be overwritten");
+    });
+}
+
+#[test]
+fn test_h1_stale_ext_watchdog_clears_dead_paused_tab_but_keeps_live_smtc_browser_pause() {
+    let browser_paused = SmtcSnapshot {
+        title: "Song".into(),
+        artist: "Artist".into(),
+        album: String::new(),
+        source_app_id: "chrome.exe".into(),
+        is_playing: false,
+        is_stopped: false,
+        position: 40.0,
+        duration: 200.0,
+        playback_rate: 1.0,
+        last_updated_unix_ms: 0,
+    };
+    let browser_stopped = SmtcSnapshot {
+        is_stopped: true,
+        ..browser_paused.clone()
+    };
+    let spotify_paused = SmtcSnapshot {
+        source_app_id: "Spotify.exe".into(),
+        ..browser_paused.clone()
+    };
+
+    // Dead paused browser tab (browser closed / crashed -> SMTC None or stopped) MUST clear!
+    let sig = track_signature("Song", "Artist");
+    assert!(should_clear_stale_ext_session(false, &sig, None));
+    assert!(should_clear_stale_ext_session(false, &sig, Some(&browser_stopped)));
+    assert!(should_clear_stale_ext_session(false, &sig, Some(&spotify_paused)));
+    // Playing tab whose watchdog expired MUST clear!
+    assert!(should_clear_stale_ext_session(true, &sig, Some(&browser_paused)));
+    // Live throttled background paused browser tab (SMTC still shows browser Paused) stays intact
+    assert!(!should_clear_stale_ext_session(false, &sig, Some(&browser_paused)));
+    assert!(should_clear_stale_ext_session(false, "different-track", Some(&browser_paused)));
+}
+
+#[test]
+fn test_paused_extension_keepalive_cannot_reclaim_playing_smtc_source() {
+    let mut source = SourceArbitrationState::new();
+    source.latest_smtc_snapshot = Some(SmtcSnapshot {
+        title: "Other track".into(), artist: "Artist".into(), album: String::new(),
+        source_app_id: "Spotify.exe".into(), is_playing: true, is_stopped: false,
+        position: 25.0, duration: 200.0, playback_rate: 1.0, last_updated_unix_ms: 0,
+    });
+    let mut packet = ExtensionMediaPacket {
+        video_id: "abcdefghijk".into(), title: "Browser song".into(), ..Default::default()
+    };
+    assert!(should_ignore_inactive_extension(&source, &packet));
+    packet.is_ad = true;
+    assert!(should_ignore_inactive_extension(&source, &packet));
+    packet.is_ad = false;
+    packet.is_playing = true;
+    assert!(!should_ignore_inactive_extension(&source, &packet));
+    packet.is_playing = false;
+    source.ext_driving = true;
+    assert!(!should_ignore_inactive_extension(&source, &packet));
+}

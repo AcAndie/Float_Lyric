@@ -12,3 +12,5 @@ fn make_cue(start_sec: f64, dur_sec: f64, text: &str) -> YoutubeCaptionCue {
 
 mod piecewise_and_consensus;
 mod verified_and_hybrid;
+
+mod stabilization_2_4;

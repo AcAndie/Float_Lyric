@@ -18,6 +18,8 @@ struct NeSearchResp {
 #[derive(Deserialize)]
 struct NeSearchResult {
     songs: Option<Vec<NeSong>>,
+    #[serde(rename = "songCount")]
+    song_count: Option<u64>,
 }
 #[derive(Deserialize)]
 struct NeSong {
@@ -47,6 +49,8 @@ struct NeAlbum {
 struct NeLyricResp {
     #[serde(default)]
     code: i32,
+    #[serde(default)]
+    nolyric: bool,
     lrc: Option<NeLrcObj>,
     yrc: Option<NeLrcObj>,
     tlyric: Option<NeLrcObj>,
@@ -55,6 +59,12 @@ struct NeLyricResp {
 #[derive(Deserialize)]
 struct NeLrcObj {
     lyric: Option<String>,
+}
+
+fn lyric_probe_resolved(resp: &NeLyricResp) -> bool {
+    (resp.code == 0 || resp.code == 200) && (resp.nolyric
+        || resp.lrc.as_ref().and_then(|l| l.lyric.as_deref()).is_some_and(has_lrc_timestamps)
+        || resp.yrc.as_ref().and_then(|y| y.lyric.as_deref()).is_some_and(|text| detect_lyric_format(text) == LyricFormat::Yrc))
 }
 
 fn best_netease_title_sim(query_title: &str, song: &NeSong) -> f64 {
@@ -69,7 +79,6 @@ fn best_netease_title_sim(query_title: &str, song: &NeSong) -> f64 {
 
 async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Vec<NeSong>) {
     // 1. Primary web search endpoint
-    let mut any_http_ok = false;
     if let Ok(search_res) = client
         .post("https://music.163.com/api/search/get/web")
         .header("Referer", "https://music.163.com/")
@@ -88,7 +97,6 @@ async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Ve
         if search_res.status().is_success() {
             if let Ok(parsed) = search_res.json::<NeSearchResp>().await {
                 if parsed.code == 0 || parsed.code == 200 {
-                    any_http_ok = true;
                     if let Some(songs) = parsed.result.and_then(|r| r.songs) {
                         if !songs.is_empty() {
                             return (true, songs);
@@ -123,9 +131,9 @@ async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Ve
         if search_res.status().is_success() {
             if let Ok(parsed) = search_res.json::<NeSearchResp>().await {
                 if parsed.code == 0 || parsed.code == 200 {
-                    any_http_ok = true;
-                    if let Some(songs) = parsed.result.and_then(|r| r.songs) {
-                        return (true, songs);
+                    if let Some(result) = parsed.result {
+                        if let Some(songs) = result.songs { return (true, songs); }
+                        if result.song_count == Some(0) { return (true, Vec::new()); }
                     }
                 } else {
                     logger::log_warn(&format!(
@@ -137,7 +145,7 @@ async fn fetch_netease_songs(client: &reqwest::Client, query: &str) -> (bool, Ve
         }
     }
 
-    (any_http_ok, Vec::new())
+    (false, Vec::new())
 }
 
 async fn fetch_netease_lyric_resp(client: &reqwest::Client, song_id: u64) -> Option<NeLyricResp> {
@@ -179,7 +187,9 @@ async fn fetch_netease_lyric_resp(client: &reqwest::Client, song_id: u64) -> Opt
                 .is_some_and(|s| !s.trim().is_empty())
     });
 
-    if !has_content {
+    if !has_content && !lrc_json.as_ref().is_some_and(|j| j.nolyric) {
+        // The richer endpoint without content is not proof that legacy lyrics are absent.
+        lrc_json = None;
         let legacy_url = format!(
             "https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1&rv=1"
         );
@@ -245,7 +255,7 @@ pub async fn search(
                 Some(artist_similarity(&artist, &a_names))
             };
             let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
-            let cand_label = format!("{} {album_name}", s.name);
+            let cand_label = format!("{} | {album_name}", s.name);
             let d_sec = s.duration / 1000.0;
             let cand_dur = if d_sec > 5.0 { Some(d_sec) } else { None };
             let pre_score = score_lyric_candidate(
@@ -272,10 +282,14 @@ pub async fn search(
         m.match_score + if m.format == LyricFormat::Yrc { 70.0 } else { 0.0 }
     };
 
+    let mut completion = super::LookupCompletion::new();
+    completion.record(ranked.len() <= 3);
     for (song, _pre, t_sim, a_sim, a_names) in ranked.into_iter().take(3) {
         let Some(resp) = fetch_netease_lyric_resp(&client, song.id).await else {
+            completion.record(false);
             continue;
         };
+        completion.record(lyric_probe_resolved(&resp));
         let tlyric = resp.tlyric.and_then(|t| t.lyric).filter(|s| has_lrc_timestamps(s));
         let romalrc = resp.romalrc.and_then(|r| r.lyric).filter(|s| has_lrc_timestamps(s));
         let raw_song_dur = song.duration / 1000.0;
@@ -286,7 +300,7 @@ pub async fn search(
         };
         let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
         let album_name = song.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
-        let cand_label = format!("{} {album_name}", song.name);
+        let cand_label = format!("{} | {album_name}", song.name);
         let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
         let mut song_cand: Option<MatchedLyrics> = None;
 
@@ -377,11 +391,28 @@ pub async fn search(
                     && good_dur;
                 best_match = Some(cand);
                 if decisive {
+                    completion.record(false); // Bounded early win leaves other candidates unprobed.
                     break;
                 }
             }
         }
     }
 
-    (true, best_match)
+    (completion.is_complete(), best_match)
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn netease_only_explicit_absence_or_valid_lyrics_resolve_probe() {
+        for payload in [r#"{"code":200}"#, r#"{"code":200,"lrc":{"lyric":"error"}}"#, r#"{"code":429,"nolyric":true}"#] {
+            let resp: NeLyricResp = serde_json::from_str(payload).unwrap();
+            assert!(!lyric_probe_resolved(&resp));
+        }
+        let missing: NeLyricResp = serde_json::from_str(r#"{"code":200,"nolyric":true}"#).unwrap();
+        assert!(lyric_probe_resolved(&missing));
+        let valid: NeLyricResp = serde_json::from_str(r#"{"code":200,"lrc":{"lyric":"[00:01.00] fixture"}}"#).unwrap();
+        assert!(lyric_probe_resolved(&valid));
+    }
 }

@@ -8,6 +8,7 @@
   window.__flYtContentLoaded = true;
 
   const HEARTBEAT_MS = 1800;
+  const KEEPALIVE_MS = 3200;
 
   let cachedVideoId = '';
   let cachedCaptions = null;
@@ -21,6 +22,7 @@
   let lastLiveCaption = '';
   let lastCcToggleOn = false;
   let lastSentKey = '';
+  let lastSentAtMs = 0;
   let observedContainer = null;
   let observedCcBtn = null;
   let boundVideoEl = null;
@@ -524,6 +526,7 @@
     sentMetaKey = '';
     lastLiveCaption = '';
     lastSentKey = '';
+    lastSentAtMs = 0;
     pausedAtMs = 0;
     if (contextDead) return;
     try {
@@ -949,7 +952,11 @@
     const curMetaSig = `${effectiveVideoId}|${effectiveTitle}|${hasVerifiedMeta ? verifiedMeta.description.length : 0}|${hasVerifiedMeta && verifiedMeta.musicAttribution ? verifiedMeta.musicAttribution.track : ''}`;
     const shouldAttachMeta = !useTracklistMode && !state.isAd && curMetaSig !== sentMetaKey;
 
-    // Suppress redundant updates while paused or during an unchanged ad
+    // Suppress redundant updates while paused or during an unchanged ad,
+    // while still sending lightweight keepalives every KEEPALIVE_MS (< 5200ms watchdog)
+    // so live paused/ad sessions never expire or lose Feedback context.
+    const nowMs = Date.now();
+    const needsKeepalive = !state.isPlaying && (nowMs - lastSentAtMs >= KEEPALIVE_MS);
     const stateKey = `${effectiveVideoId}|${effectiveTitle}|${state.isPlaying}|${state.isAd}|${ccToggleOn}|${state.playbackRate.toFixed(2)}|${Math.floor(effectivePos)}`;
     if (
       !force &&
@@ -958,11 +965,13 @@
       !liveChanged &&
       !ccToggleChanged &&
       !state.isPlaying &&
+      !needsKeepalive &&
       stateKey === lastSentKey
     ) {
       return;
     }
     lastSentKey = stateKey;
+    lastSentAtMs = nowMs;
 
     const descLimit = state.duration >= 600 ? 12000 : 3500;
     const descForBridge = shouldAttachMeta
@@ -1018,22 +1027,32 @@
       playing: state.isPlaying,
       at: state.sampledAt,
     };
-    if (shouldAttachCaptions) {
-      sentCaptionsForVideo = captionKey;
-    }
-    if (shouldAttachMeta) {
-      sentMetaKey = curMetaSig;
-    }
 
     try {
       chrome.runtime.sendMessage({ type: 'FLOAT_LYRIC_UPDATE', payload }, (resp) => {
-        if (chrome.runtime.lastError) return;
-        if (state.videoId !== cachedVideoId || !lastSentKey.startsWith(effectiveVideoId + '|')) return;
-        if (resp && resp.ok === false) {
-          // Desktop app closed or restarted -> re-send captions next time it connects
-          sentCaptionsForVideo = '';
+        if (chrome.runtime.lastError) {
           lastSentKey = '';
+          lastSentAtMs = 0;
           return;
+        }
+        if (state.videoId !== cachedVideoId || !lastSentKey.startsWith(effectiveVideoId + '|')) return;
+        const confirmedSameVideo =
+          Boolean(resp && resp.ok === true && !resp.ignored) &&
+          resp.acceptedVideoId === effectiveVideoId;
+        if (!confirmedSameVideo) {
+          // Desktop app closed/restarted, tab ignored by multi-tab arbitration, or mismatched ack ->
+          // never mark metadata or captions as confirmed; retry cleanly next time this tab wins!
+          sentCaptionsForVideo = '';
+          sentMetaKey = '';
+          lastSentKey = '';
+          lastSentAtMs = 0;
+          return;
+        }
+        if (shouldAttachCaptions) {
+          sentCaptionsForVideo = captionKey;
+        }
+        if (shouldAttachMeta) {
+          sentMetaKey = curMetaSig;
         }
         // If desktop app identified the song's real language (e.g. "fr") and our cached CC is a
         // wrong-language translation (e.g. "en"), drop the mismatched CC and request the original-language track!
@@ -1061,14 +1080,24 @@
             );
           }
         }
-        if (
-          resp &&
-          resp.needCaptions && !shouldAttachCaptions && !state.isAd &&
-          Array.isArray(cachedCaptions) &&
-          cachedCaptions.length > 0 &&
-          sentCaptionsForVideo === captionKey
-        ) {
-          sentCaptionsForVideo = '';
+        const needResendCaptions = Boolean(
+          resp.needCaptions &&
+            !shouldAttachCaptions &&
+            !state.isAd &&
+            Array.isArray(cachedCaptions) &&
+            cachedCaptions.length > 0 &&
+            sentCaptionsForVideo === captionKey,
+        );
+        const needResendMeta = Boolean(
+          resp.needMeta &&
+            !shouldAttachMeta &&
+            !useTracklistMode &&
+            !state.isAd &&
+            sentMetaKey === curMetaSig,
+        );
+        if (needResendCaptions || needResendMeta) {
+          if (needResendCaptions) sentCaptionsForVideo = '';
+          if (needResendMeta) sentMetaKey = '';
           setTimeout(() => pushUpdate(true), 40);
         }
       });
@@ -1132,18 +1161,39 @@
       }
       if (msg.type === 'FL_YT_FEEDBACK_SNAPSHOT') {
         const st = readMediaState();
+        const isStrict11 = Boolean(st?.videoId && /^[A-Za-z0-9_-]{11}$/.test(st.videoId));
+        const isYtmSynth = Boolean(st?.videoId && st.videoId.startsWith('ytm:') && st.title);
+        const verifiedRealId =
+          isYtmSynth &&
+          verifiedMeta.videoId === st.videoId &&
+          /^[A-Za-z0-9_-]{11}$/.test(verifiedMeta.realVideoId || '')
+            ? verifiedMeta.realVideoId
+            : '';
         // Capture raw video position rather than the chapter-relative bridge clock.
         // An ad, loading player or unstable ID must never masquerade as song timing.
-        if (!st || st.isAd || !/^[A-Za-z0-9_-]{11}$/.test(st.videoId)) {
+        if (!st || st.isAd || (!isStrict11 && !isYtmSynth)) {
           sendResponse({ ok: false, reason: st?.isAd ? 'ad' : 'unavailable' });
           return false;
         }
         const chapter = tracklistVideoId === st.videoId ? findActiveTrackForTime(st.position) : null;
-        sendResponse({ ok: true, videoId: st.videoId, title: st.title, artist: st.artist,
-          position: st.position, duration: st.duration, playbackRate: st.playbackRate,
-          isPlaying: st.isPlaying, sourceSite: st.sourceSite, capturedAtMs: st.capturedAtMs,
-          chapterIdx: chapter?.track.idx ?? null, chapterPosition: chapter?.relativePos ?? null,
-          ccEnabled: isYoutubeCcToggleOn(), ccFetchState: cachedVideoId === st.videoId ? cachedCcFetchState : '' });
+        sendResponse({
+          ok: true,
+          videoId: isStrict11 ? st.videoId : verifiedRealId || st.videoId,
+          realVideoId: isStrict11 ? st.videoId : verifiedRealId,
+          bridgeVideoId: st.videoId,
+          title: st.title,
+          artist: st.artist,
+          position: st.position,
+          duration: st.duration,
+          playbackRate: st.playbackRate,
+          isPlaying: st.isPlaying,
+          sourceSite: st.sourceSite,
+          capturedAtMs: st.capturedAtMs,
+          chapterIdx: chapter?.track.idx ?? null,
+          chapterPosition: chapter?.relativePos ?? null,
+          ccEnabled: isYoutubeCcToggleOn(),
+          ccFetchState: cachedVideoId === st.videoId ? cachedCcFetchState : '',
+        });
         return false;
       }
       if (msg.type === 'FL_YT_TOGGLE_PLAY') {
@@ -1163,6 +1213,7 @@
       }
       if (msg.type === 'FL_YT_PING_RECONNECT') {
         lastSentKey = '';
+        lastSentAtMs = 0;
         sentCaptionsForVideo = '';
         sentMetaKey = '';
         const curId = getVideoId();

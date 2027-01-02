@@ -72,7 +72,7 @@ pub fn score_lrclib_item_detailed(
     } else {
         None
     };
-    let cand_label = format!("{} {}", it.track_name, it.album_name);
+    let cand_label = format!("{} | {}", it.track_name, it.album_name);
 
     let mut score = score_lyric_candidate(
         best_t_sim,
@@ -149,7 +149,7 @@ pub async fn fetch_exact(
     let Some(lrc) = item.synced_lyrics.filter(|s| !s.trim().is_empty()) else {
         return (true, None);
     };
-    let cand_label = format!("{} {}", item.track_name, item.album_name);
+    let cand_label = format!("{} | {}", item.track_name, item.album_name);
     let mismatched = is_version_mismatch(&cand_label, &query_tags);
     let actual_dur = if item.duration > 5.0 {
         Some(item.duration)

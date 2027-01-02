@@ -25,6 +25,7 @@ pub struct AlignmentDiagnostics {
 pub struct Evidence {
     pub media: f64,
     pub lyric: f64,
+    /// Rank among distinctive source rows, not raw line index.
     pub index: usize,
 }
 
@@ -85,7 +86,10 @@ pub fn validate(
         }
         let span = b.media - a.media;
         d.gap = d.gap.max(span);
-        if span > 20. && b.index > a.index + 1 && !cuts.contains(&b.media) {
+        let at_supported_cut = map.lyric_to_media_near(b.lyric, b.media).is_some_and(|onset| {
+            cuts.iter().any(|cut| (onset - cut).abs() < 0.001)
+        });
+        if span > 20. && b.index > a.index + 1 && !at_supported_cut {
             hole = true;
         }
     }
@@ -124,7 +128,7 @@ pub fn validate(
                 map.lyric_rate
             };
             let forward = (map.media_to_lyric(p.media) - p.lyric).abs() / rate;
-            forward.max((map.lyric_to_media(p.lyric) - p.media).abs())
+            forward.max(map.lyric_to_media_near(p.lyric, p.media).map_or(f64::INFINITY, |m| (m - p.media).abs()))
         })
         .collect();
     errors.sort_unstable_by(f64::total_cmp);

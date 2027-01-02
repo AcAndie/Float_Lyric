@@ -35,7 +35,6 @@ struct QqSearchBody {
 }
 #[derive(Debug, Deserialize)]
 struct QqSongWrap {
-    #[serde(default)]
     list: Vec<QqSong>,
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +67,10 @@ struct QqAlbum {
 
 #[derive(Debug, Deserialize)]
 struct QqLyricResp {
+    #[serde(default)]
+    retcode: i32,
+    #[serde(default)]
+    code: i32,
     lyric: Option<String>,
     trans: Option<String>,
 }
@@ -136,6 +139,11 @@ fn decode_b64_lrc(b64: &str) -> Option<String> {
     }
 }
 
+fn decoded_main_lyric(response: &QqLyricResp) -> Option<String> {
+    if response.retcode != 0 || response.code != 0 { return None; }
+    response.lyric.as_deref().and_then(decode_b64_lrc).filter(|text| has_lrc_timestamps(text))
+}
+
 fn best_qq_title_sim(query_title: &str, s: &QqSong) -> f64 {
     let primary = if !s.name.is_empty() {
         s.name.as_str()
@@ -185,7 +193,7 @@ fn rank_qq_songs(
                 Some(artist_similarity(artist, &singers))
             };
             let album_name = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
-            let cand_label = format!("{name} {album_name}");
+            let cand_label = format!("{name} | {album_name}");
             let cand_dur = if s.interval > 5.0 {
                 Some(s.interval)
             } else {
@@ -271,13 +279,12 @@ pub async fn search(
         ));
         return (false, None);
     }
-    let songs = parsed
+    let Some(songs) = parsed
         .req_0
         .and_then(|r| r.data)
         .and_then(|d| d.body)
         .and_then(|b| b.song)
-        .map(|s| s.list)
-        .unwrap_or_default();
+        .map(|s| s.list) else { return (false, None); };
 
     let ranked = rank_qq_songs(
         songs,
@@ -292,6 +299,8 @@ pub async fn search(
 
     // Probe top 3 candidates and pick the highest-scoring valid match (never blindly take #1 if #2 scores higher!)
     let mut best_match: Option<MatchedLyrics> = None;
+    let mut completion = super::LookupCompletion::new();
+    completion.record(ranked.len() <= 3);
     for (best, _pre, t_sim, a_sim, singers) in ranked.into_iter().take(3) {
         let Ok(lrc_res) = client
             .get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
@@ -305,21 +314,22 @@ pub async fn search(
             .send()
             .await
         else {
+            completion.record(false);
             continue;
         };
 
         if !lrc_res.status().is_success() {
+            completion.record(false);
             continue;
         }
         let Ok(lrc_json) = lrc_res.json::<QqLyricResp>().await else {
+            completion.record(false);
             continue;
         };
-        let Some(raw_lrc) = lrc_json.lyric.as_deref().and_then(decode_b64_lrc) else {
+        let Some(raw_lrc) = decoded_main_lyric(&lrc_json) else {
+            completion.record(false);
             continue;
         };
-        if !has_lrc_timestamps(&raw_lrc) {
-            continue;
-        }
 
         let matched_dur = if best.interval > 5.0 {
             Some(best.interval)
@@ -332,7 +342,7 @@ pub async fn search(
             best.title.clone()
         };
         let album_name = best.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
-        let cand_label = format!("{best_name} {album_name}");
+        let cand_label = format!("{best_name} | {album_name}");
 
         let Some(final_score) = score_lyric_candidate(
             t_sim,
@@ -383,12 +393,13 @@ pub async fn search(
             let decisive = !cand.is_reference_fallback && cand.match_score >= 920.0 && good_dur;
             best_match = Some(cand);
             if decisive {
+                completion.record(false); // Bounded early win leaves other candidates unprobed.
                 break;
             }
         }
     }
 
-    (true, best_match)
+    (completion.is_complete(), best_match)
 }
 
 #[cfg(test)]
@@ -450,5 +461,20 @@ mod tests {
         let decoded = decode_b64_lrc(&b64).expect("base64 decode");
         assert!(!decoded.contains("//"), "QQ '//' placeholder lines must be stripped: {decoded}");
         assert!(decoded.contains("[00:12.00]Real translated line"));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn qq_lyric_error_invalid_base64_and_successful_retry() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode("[00:01.00] fixture");
+        let blocked = QqLyricResp { code: 429, retcode: 1, lyric: Some(b64.clone()), trans: None };
+        assert!(decoded_main_lyric(&blocked).is_none());
+        let malformed = QqLyricResp { code: 0, retcode: 0, lyric: Some("!!".into()), trans: None };
+        assert!(decoded_main_lyric(&malformed).is_none());
+        let retry = QqLyricResp { code: 0, retcode: 0, lyric: Some(b64), trans: None };
+        assert_eq!(decoded_main_lyric(&retry).as_deref(), Some("[00:01.00] fixture"));
     }
 }

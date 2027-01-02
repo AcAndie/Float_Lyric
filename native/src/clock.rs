@@ -232,7 +232,7 @@ impl LyricTimeMap {
             };
             if dm >= 6.0 && dl > 2.0 {
                 let slope = dl / dm;
-                if (MIN_LYRIC_RATE..=MAX_LYRIC_RATE).contains(&slope) {
+                if (MIN_LYRIC_RATE - 1e-9..=MAX_LYRIC_RATE + 1e-9).contains(&slope) {
                     let rounded = (slope * 100.0).round() / 100.0;
                     self.lyric_rate = Self::sanitize_lyric_rate(rounded);
                     return Some(self.lyric_rate);
@@ -241,136 +241,11 @@ impl LyricTimeMap {
         }
         None
     }
-
-    /// Maps actual media playback time `media_sec` onto the reference lyric timeline without
-    /// clamping negative pre-start timestamps to `0.0` (used by Audio DSP to inspect true
-    /// piecewise anchor/tempo shift relative to `offset_ms` even near `t = 0`).
-    pub(crate) fn media_to_lyric_unclamped(&self, media_sec: f64) -> f64 {
-        let rate = Self::sanitize_lyric_rate(self.lyric_rate);
-        let offset_sec = (self.offset_ms as f64) / 1000.0;
-
-        if self.anchors.is_empty() {
-            media_sec * rate + offset_sec
-        } else if self.anchors.len() == 1 {
-            let a0 = self.anchors[0];
-            a0.lyric_sec + (media_sec - a0.media_sec) * rate + offset_sec
-        } else if media_sec <= self.anchors[0].media_sec {
-            let a0 = self.anchors[0];
-            let a1 = self.anchors[1];
-            let slope = Self::segment_rate(a0, a1, rate);
-            a0.lyric_sec + (media_sec - a0.media_sec) * slope + offset_sec
-        } else if media_sec >= self.anchors[self.anchors.len() - 1].media_sec {
-            let last = self.anchors[self.anchors.len() - 1];
-            last.lyric_sec + (media_sec - last.media_sec) * rate + offset_sec
-        } else {
-            // Find enclosing segment [a_i, a_{i+1}]
-            let hi = self
-                .anchors
-                .partition_point(|a| a.media_sec <= media_sec)
-                .clamp(1, self.anchors.len() - 1);
-            let a0 = self.anchors[hi - 1];
-            let a1 = self.anchors[hi];
-            let dm = (a1.media_sec - a0.media_sec).max(0.05);
-            let dl = a1.lyric_sec - a0.lyric_sec;
-            let seg_slope = dl / dm;
-
-            if (0.62..=1.65).contains(&seg_slope) {
-                // Smooth linear tempo warp between two anchors
-                a0.lyric_sec + (media_sec - a0.media_sec) * seg_slope + offset_sec
-            } else if dl >= 0.0 && seg_slope < 0.62 {
-                // Inserted DJ drop / instrumental break: sing at natural `rate`, hold before `a1` during drop!
-                let natural = a0.lyric_sec + (media_sec - a0.media_sec) * rate;
-                natural.min((a1.lyric_sec - 0.08).max(a0.lyric_sec)) + offset_sec
-            } else {
-                // Cut verse or repeated chorus jump: sing at natural `rate` from `a0` until `a1` triggers
-                a0.lyric_sec + (media_sec - a0.media_sec) * rate + offset_sec
-            }
-        }
-    }
-
-    /// Maps actual media playback time `media_sec` onto the reference lyric timeline.
-    /// Smoothly handles:
-    /// - Linear speed shifts (`Speed Up` / `Slowed`)
-    /// - DJ intro offsets (1 anchor)
-    /// - DJ drops / inserted instrumental breaks (`seg_slope < 0.62`: sings at natural `lyric_rate`
-    ///   then holds cleanly in the instrumental pause until the next anchor!)
-    /// - Cut verses / Chorus jumps (`seg_slope > 1.65`: sings cleanly until jump anchor)
-    pub fn media_to_lyric(&self, media_sec: f64) -> f64 {
-        self.media_to_lyric_unclamped(media_sec).max(0.0)
-    }
-
-    /// Maps a reference lyric timestamp back onto media playback time (used for exporting warped `.lrc`).
-    pub fn lyric_to_media(&self, lyric_sec: f64) -> f64 {
-        let rate = Self::sanitize_lyric_rate(self.lyric_rate);
-        let offset_sec = (self.offset_ms as f64) / 1000.0;
-        let shifted = lyric_sec - offset_sec;
-
-        let raw = if self.anchors.is_empty() {
-            shifted / rate
-        } else if self.anchors.len() == 1 {
-            let a0 = self.anchors[0];
-            a0.media_sec + (shifted - a0.lyric_sec) / rate
-        } else {
-            // Monotonic half-open segment lookup `[a0, a1)` so an exact anchor `a1`
-            // (after a DJ drop or cut verse) lands cleanly on `a1.media_sec` rather than being
-            // pulled back into the previous segment!
-            let mut mapped: Option<f64> = None;
-            for pair in self.anchors.windows(2) {
-                let (a0, a1) = (pair[0], pair[1]);
-                if a1.lyric_sec > a0.lyric_sec && shifted >= a0.lyric_sec && shifted < a1.lyric_sec
-                {
-                    let seg_slope =
-                        (a1.lyric_sec - a0.lyric_sec) / (a1.media_sec - a0.media_sec).max(0.05);
-                    if (0.62..=1.65).contains(&seg_slope) {
-                        mapped = Some(a0.media_sec + (shifted - a0.lyric_sec) / seg_slope);
-                    } else {
-                        // DJ drop (`< 0.62`) or cut verse (`> 1.65`): sing naturally from `a0`
-                        // without ever crossing past `a1.media_sec`!
-                        let natural = a0.media_sec + (shifted - a0.lyric_sec) / rate;
-                        mapped = Some(natural.min((a1.media_sec - 0.06).max(a0.media_sec)));
-                    }
-                    break;
-                }
-            }
-            if let Some(m) = mapped {
-                m
-            } else if shifted < self.anchors[0].lyric_sec {
-                let a0 = self.anchors[0];
-                let slope = Self::segment_rate(a0, self.anchors[1], rate);
-                a0.media_sec + (shifted - a0.lyric_sec) / slope
-            } else {
-                // Use the anchor with the highest lyric_sec (ties broken by latest media_sec)
-                // so a repeated-chorus anchor jumping backward never stretches lyric export!
-                let anchor = self
-                    .anchors
-                    .iter()
-                    .copied()
-                    .fold(self.anchors[0], |best, cand| {
-                        if cand.lyric_sec >= best.lyric_sec {
-                            cand
-                        } else {
-                            best
-                        }
-                    });
-                anchor.media_sec + (shifted - anchor.lyric_sec) / rate
-            }
-        };
-
-        raw.max(0.0)
-    }
-
-    fn segment_rate(a0: TimeAnchor, a1: TimeAnchor, fallback: f64) -> f64 {
-        let dm = a1.media_sec - a0.media_sec;
-        let dl = a1.lyric_sec - a0.lyric_sec;
-        if dm > 0.5 && dl > 0.2 {
-            let slope = dl / dm;
-            if (0.62..=1.65).contains(&slope) {
-                return slope;
-            }
-        }
-        fallback
-    }
 }
+
+mod warp;
+#[cfg(test)]
+mod warp_tests;
 
 /// High-precision media playback clock with `playbackRate` support and strictly monotonic
 /// PLL (phase-locked) drift smoothing so live SMTC/CC sync never jerks words backward.
@@ -624,7 +499,7 @@ mod tests {
         assert!((solved - 1.25).abs() < 0.01);
         assert!((tm.media_to_lyric(40.0) - 35.0).abs() < 0.05);
         assert!((tm.media_to_lyric(80.0) - 85.0).abs() < 0.05);
-        assert!((tm.lyric_to_media(35.0) - 40.0).abs() < 0.05);
+        assert!((tm.lyric_to_media(35.0).unwrap() - 40.0).abs() < 0.05);
 
         // 3. DJ Drop handling: 30s drop inserted between lyric 60s and lyric 64s -> must NOT stretch slowly!
         let mut drop_map = LyricTimeMap::default();
@@ -642,17 +517,17 @@ mod tests {
 
         // 4. Reverse `lyric_to_media` for `.lrc` export: anchored line `44.0` right after DJ drop
         //    MUST map to `75.0` (NOT 44.0!), with no 31-second chasm before word 2 (`44.5 -> 75.5`)!
-        assert!((drop_map.lyric_to_media(44.0) - 75.0).abs() < 0.05);
-        assert!((drop_map.lyric_to_media(44.5) - 75.5).abs() < 0.05);
-        assert!(drop_map.lyric_to_media(42.0) < 75.0);
+        assert!((drop_map.lyric_to_media(44.0).unwrap() - 75.0).abs() < 0.05);
+        assert!((drop_map.lyric_to_media(44.5).unwrap() - 75.5).abs() < 0.05);
+        assert!(drop_map.lyric_to_media(42.0).unwrap() < 75.0);
 
         // 5. Cut verse: lyric 40..80 cut down to media 40..50 -> anchored line 80.0 lands at 50.0,
-        //    and skipped interior lines stay clamped strictly BEFORE 50.0 (never interleaving after!)
+        //    and skipped interior timestamps have no inverse.
         let mut cut_map = LyricTimeMap::default();
         cut_map.add_or_update_anchor(40.0, 40.0);
         cut_map.add_or_update_anchor(50.0, 80.0);
-        assert!((cut_map.lyric_to_media(80.0) - 50.0).abs() < 0.05);
-        assert!(cut_map.lyric_to_media(60.0) < 50.0);
+        assert!((cut_map.lyric_to_media(80.0).unwrap() - 50.0).abs() < 0.05);
+        assert_eq!(cut_map.lyric_to_media(60.0), None);
 
         // 6. Re-tapping the same lyric line replaces the earlier anchor instead of duplicating
         let mut dup_map = LyricTimeMap::default();
@@ -676,18 +551,17 @@ mod tests {
         assert!((tm.media_to_lyric(90.0) - 20.0).abs() < 0.05);
         assert!((tm.media_to_lyric(100.0) - 30.0).abs() < 0.05);
 
-        // Reverse LRC export MUST map lyric >= 50s from the highest-lyric anchor (50 -> 50),
-        // NEVER extrapolating backward from the repeated-chorus anchor (90 -> 20 => 120s jump!).
-        assert!((tm.lyric_to_media(25.0) - 25.0).abs() < 0.05);
+        // The default inverse selects the earliest true vocal occurrence.
+        assert!((tm.lyric_to_media(25.0).unwrap() - 25.0).abs() < 0.05);
         assert!(
-            (tm.lyric_to_media(50.0) - 50.0).abs() < 0.05,
+            (tm.lyric_to_media(50.0).unwrap() - 50.0).abs() < 0.05,
             "lyric 50.0 must map to ~50.0, got {}",
-            tm.lyric_to_media(50.0)
+            tm.lyric_to_media(50.0).unwrap()
         );
         assert!(
-            (tm.lyric_to_media(55.0) - 55.0).abs() < 0.05,
+            (tm.lyric_to_media(55.0).unwrap() - 55.0).abs() < 0.05,
             "lyric 55.0 must map to ~55.0, got {}",
-            tm.lyric_to_media(55.0)
+            tm.lyric_to_media(55.0).unwrap()
         );
     }
 

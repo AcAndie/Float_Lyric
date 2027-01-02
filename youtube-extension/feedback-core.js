@@ -15,7 +15,11 @@
     try {
       const u = new URL(url);
       if (u.protocol !== 'https:' || !['www.youtube.com','music.youtube.com','youtube.com'].includes(u.hostname)) return null;
-      return { videoId: videoId(u.pathname === '/watch' ? u.searchParams.get('v') : u.pathname.match(/^\/shorts\/([\w-]+)\/?$/)?.[1]), site: u.hostname };
+      const id = videoId(u.pathname === '/watch' ? u.searchParams.get('v') : u.pathname.match(/^\/shorts\/([\w-]+)\/?$/)?.[1]);
+      // Non-video YouTube pages (Home, /results, /feed) have no video; never block SMTC (Spotify) capture!
+      // On music.youtube.com, the persistent bottom player can play even on Home/Playlist URLs without ?v=.
+      if (!id && u.hostname !== 'music.youtube.com') return null;
+      return { videoId: id, site: u.hostname };
     } catch { return null; }
   }
 
@@ -34,9 +38,31 @@
   }
 
   function capture({ id, now, tab, player, app, extensionVersion }) {
-    const yt = youtubeIdentity(tab?.url);
+    const ytRaw = youtubeIdentity(tab?.url);
+    const isYtmNoParam = Boolean(ytRaw && !ytRaw.videoId && ytRaw.site === 'music.youtube.com');
+    const ytmRealId = isYtmNoParam ? videoId(player?.realVideoId || player?.videoId) : '';
+    const ytmBridgeId = isYtmNoParam
+      ? (typeof player?.bridgeVideoId === 'string' && player.bridgeVideoId.startsWith('ytm:')
+        ? clean(player.bridgeVideoId, 200)
+        : (typeof player?.videoId === 'string' && player.videoId.startsWith('ytm:')
+          ? clean(player.videoId, 200)
+          : ''))
+      : '';
+    // On YTM pages without ?v=, only treat the tab as a YouTube video when the bottom player is actually active;
+    // otherwise treat as a non-video tab so SMTC players (e.g. Spotify) capture cleanly without mixing.
+    const yt = isYtmNoParam
+      ? (player?.ok && number(player.position) !== null && (ytmRealId || ytmBridgeId)
+        ? { videoId: ytmRealId, bridgeVideoId: ytmBridgeId || ytmRealId, site: ytRaw.site }
+        : null)
+      : ytRaw;
+
     // Verify the page ID and player ID agree; never use URL's `t` parameter as live time.
-    const playerOk = Boolean(yt?.videoId && player?.ok && player.videoId === yt.videoId && number(player.position) !== null);
+    const playerOk = Boolean(
+      yt &&
+      player?.ok &&
+      number(player.position) !== null &&
+      (isYtmNoParam ? Boolean(ytmRealId || ytmBridgeId) : player.videoId === yt.videoId)
+    );
     const browser = yt ? {
       videoId: yt.videoId, site: yt.site, title: playerOk ? clean(player.title) : '',
       artist: playerOk ? clean(player.artist) : '',
@@ -57,8 +83,9 @@
     if (app?.ok && ctx && !app.showcaseActive) {
       if (yt) {
         const rawId = browser?.videoId;
-        const chapterId = browser?.chapterIdx !== null ? `yttrk:${rawId}:${browser.chapterIdx}` : null;
-        const exactVideo = ctx.videoId === rawId;
+        const bridgeId = yt.bridgeVideoId || rawId;
+        const chapterId = rawId && browser?.chapterIdx !== null ? `yttrk:${rawId}:${browser.chapterIdx}` : null;
+        const exactVideo = Boolean((rawId && ctx.videoId === rawId) || (bridgeId && ctx.videoId === bridgeId));
         const exactChapter = Boolean(chapterId && ctx.videoId === chapterId);
         const expectedPos = exactVideo ? browser?.position : browser?.chapterPosition;
         matched = playerOk && ctx.tabId === tab?.id && (exactVideo || exactChapter)

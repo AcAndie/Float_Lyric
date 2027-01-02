@@ -137,11 +137,41 @@ pub(crate) fn is_definitive_http_miss(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::NOT_FOUND
 }
 
+/// Evidence for a definitive provider miss. A successful search alone is insufficient
+/// when a promising candidate still has an unresolved lyric download.
+#[derive(Debug)]
+pub(super) struct LookupCompletion {
+    complete: bool,
+}
+
+impl LookupCompletion {
+    pub(super) fn new() -> Self { Self { complete: true } }
+    pub(super) fn record(&mut self, resolved: bool) { self.complete &= resolved; }
+    pub(super) fn is_complete(&self) -> bool { self.complete }
+}
+
 pub fn strip_vietnamese_diacritics(s: &str) -> String {
+    // Legacy fold: persistent track keys must remain compatible.
+    fold_diacritics(s, false)
+}
+
+pub(crate) fn is_thai_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E)
+}
+
+fn fold_diacritics(s: &str, multilingual: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         // Drop NFD Unicode combining diacritical marks (e.g. `e` + U+0302 + U+0323 -> `e`, `o` + U+031B -> `o`)
         let code = ch as u32;
+        if multilingual && matches!(code,
+            0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
+            | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+            | 0x08D3..=0x08E1 | 0x08E3..=0x08FF
+        ) {
+            continue;
+        }
         if (0x0300..=0x036F).contains(&code)
             || (0x1AB0..=0x1AFF).contains(&code)
             || (0x1DC0..=0x1DFF).contains(&code)
@@ -172,7 +202,7 @@ pub fn strip_vietnamese_diacritics(s: &str) -> String {
             out.push(m);
         } else {
             for lc in ch.to_lowercase() {
-                if lc.is_alphanumeric() || lc.is_whitespace() {
+                if lc.is_alphanumeric() || lc.is_whitespace() || (multilingual && is_thai_combining_mark(lc)) {
                     out.push(lc);
                 } else {
                     out.push(' ');
@@ -183,9 +213,47 @@ pub fn strip_vietnamese_diacritics(s: &str) -> String {
     out
 }
 
+/// Compatibility normalization applies only to lookup text, never to the display string.
+/// Windows already supplies Unicode NFKC; keep an ASCII fast path for index scanning.
+pub fn normalize_metadata(s: &str) -> String {
+    let normalized = normalize_compat(s);
+    if normalized.is_ascii() {
+        strip_vietnamese_diacritics(&normalized)
+    } else {
+        // Lowercase first so expanding case mappings (e.g. U+0130) fold consistently.
+        fold_diacritics(&normalized.to_lowercase(), true)
+    }
+}
+
+// Retain punctuation and diacritics for bracket parsing and language detection.
+pub(super) fn normalize_compat(s: &str) -> std::borrow::Cow<'_, str> {
+    use windows::Win32::Globalization::{NormalizeString, NormalizationKC};
+    if s.is_ascii() {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let capacity = unsafe { NormalizeString(NormalizationKC, &utf16, None) };
+    if capacity > 0 {
+        let mut buffer = vec![0u16; capacity as usize];
+        let mut n = unsafe { NormalizeString(NormalizationKC, &utf16, Some(&mut buffer)) };
+        if n < 0 {
+            buffer.resize(n.unsigned_abs() as usize, 0);
+            n = unsafe { NormalizeString(NormalizationKC, &utf16, Some(&mut buffer)) };
+        }
+        if n > 0 {
+            return std::borrow::Cow::Owned(String::from_utf16_lossy(&buffer[..n as usize]));
+        }
+    }
+    std::borrow::Cow::Borrowed(s)
+}
+
 pub fn tokenize(s: &str) -> HashSet<String> {
+    tokenize_with(s, normalize_metadata)
+}
+
+fn tokenize_with(s: &str, fold: fn(&str) -> String) -> HashSet<String> {
     let mut tokens = HashSet::new();
-    let normalized = strip_vietnamese_diacritics(s);
+    let normalized = fold(s);
     for raw_tok in normalized.split_whitespace() {
         if raw_tok.is_empty() {
             continue;
@@ -213,8 +281,12 @@ pub fn tokenize(s: &str) -> HashSet<String> {
 }
 
 pub fn token_similarity(a: &str, b: &str) -> f64 {
-    let sa = tokenize(a);
-    let sb = tokenize(b);
+    token_similarity_with(a, b, normalize_metadata)
+}
+
+fn token_similarity_with(a: &str, b: &str, fold: fn(&str) -> String) -> f64 {
+    let sa = tokenize_with(a, fold);
+    let sb = tokenize_with(b, fold);
     if sa.is_empty() || sb.is_empty() {
         return 0.0;
     }
@@ -350,7 +422,11 @@ fn extract_bracket_segments(s: &str) -> Vec<String> {
 }
 
 fn normalized_word_pad(s: &str) -> (Vec<String>, String) {
-    let folded = strip_vietnamese_diacritics(s);
+    word_pad_with(s, normalize_metadata)
+}
+
+fn word_pad_with(s: &str, fold: fn(&str) -> String) -> (Vec<String>, String) {
+    let folded = fold(s);
     let words: Vec<String> = folded.split_whitespace().map(str::to_string).collect();
     let padded = if words.is_empty() {
         String::new()
@@ -380,7 +456,7 @@ const KNOWN_DJ_ARTISTS: &[&str] = &[
     "dj koo",
 ];
 
-fn strip_known_dj_artists(s: &str) -> String {
+fn legacy_strip_known_dj_artists(s: &str) -> String {
     let mut out = s.to_string();
     loop {
         let lower = out.to_lowercase();
@@ -417,10 +493,31 @@ fn strip_known_dj_artists(s: &str) -> String {
     out
 }
 
+// Operate on the lowercase buffer itself (Unicode case conversion can change byte length).
+fn strip_known_dj_artists(s: &str) -> String {
+    let mut out = s.to_lowercase();
+    for artist in KNOWN_DJ_ARTISTS {
+        let mut from = 0;
+        while let Some(relative) = out[from..].find(artist) {
+            let start = from + relative;
+            let end = start + artist.len();
+            let left = out[..start].chars().next_back();
+            let right = out[end..].chars().next();
+            if !left.is_some_and(char::is_alphanumeric) && !right.is_some_and(char::is_alphanumeric) {
+                out.replace_range(start..end, " ");
+                from = start + 1;
+            } else {
+                from = end;
+            }
+        }
+    }
+    out
+}
+
 /// Checks if an unbracketed 2nd dash segment is clearly a version suffix (e.g. `Live`, `Cover`,
 /// `Club Mix`, `Acoustic Ver`) rather than a standard Western song title (`Live Forever`, `In Da Club`, `My House`).
-fn is_short_version_dash_suffix(seg: &str) -> bool {
-    let (cwords, _) = normalized_word_pad(seg);
+fn is_short_version_dash_suffix(seg: &str, fold: fn(&str) -> String) -> bool {
+    let (cwords, _) = word_pad_with(seg, fold);
     if cwords.is_empty() || cwords.len() > 3 {
         return false;
     }
@@ -464,9 +561,18 @@ fn is_short_version_dash_suffix(seg: &str) -> bool {
 /// Word-boundary & context-aware version tag detector covering Remix, Vinahouse, EDM,
 /// Speed Up, Slowed + Reverb, Nightcore, Mashup, Nonstop, Live, Acoustic, Cover, and Lofi.
 pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
+    let mut tags = detect_version_tags_with(s, false);
+    if let Some((head, _)) = s.split_once(" | ") {
+        tags.extend(detect_version_tags_with(head, false));
+    }
+    tags
+}
+
+fn detect_version_tags_with(s: &str, legacy: bool) -> HashSet<&'static str> {
     let mut tags = HashSet::new();
-    let cleaned_dj = strip_known_dj_artists(s);
-    let (words, padded) = normalized_word_pad(&cleaned_dj);
+    let fold = if legacy { strip_vietnamese_diacritics } else { normalize_metadata };
+    let cleaned_dj = if legacy { legacy_strip_known_dj_artists(s) } else { strip_known_dj_artists(&normalize_compat(s)) };
+    let (words, padded) = word_pad_with(&cleaned_dj, fold);
     if words.is_empty() {
         return tags;
     }
@@ -488,7 +594,7 @@ pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
     // Contextual tags inside `(...)`, `[...]`, `【...】`, `「...」` (known DJ artists already stripped!)
     let bracket_parts = extract_bracket_segments(&cleaned_dj);
     for part in &bracket_parts {
-        let (cwords, _) = normalized_word_pad(part);
+        let (cwords, _) = word_pad_with(part, fold);
         for w in &cwords {
             if w == "dj" {
                 tags.insert("dj");
@@ -509,15 +615,16 @@ pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
         if cleaned_dj.contains(sep) {
             let parts: Vec<&str> = cleaned_dj.split(sep).collect();
             for (idx, part) in parts.iter().enumerate().skip(1) {
-                if idx >= 2 || is_short_version_dash_suffix(part) {
+                if idx >= 2 || is_short_version_dash_suffix(part, fold) {
                     ctx_parts.push((*part).to_string());
                 }
             }
         }
     }
     for part in ctx_parts {
-        let (cwords, _) = normalized_word_pad(&part);
-        for w in &cwords {
+        let (cwords, _) = word_pad_with(&part, fold);
+        for (i, w) in cwords.iter().enumerate() {
+            if !legacy && w == "mix" && i > 0 && cwords[i - 1] == "original" { continue; }
             for &(tok, canonical) in CONTEXTUAL_WORD_TAGS {
                 if w == tok {
                     tags.insert(canonical);
@@ -531,6 +638,14 @@ pub fn detect_version_tags(s: &str) -> HashSet<&'static str> {
         tags.insert("cover");
     }
 
+    if !legacy {
+        // Generic Version/Ver is not itself an alternate arrangement.
+        tags.remove("version");
+        if tags.contains("vinahouse") { tags.insert("remix"); }
+        if tags.iter().any(|tag| LINEAR_TEMPO_TAGS.contains(tag)) {
+            tags.remove("edit");
+        }
+    }
     tags
 }
 
@@ -574,6 +689,12 @@ pub fn version_tag_penalty(candidate_text: &str, query_tags: &HashSet<&'static s
     penalty
 }
 
+/// Exact version for catalog metadata; lyric lookup may additionally use a studio reference.
+pub(crate) fn version_candidate_compatible(label: &str, requested: &HashSet<&'static str>, allow_studio_reference: bool) -> bool {
+    let actual = detect_version_tags(label);
+    actual == *requested || (allow_studio_reference && !requested.is_empty() && actual.is_empty())
+}
+
 /// Returns `true` when user is playing a Remix / SpeedUp / Slowed / Live version
 /// (`!query_tags.is_empty()`), yet `candidate_text` carries none of those version tags
 /// (meaning it is the original studio track serving as reference lyrics).
@@ -582,7 +703,7 @@ pub fn is_version_mismatch(candidate_text: &str, query_tags: &HashSet<&'static s
         return false;
     }
     let cand_tags = detect_version_tags(candidate_text);
-    cand_tags.is_disjoint(query_tags)
+    cand_tags != *query_tags
 }
 
 /// Returns `true` if the lyric text is predominantly CJK (e.g. Chinese/Japanese/Korean)
@@ -609,8 +730,16 @@ pub fn choose_secondary_lrc(
     tlyric: Option<String>,
     romalrc: Option<String>,
 ) -> Option<String> {
-    let primary_cjk = is_predominantly_cjk(primary_raw);
-    let t_is_cjk = tlyric.as_deref().is_some_and(is_predominantly_cjk);
+    // LRC metadata (artist/title/credit tags) is not language evidence.
+    let lyric_is_cjk = |raw: &str| {
+        if crate::lrc::has_lrc_timestamps(raw) {
+            is_predominantly_cjk(&metadata::strip_lyric_markup(raw))
+        } else {
+            is_predominantly_cjk(raw)
+        }
+    };
+    let primary_cjk = lyric_is_cjk(primary_raw);
+    let t_is_cjk = tlyric.as_deref().is_some_and(lyric_is_cjk);
 
     if primary_cjk {
         if let Some(rm) = romalrc {
@@ -720,7 +849,7 @@ fn strip_hashtags_and_decorative_symbols(s: &str) -> String {
 /// e.g. `YOASOBI「アイドル」 Official MV` -> `("アイドル", "YOASOBI")`,
 /// `周杰伦《晴天》MV` -> `("晴天", "周杰伦")`,
 /// `Sơn Tùng M-TP "Lạc Trôi"` -> `("Lạc Trôi", "Sơn Tùng M-TP")`.
-fn extract_quoted_title_pair(raw: &str) -> Option<(String, String)> {
+fn extract_quoted_title_pair(raw: &str, noise: fn(&str) -> bool) -> Option<(String, String)> {
     for (open, close) in [('「', '」'), ('『', '』'), ('《', '》')] {
         if let Some(start) = raw.find(open) {
             let after_open = start + open.len_utf8();
@@ -729,13 +858,13 @@ fn extract_quoted_title_pair(raw: &str) -> Option<(String, String)> {
                 let before = raw[..start].trim();
                 let after = raw[after_open + rel_end + close.len_utf8()..].trim();
                 let clean_inner = clean_single_text(inner);
-                if clean_inner.chars().count() >= 2 && !metadata::is_pure_noise_segment(&clean_inner)
+                if clean_inner.chars().count() >= 2 && !noise(&clean_inner)
                 {
                     let clean_before = clean_single_text(before);
                     let clean_after = clean_single_text(after);
-                    let outer = if !clean_before.is_empty() && !metadata::is_pure_noise_segment(&clean_before) {
+                    let outer = if !clean_before.is_empty() && !noise(&clean_before) {
                         clean_before
-                    } else if !clean_after.is_empty() && !metadata::is_pure_noise_segment(&clean_after) {
+                    } else if !clean_after.is_empty() && !noise(&clean_after) {
                         clean_after
                     } else {
                         String::new()
@@ -750,7 +879,7 @@ fn extract_quoted_title_pair(raw: &str) -> Option<(String, String)> {
 
 /// Extracts non-noise alternate-script segments from inside `(...)` or `[...]`
 /// (e.g. `Idol (アイドル)` -> `アイドル`, `Đáp Án Của Bạn (你的答案)` -> `你的答案`).
-fn extract_alt_script_brackets(raw: &str) -> Vec<String> {
+fn extract_alt_script_brackets(raw: &str, noise: fn(&str) -> bool, legacy: bool) -> Vec<String> {
     let mut out = Vec::new();
     let outer_has_cjk = metadata::has_cjk_or_kana_or_hangul(&strip_bracketed_segments(
         &strip_bracketed_segments(raw, '(', ')'),
@@ -761,7 +890,7 @@ fn extract_alt_script_brackets(raw: &str) -> Vec<String> {
         if seg.chars().count() < 2 || seg.chars().count() > 64 {
             continue;
         }
-        if !detect_version_tags(&seg).is_empty() || metadata::is_pure_noise_segment(&seg) {
+        if !detect_version_tags_with(&seg, legacy).is_empty() || noise(&seg) {
             continue;
         }
         let seg_has_cjk = metadata::has_cjk_or_kana_or_hangul(&seg);
@@ -935,8 +1064,20 @@ pub fn clean_artist_text(raw_artist: &str) -> String {
     }
 }
 
+fn obvious_version_suffix(raw: &str) -> bool {
+    let (words, _) = normalized_word_pad(raw);
+    !words.is_empty() && words.len() <= 6
+        && (!detect_version_tags(&format!("({raw})")).is_empty()
+            || matches!(words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["original", "mix" | "version"]))
+        && words.iter().all(|word| {
+            UNAMBIGUOUS_WORD_TAGS.iter().any(|(w, _)| *w == word)
+                || CONTEXTUAL_WORD_TAGS.iter().any(|(w, _)| *w == word)
+                || matches!(word.as_str(), "speed" | "sped" | "up" | "original" | "official" | "audio" | "video" | "mv" | "session" | "unplugged" | "piano" | "guitar" | "radio" | "dance" | "deep" | "bass" | "dj" | "vina")
+        })
+}
+
 /// Splits a string on a list of multi-char delimiters, dropping pure-noise chunks (like `Official MV`, `4K`, `Vietsub`).
-fn split_meaningful_segments(raw: &str, delimiters: &[&str]) -> Vec<String> {
+fn split_meaningful_segments(raw: &str, delimiters: &[&str], noise: fn(&str) -> bool, legacy: bool) -> Vec<String> {
     let mut parts: Vec<String> = vec![raw.to_string()];
     for &delim in delimiters {
         let mut next = Vec::new();
@@ -949,8 +1090,10 @@ fn split_meaningful_segments(raw: &str, delimiters: &[&str]) -> Vec<String> {
     }
     parts
         .into_iter()
-        .map(|p| clean_single_text(&p))
-        .filter(|p| !p.is_empty() && !metadata::is_pure_noise_segment(p))
+        .enumerate()
+        .filter(|(i, p)| legacy || *i == 0 || !obvious_version_suffix(p))
+        .map(|(_, p)| clean_single_text(&p))
+        .filter(|p| !p.is_empty() && !noise(p))
         .collect()
 }
 
@@ -960,23 +1103,30 @@ fn split_meaningful_segments(raw: &str, delimiters: &[&str]) -> Vec<String> {
 /// - Japanese/Chinese book brackets (`YOASOBI「アイドル」`, `周杰伦《晴天》`)
 /// - Slash format (`夜に駆ける / YOASOBI`), multi-dash titles, embedded alt-script brackets, and re-up channels!
 pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(String, String)> {
+    generate_query_hypotheses_with(raw_title, raw_artist, false)
+}
+
+fn generate_query_hypotheses_with(raw_title: &str, raw_artist: &str, legacy: bool) -> Vec<(String, String)> {
+    let noise = if legacy { metadata::legacy_noise_segment } else { metadata::is_pure_noise_segment };
+    let fold = if legacy { strip_vietnamese_diacritics } else { normalize_metadata };
+    let similarity = |a: &str, b: &str| token_similarity_with(a, b, fold);
     let mut hyps: Vec<(String, String)> = Vec::new();
     let mut push_unique = |t: String, a: String| {
         let tt = t.trim().to_string();
         let aa = a.trim().to_string();
-        if tt.is_empty() || metadata::is_pure_noise_segment(&tt) {
+        if tt.is_empty() || noise(&tt) {
             return;
         }
         let key = format!(
             "{}|{}",
-            strip_vietnamese_diacritics(&tt),
-            strip_vietnamese_diacritics(&aa)
+            fold(&tt),
+            fold(&aa)
         );
         if !hyps.iter().any(|(et, ea)| {
             format!(
                 "{}|{}",
-                strip_vietnamese_diacritics(et),
-                strip_vietnamese_diacritics(ea)
+                fold(et),
+                fold(ea)
             ) == key
         }) {
             hyps.push((tt, aa));
@@ -985,10 +1135,10 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
 
     let raw_trimmed = strip_leading_notification_count(raw_title);
     let clean_channel = clean_artist_text(raw_artist);
-    let alt_script_titles = extract_alt_script_brackets(raw_trimmed);
+    let alt_script_titles = extract_alt_script_brackets(raw_trimmed, noise, legacy);
 
     // 1. Japanese / Chinese book-bracket format: `YOASOBI「アイドル」 Official MV` / `周杰伦《晴天》`
-    if let Some((quoted_title, outer_artist)) = extract_quoted_title_pair(raw_trimmed) {
+    if let Some((quoted_title, outer_artist)) = extract_quoted_title_pair(raw_trimmed, noise) {
         let chosen_artist = if !outer_artist.is_empty() {
             outer_artist
         } else {
@@ -1004,9 +1154,12 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
     let raw_meaningful_pipes: Vec<&str> = raw_pipe_parts
         .iter()
         .copied()
+        .enumerate()
+        .filter(|(i, p)| legacy || *i == 0 || !obvious_version_suffix(p))
+        .map(|(_, p)| p)
         .filter(|p| {
             let c = clean_single_text(p);
-            !c.is_empty() && !metadata::is_pure_noise_segment(&c)
+            !c.is_empty() && !noise(&c)
         })
         .collect();
     // Strip trailing re-up / Lofi channel collab suffix (`Về Quê Ngoại x Bolero Lofi` -> `Về Quê Ngoại`)
@@ -1016,7 +1169,7 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
                 let l = lhs.trim();
                 let r = rhs.trim();
                 let rhs_is_channel = !clean_channel.is_empty()
-                    && token_similarity(&clean_channel, r) >= 0.45;
+                    && similarity(&clean_channel, r) >= 0.45;
                 if l.chars().count() >= 2 && (rhs_is_channel || is_likely_reup_channel(r)) {
                     return l.to_string();
                 }
@@ -1028,7 +1181,7 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
     let meaningful_pipes: Vec<String> = raw_meaningful_pipes
         .iter()
         .map(|p| strip_reup_collab(&clean_single_text(p)))
-        .filter(|p| !p.is_empty() && !metadata::is_pure_noise_segment(p))
+        .filter(|p| !p.is_empty() && !noise(p))
         .collect();
 
     // If a bilingual Vietsub pipe contains a native CJK/Kana/Hangul segment AFTER a Latin/Vietnamese
@@ -1043,7 +1196,7 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
             .skip(1)
             .find(|p| metadata::has_cjk_or_kana_or_hangul(p))
         {
-            let native_dash = split_meaningful_segments(native_raw, &[" - ", " – ", " — "]);
+            let native_dash = split_meaningful_segments(native_raw, &[" - ", " – ", " — "], noise, legacy);
             if native_dash.len() >= 2 {
                 // CJK pipe halves are almost universally `Artist - Song` (e.g. `马也_Crabbit - 海屿你`, `阿冗 - 你的答案`)
                 let n_left = native_dash[0].clone();
@@ -1064,7 +1217,7 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
     let mut handled_pair = false;
 
     // Check if the FIRST meaningful pipe segment itself has a dash pair (e.g. `Artist - Title | 4K`)
-    let primary_segment = meaningful_pipes
+    let mut primary_segment = meaningful_pipes
         .first()
         .cloned()
         .unwrap_or_else(|| clean_single_text(raw_trimmed));
@@ -1072,8 +1225,13 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
     let dash_parts = split_meaningful_segments(
         raw_meaningful_pipes.first().copied().unwrap_or(raw_trimmed),
         &[" - ", " – ", " — "],
+        noise,
+        legacy,
     );
 
+    if !legacy && dash_parts.len() == 1 && [" - ", " – ", " — "].iter().any(|d| primary_segment.contains(d)) {
+        primary_segment = dash_parts[0].clone();
+    }
     if dash_parts.len() >= 2 {
         handled_pair = true;
         let left = dash_parts[0].clone();
@@ -1081,12 +1239,12 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         let sim_left = if clean_channel.is_empty() {
             0.0
         } else {
-            token_similarity(&clean_channel, &left)
+            similarity(&clean_channel, &left)
         };
         let sim_right = if clean_channel.is_empty() {
             0.0
         } else {
-            token_similarity(&clean_channel, &right)
+            similarity(&clean_channel, &right)
         };
 
         if sim_left > sim_right + 0.05 {
@@ -1125,12 +1283,12 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         let sim_left = if clean_channel.is_empty() {
             0.0
         } else {
-            token_similarity(&clean_channel, &left)
+            similarity(&clean_channel, &left)
         };
         let sim_right = if clean_channel.is_empty() {
             0.0
         } else {
-            token_similarity(&clean_channel, &right)
+            similarity(&clean_channel, &right)
         };
 
         if sim_left > sim_right + 0.05 {
@@ -1152,7 +1310,10 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
         push_unique(right, String::new());
     } else {
         // Check slash format: `夜に駆ける / YOASOBI` or `Artist / Title`
-        let slash_parts = split_meaningful_segments(raw_trimmed, &[" / ", " ／ "]);
+        let slash_parts = split_meaningful_segments(raw_trimmed, &[" / ", " ／ "], noise, legacy);
+        if !legacy && slash_parts.len() == 1 && [" / ", " ／ "].iter().any(|d| primary_segment.contains(d)) {
+            primary_segment = slash_parts[0].clone();
+        }
         if slash_parts.len() >= 2 {
             handled_pair = true;
             let left = slash_parts[0].clone();
@@ -1160,12 +1321,12 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
             let sim_left = if clean_channel.is_empty() {
                 0.0
             } else {
-                token_similarity(&clean_channel, &left)
+                similarity(&clean_channel, &left)
             };
             let sim_right = if clean_channel.is_empty() {
                 0.0
             } else {
-                token_similarity(&clean_channel, &right)
+                similarity(&clean_channel, &right)
             };
             if sim_left > sim_right + 0.05 {
                 push_unique(right.clone(), left.clone());
@@ -1205,11 +1366,11 @@ pub fn generate_query_hypotheses(raw_title: &str, raw_artist: &str) -> Vec<(Stri
 }
 
 /// Extract a named remixer only from explicit version suffixes.
-pub(crate) fn named_remix_descriptor(raw: &str) -> Option<String> {
+fn legacy_named_remix_descriptor(raw: &str) -> Option<String> {
     let mut segments = extract_bracket_segments(raw);
     segments.extend(raw.split('|').skip(1).map(|s| s.split(['(', '[']).next().unwrap_or(s).to_string()));
     for segment in segments {
-        let (words, _) = normalized_word_pad(&segment);
+        let (words, _) = word_pad_with(&segment, strip_vietnamese_diacritics);
         if let Some(i) = words.iter().position(|w| w == "remix") {
             let name = &words[..i];
             if (1..=5).contains(&name.len()) && !name.iter().any(|w| matches!(w.as_str(), "official" | "lyrics" | "video" | "audio" | "speed" | "slowed" | "extended" | "original" | "nightcore")) {
@@ -1220,9 +1381,58 @@ pub(crate) fn named_remix_descriptor(raw: &str) -> Option<String> {
     None
 }
 
+/// Style labels are not artist/remixer identities (e.g. Vinahouse Remix / Remix Vinahouse).
+pub(crate) fn named_remix_descriptor(raw: &str) -> Option<String> {
+    let normalized = normalize_compat(raw);
+    let raw = normalized.as_ref();
+    // Prefer explicit descriptors in the title before later pipe fields (album,
+    // upload credits). A bare title ending in "... Remix" has no name boundary.
+    let mut segments = Vec::new();
+    for (idx, field) in raw.split('|').enumerate() {
+        segments.extend(extract_bracket_segments(field));
+        for sep in [" - ", " – ", " — "] {
+            segments.extend(field.split(sep).skip(1).map(|s| {
+                s.split(['(', '[']).next().unwrap_or(s).to_string()
+            }));
+        }
+        if idx > 0 {
+            segments.push(field.split(['(', '[']).next().unwrap_or(field).to_string());
+        }
+    }
+    const NON_NAMES: &[&str] = &["official", "lyrics", "video", "audio", "speed", "slowed", "extended", "original", "nightcore", "vinahouse", "vina", "house", "club", "edm", "dance", "techno", "trance", "dj", "remix", "mix", "version", "edit", "lofi", "acoustic", "up", "sped", "down", "reverb", "pitched", "bass", "boosted", "radio", "instrumental", "karaoke", "live", "cover", "bootleg", "vip"];
+    for segment in segments {
+        let (words, _) = normalized_word_pad(&segment);
+        if let Some(i) = words.iter().position(|w| w == "remix") {
+            let name = if words.get(i + 1).is_some_and(|w| w == "by") { &words[i + 2..] } else { &words[..i] };
+            if (1..=5).contains(&name.len()) && !name.iter().all(|w| NON_NAMES.contains(&w.as_str()))
+                && !name.iter().any(|w| matches!(w.as_str(), "official" | "lyrics" | "video" | "audio")) {
+                return Some(name.join(" "));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn matches_named_remix(label: &str, name: &str) -> bool {
-    let (_, padded) = normalized_word_pad(label);
-    padded.contains(&format!(" {name} remix "))
+    let (words, _) = normalized_word_pad(name);
+    !words.is_empty() && named_remix_descriptor(label).is_some_and(|actual| actual == words.join(" "))
+}
+
+/// Distinguish an explicit Original request from ordinary untagged metadata.
+/// Only use clear version labels, not a standalone word in a song/artist name.
+pub(super) fn has_explicit_original_marker(raw: &str) -> bool {
+    let normalized = normalize_compat(raw);
+    let is_label = |s: &str| {
+        matches!(normalized_word_pad(s).0.join(" ").as_str(), "original" | "original mix" | "original version" | "original ver")
+    };
+    if extract_bracket_segments(&normalized).iter().any(|s| is_label(s)) {
+        return true;
+    }
+    if [" | ", " - ", " – ", " — "].iter().any(|&sep| normalized.split(sep).skip(1).any(is_label)) {
+        return true;
+    }
+    let (_, padded) = normalized_word_pad(&normalized);
+    [" original mix ", " original version ", " original ver "].iter().any(|&suffix| padded.ends_with(suffix))
 }
 
 pub(crate) fn conflicts_named_remix(label: &str, name: Option<&str>) -> bool {
@@ -1271,15 +1481,16 @@ fn extract_remix_descriptor(raw_title: &str, query_tags: &HashSet<&'static str>)
 /// - `remix_hyps`: version-preserving queries tried in parallel when the track is a Remix/SpeedUp/Slowed/Live
 pub fn generate_search_plan(raw_title: &str, raw_artist: &str) -> SearchPlan {
     let base_hyps = generate_query_hypotheses(raw_title, raw_artist);
-    let query_tags = detect_version_tags(&format!("{raw_title} {raw_artist}"));
+    let mut query_tags = detect_version_tags(raw_title);
+    query_tags.extend(detect_version_tags(raw_artist));
     let version_kind = classify_version_kind(&query_tags);
     let mut remix_hyps: Vec<(String, String)> = Vec::new();
 
     if !query_tags.is_empty() {
         if let Some((base_t, base_a)) = base_hyps.first() {
             if let Some(desc) = extract_remix_descriptor(raw_title, &query_tags) {
-                let norm_t = strip_vietnamese_diacritics(base_t);
-                let norm_d = strip_vietnamese_diacritics(&desc);
+                let norm_t = normalize_metadata(base_t);
+                let norm_d = normalize_metadata(&desc);
                 let combined_t = if norm_t.contains(&norm_d) {
                     base_t.clone()
                 } else {
@@ -1305,29 +1516,47 @@ pub fn generate_search_plan(raw_title: &str, raw_artist: &str) -> SearchPlan {
 }
 
 pub fn track_signature(title: &str, artist: &str) -> String {
-    let hyps = generate_query_hypotheses(title, artist);
+    signature_with(title, artist, true)
+}
+
+/// Automatic lookup identity, separate from the stable user override/config key.
+pub(crate) fn lookup_signature(title: &str, artist: &str) -> String {
+    signature_with(&normalize_compat(title), &normalize_compat(artist), false)
+}
+
+fn signature_with(title: &str, artist: &str, legacy: bool) -> String {
+    let fold = if legacy { strip_vietnamese_diacritics } else { normalize_metadata };
+    let hyps = generate_query_hypotheses_with(title, artist, legacy);
     let (t, a) = hyps
         .first()
         .cloned()
         .unwrap_or_else(|| (title.to_string(), artist.to_string()));
     let base = format!(
         "{}|{}",
-        strip_vietnamese_diacritics(&a)
+        fold(&a)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
-        strip_vietnamese_diacritics(&t)
+        fold(&t)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let tags = detect_version_tags(&format!("{title} {artist}"));
+    let tags = if legacy { detect_version_tags_with(&format!("{title} {artist}"), true) } else {
+        let mut tags = detect_version_tags(title);
+        tags.extend(detect_version_tags(artist));
+        tags
+    };
     if tags.is_empty() {
-        base
+        if !legacy && (has_explicit_original_marker(title) || has_explicit_original_marker(artist)) {
+            format!("{base}|v:original")
+        } else {
+            base
+        }
     } else {
         let mut sorted: Vec<&'static str> = tags.into_iter().collect();
         sorted.sort_unstable();
-        let remix = named_remix_descriptor(title).map(|n| format!("|mix:{n}")).unwrap_or_default();
+        let remix = (if legacy { legacy_named_remix_descriptor(title) } else { named_remix_descriptor(title).or_else(|| named_remix_descriptor(artist)) }).map(|n| format!("|mix:{n}")).unwrap_or_default();
         format!("{base}|v:{}{remix}", sorted.join(","))
     }
 }
@@ -1351,7 +1580,7 @@ pub fn track_offset_key(sig: &str, duration: f64) -> String {
 }
 
 pub fn track_cache_key(sig: &str, duration: f64, pcfg: ProviderConfig) -> String {
-    format!("v3|r2|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
+    format!("v4|r4|{sig}|d{}|p{:02x}", duration_bucket(duration), pcfg.bitmask())
 }
 
 #[cfg(test)]
@@ -1394,3 +1623,6 @@ mod p0_tests {
         assert_eq!(strip_vietnamese_diacritics(nfd), "viet nam troi dem");
     }
 }
+
+#[cfg(test)]
+mod stabilization_tests;

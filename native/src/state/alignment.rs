@@ -23,9 +23,12 @@ pub(super) fn fingerprint(cues: &[YoutubeCaptionCue], lang: Option<&str>, asr: b
 }
 
 // Keep the existing bounded CC cache storage but invalidate mappings accepted
-// before coverage/repeat checks were introduced. No user/manual maps are removed.
+// before the current coverage, repeat and piecewise geometry checks.
+// No user/manual maps are removed.
 fn alignment_key(video: &str, index: usize, raw_lrc: &str, cc_hash: &str) -> String {
-    format!("cc2|r1|{video}|{index}|{}|{cc_hash}", crate::config::fnv1a_hex(raw_lrc))
+    // A TTML parser revision can change the executable lyric timeline even
+    // when raw LRC and caption bytes are unchanged.
+    format!("cc2|r3|{video}|{index}|{}|{cc_hash}", crate::config::fnv1a_hex(raw_lrc))
 }
 
 struct Request {
@@ -291,7 +294,7 @@ impl AppState {
                     .lines
                     .iter()
                     .find(|l| l.start_time <= t && t < l.end_time)
-                    .map_or(pos, |l| map.lyric_to_media(l.end_time).min(pos + 2.))
+                    .map_or(pos, |l| map.lyric_to_media_near(l.end_time, pos).unwrap_or(pos).clamp(pos, pos + 2.))
             };
             self.alignment.ready = Some((reply, Instant::now(), boundary));
         }
@@ -464,7 +467,9 @@ mod tests {
         let old = format!("cc2|id|0|{}|abc", crate::config::fnv1a_hex("fixture"));
         let new = alignment_key("id", 0, "fixture", "abc");
         assert_ne!(new, old);
-        assert!(new.starts_with("cc2|r1|"));
+        assert_ne!(new, format!("cc2|r1|id|0|{}|abc", crate::config::fnv1a_hex("fixture")));
+        assert_ne!(new, format!("cc2|r2|id|0|{}|abc", crate::config::fnv1a_hex("fixture")));
+        assert!(new.starts_with("cc2|r3|"));
         assert!(new.ends_with("|abc"));
         assert_ne!(new, alignment_key("id", 1, "fixture", "abc"));
     }
@@ -543,7 +548,7 @@ mod tests {
             assert_eq!(l.start_time, job.cc.cues[i].start_ms / 1000.);
         }
         let export =
-            crate::lrc::export_warped_lrc(&d.synced.lines, &d.synced.bubbles, &d.info.time_map);
+            crate::lrc::export_warped_lrc(&d.synced.lines, &d.synced.bubbles, &d.info.time_map, None).unwrap();
         let roundtrip = crate::lrc::parse_lrc_full(&export, job.duration);
         assert_eq!(roundtrip.lines.len(), d.synced.lines.len());
         for (a, b) in roundtrip.lines.iter().zip(&d.synced.lines) {

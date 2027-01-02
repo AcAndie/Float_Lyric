@@ -18,7 +18,7 @@ use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{
     detect_latin_iso_lang, detect_script_lang, is_hangul, is_hiragana_or_katakana, ScriptLang,
 };
-use crate::providers::strip_vietnamese_diacritics;
+use crate::providers::{is_thai_combining_mark, normalize_metadata, strip_vietnamese_diacritics};
 use std::collections::{HashMap, HashSet};
 
 const ASR_ONSET_BIAS_SEC: f64 = -0.15;
@@ -115,7 +115,7 @@ pub fn align_tokens(text: &str) -> Vec<String> {
         }
         no_apos.push(ch);
     }
-    let folded = strip_vietnamese_diacritics(&no_apos);
+    let folded = normalize_metadata(&no_apos);
     let mut out = Vec::new();
     let mut buf = String::new();
 
@@ -125,7 +125,7 @@ pub fn align_tokens(text: &str) -> Vec<String> {
                 out.push(std::mem::take(&mut buf));
             }
             out.push(ch.to_string());
-        } else if ch.is_alphanumeric() {
+        } else if ch.is_alphanumeric() || is_thai_combining_mark(ch) {
             buf.push(ch);
         } else if !buf.is_empty() {
             out.push(std::mem::take(&mut buf));
@@ -1017,7 +1017,8 @@ fn distinctive_text(text: &str) -> bool {
     if crate::providers::metadata::is_credit_or_meta_line(text.trim()) {
         return false;
     }
-    let q = align_tokens(text);
+    let mut q = align_tokens(text);
+    q.truncate(18);
     let is_cjk = q
         .first()
         .is_some_and(|t| t.chars().next().is_some_and(is_cjk_family_char));
@@ -1361,7 +1362,20 @@ pub fn align_synced_to_cc_prepared(
     };
 
     let mut models = Vec::new();
-    let mut sung = lines.iter().filter(|l| distinctive_text(&l.text));
+    // Evidence indices count only distinctive source rows, exactly as the matcher
+    // does. Credits and isolated ad-libs cannot turn a long instrumental into a hole.
+    let mut next_rank = 0usize;
+    let ranks: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            distinctive_text(&l.text).then(|| {
+                let rank = next_rank;
+                next_rank += 1;
+                rank
+            })
+        })
+        .collect();
+    let mut sung = lines.iter().zip(&ranks).filter_map(|(l, r)| r.map(|_| l));
     let first_sung = sung.next()?.start_time;
     let last_sung = sung.next_back().map_or(first_sung, |l| l.start_time);
     let bounds = (first_sung, last_sung);
@@ -1378,7 +1392,7 @@ pub fn align_synced_to_cc_prepared(
             } else {
                 let mut fits = row
                     .iter()
-                    .filter(|c| (map.lyric_to_media(c.t_lyric) - c.t_media).abs() <= 0.65);
+                    .filter(|c| map.lyric_to_media_near(c.t_lyric, c.t_media).map_or(f64::INFINITY, |m| (m - c.t_media).abs()) <= 0.65);
                 let Some(one) = fits.next() else { continue };
                 if fits.next().is_some() {
                     continue;
@@ -1388,7 +1402,7 @@ pub fn align_synced_to_cc_prepared(
         }
         let mut filtered: Vec<(LineCcCandidate, bool)> = Vec::with_capacity(chosen.len());
         for &(c, ind) in &chosen {
-            let err = (map.lyric_to_media(c.t_lyric) - c.t_media).abs();
+            let err = map.lyric_to_media_near(c.t_lyric, c.t_media).map_or(f64::INFINITY, |m| (m - c.t_media).abs());
             // A missed repeat (e.g. ASR dropped chorus #2) pointing back to tokens already owned by
             // another well-fitting line is missing coverage, not a structural inversion.
             let owned_by_better_fit = chosen.iter().any(|&(other, _)| {
@@ -1401,7 +1415,7 @@ pub fn align_synced_to_cc_prepared(
                         ov * 2 > (c.tok_end - c.tok_start).max(1)
                     }
                     && {
-                        let oerr = (map.lyric_to_media(other.t_lyric) - other.t_media).abs();
+                        let oerr = map.lyric_to_media_near(other.t_lyric, other.t_media).map_or(f64::INFINITY, |m| (m - other.t_media).abs());
                         oerr <= 0.65 && oerr + 0.5 < err
                     }
             });
@@ -1424,8 +1438,11 @@ pub fn align_synced_to_cc_prepared(
             }
             prev_end = c.tok_end;
             prev_media = c.t_media;
+            let Some(index) = ranks[c.line_idx] else {
+                return;
+            };
             evidence.push(Evidence {
-                index: c.line_idx,
+                index,
                 media: c.t_media,
                 lyric: c.t_lyric,
             });
@@ -1478,7 +1495,8 @@ pub fn align_synced_to_cc_prepared(
                 .filter(|l| distinctive_text(&l.text))
                 .count();
             if shift > 1.5 && skipped >= 2 {
-                cuts.push(b.t_media);
+                // Record the same projected boundary as the executable map.
+                cuts.push((b.t_lyric - run_offset(&w[1], rate)) / rate);
                 return true;
             }
             if shift.abs() <= 4. {
@@ -1503,8 +1521,10 @@ pub fn align_synced_to_cc_prepared(
             let off = run_offset(&run, rate);
             for p in [&run[0], run.last().unwrap()] {
                 map.anchors.push(TimeAnchor {
-                    media_sec: p.t_media,
-                    lyric_sec: (rate * p.t_media + off).max(0.),
+                    // Place the actual source row at its run-model media time.
+                    // A noisy observed onset must not move the boundary *past* the row.
+                    media_sec: ((p.t_lyric - off) / rate).max(0.),
+                    lyric_sec: p.t_lyric,
                 });
             }
         }
@@ -1518,7 +1538,7 @@ pub fn align_synced_to_cc_prepared(
         .find(|m| m.3.p90.is_some_and(|p| p <= p90 + 0.10))?;
     // The source-to-video map cannot represent a positively identified extra
     // occurrence of a source block. Let Hybrid construct that separate occurrence.
-    if !exact_repeated_blocks(lines, &prepared.tokens, &cue_token_bounds(&prepared.tokens, cc_cues.len())).is_empty() {
+    if repeats::has_extra_occurrence(lines, &prepared.tokens, &cue_token_bounds(&prepared.tokens, cc_cues.len())) {
         return None;
     }
     let median_res = diag.median?;
@@ -1627,89 +1647,7 @@ fn cue_token_bounds(tokens: &[TimedToken], cue_count: usize) -> Vec<(usize, usiz
     bounds
 }
 
-/// Three consecutive, distinctive source lines match three complete, consecutive
-/// CC cues exactly in two separate locations. An isolated phrase or ambiguous
-/// source block is not sufficient evidence for a structural repeat.
-fn exact_repeated_blocks(
-    lines: &[SyncedLine],
-    tokens: &[TimedToken],
-    cue_bounds: &[(usize, usize)],
-) -> Vec<(usize, usize)> {
-    if cue_bounds.len() < 6 {
-        return Vec::new();
-    }
-    let mut source_index: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if !distinctive_text(&line.text) || crate::providers::metadata::is_credit_or_meta_line(line.text.trim()) {
-            continue;
-        }
-        source_index.entry(align_tokens(&line.text).join(" ")).or_default().push(idx);
-    }
-    let exact: Vec<&[usize]> = cue_bounds.iter().map(|&(lo, hi)| {
-        let key = tokens[lo..hi].iter().map(|t| t.norm.as_str()).collect::<Vec<_>>().join(" ");
-        source_index.get(&key).map_or(&[][..], Vec::as_slice)
-    }).collect();
-    let mut occurrences: HashMap<usize, Vec<usize>> = HashMap::new();
-    for c in 0..cue_bounds.len() - 2 {
-        if (c..c + 2).any(|i| {
-            let (first, hi) = cue_bounds[i];
-            let (lo, next_hi) = cue_bounds[i + 1];
-            hi == 0 || lo == next_hi || hi != lo
-                || tokens[lo].start_sec - tokens[first].start_sec < 0.25
-                || tokens[lo].start_sec - tokens[hi - 1].end_sec > 8.
-        }) {
-            continue;
-        }
-        let mut matches = exact[c].iter().copied().filter(|idx| {
-            exact[c + 1].contains(&(idx + 1)) && exact[c + 2].contains(&(idx + 2))
-        });
-        if let Some(idx) = matches.next() {
-            if matches.next().is_none() {
-                occurrences.entry(idx).or_default().push(c);
-            }
-        }
-    }
-    // Process in video order, including when the same source text appears again later.
-    let mut blocks = Vec::new();
-    for (idx, starts) in occurrences {
-        let first = starts[0];
-        let last = *starts.last().unwrap();
-        if last - first >= 3
-            && tokens[cue_bounds[last].0].start_sec >= tokens[cue_bounds[first + 2].1 - 1].end_sec - 0.05
-            && tokens[cue_bounds[last].0].start_sec - tokens[cue_bounds[first].0].start_sec >= 1.5
-        {
-            blocks.extend(starts.into_iter().map(|c| (c, idx)));
-        }
-    }
-    blocks.sort_unstable();
-    blocks
-}
-
-fn recover_exact_repeated_blocks(
-    lines: &[SyncedLine],
-    cues: &[YoutubeCaptionCue],
-    tokens: &[TimedToken],
-    cue_bounds: &[(usize, usize)],
-    confirmed: &mut Vec<(usize, usize, usize, bool)>,
-) {
-    for (c, idx) in exact_repeated_blocks(lines, tokens, cue_bounds) {
-        let spans = (0..3).map(|i| {
-            let (lo, hi) = cue_bounds[c + i];
-            (lo, hi, idx + i, valid_offsets(&cues[c + i]))
-        }).collect::<Vec<_>>();
-        if spans.iter().any(|&(lo, hi, idx, _)| {
-            confirmed.iter().any(|&(a, b, j, _)| lo < b && a < hi && (a, b, j) != (lo, hi, idx))
-        }) {
-            continue;
-        }
-        for span in spans {
-            if !confirmed.contains(&span) {
-                confirmed.push(span);
-            }
-        }
-    }
-    confirmed.sort_unstable_by_key(|s| s.0);
-}
+mod repeats;
 
 fn contextual_margin(
     path: &[LineCcCandidate],
@@ -1881,7 +1819,7 @@ pub fn hybrid_cc(
         confirmed.push((lo, hi, c.line_idx, all_offsets));
         prev_end = hi;
     }
-    recover_exact_repeated_blocks(lines, cues, tokens, &cue_bounds, &mut confirmed);
+    repeats::recover_observed_occurrences(lines, cues, tokens, &cue_bounds, &mut confirmed);
 
     // Interleave unconfirmed fallback regions (split by cue) and confirmed online lines.
     struct HybridSpan<'a> {

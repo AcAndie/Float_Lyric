@@ -303,7 +303,7 @@ fn test_export_warped_lrc_roundtrip() {
     tm.add_or_update_anchor(20.0, 10.0);
     tm.add_or_update_anchor(28.0, 20.0);
 
-    let exported = export_warped_lrc(&synced.lines, &synced.bubbles, &tm);
+    let exported = export_warped_lrc(&synced.lines, &synced.bubbles, &tm, None).unwrap();
     let reparsed = parse_lrc_full(&exported, 40.0);
     assert_eq!(reparsed.lines.len(), 2);
     assert!((reparsed.lines[0].start_time - 20.0).abs() < 0.05);
@@ -359,7 +359,7 @@ fn test_yrc_parens_krc_spacer_translation_and_clamped_export() {
     let s_orig = parse_lrc_full(clamped_orig, 20.0);
     let mut tm = crate::clock::LyricTimeMap::default();
     tm.set_offset_ms(12_000); // Shifts all 3 lines <= 0.0s
-    let exported = export_warped_lrc(&s_orig.lines, &s_orig.bubbles, &tm);
+    let exported = export_warped_lrc(&s_orig.lines, &s_orig.bubbles, &tm, None).unwrap();
     let reparsed = parse_lrc_full(&exported, 20.0);
     assert_eq!(reparsed.lines.len(), 3);
 }

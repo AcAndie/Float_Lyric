@@ -2,7 +2,7 @@
 //! script/language classification, and anti-wrong-language scoring guards.
 
 use crate::lrc::is_cjk_char;
-use crate::providers::{clean_artist_text, clean_single_text, strip_vietnamese_diacritics, VersionKind};
+use crate::providers::{clean_artist_text, clean_single_text, normalize_metadata, strip_vietnamese_diacritics, VersionKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -224,7 +224,7 @@ pub fn is_vietnamese_diacritic(ch: char) -> bool {
 }
 
 /// Strips LRC/YRC/KRC/TTML timestamp/tag markup so script analysis examines real primary lyric text only.
-fn strip_lyric_markup(raw: &str) -> String {
+pub(super) fn strip_lyric_markup(raw: &str) -> String {
     // Share the exact TTML primary-line extractor with `parse_ttml_full` so `x-translation`,
     // `x-roman`, `x-bg`, and multi-line XML attributes never pollute language detection.
     if raw.contains("<tt") && raw.contains("<p") {
@@ -290,6 +290,8 @@ pub fn detect_script_lang(text: &str) -> ScriptLang {
     } else {
         text.to_string()
     };
+
+    let cleaned = super::normalize_compat(&cleaned);
 
     let mut total_alpha = 0usize;
     let mut kana = 0usize;
@@ -407,6 +409,8 @@ pub fn detect_latin_iso_lang(text: &str) -> Option<&'static str> {
     } else {
         text.to_string()
     };
+
+    let cleaned = super::normalize_compat(&cleaned);
 
     let mut vn_chars = 0usize;
     let mut fr_diac = 0usize;
@@ -751,7 +755,7 @@ pub fn is_placeholder_or_stub_lrc(raw: &str, target_duration: Option<f64>) -> bo
 
     if lines <= 5 {
         let stripped = strip_lyric_markup(raw).to_lowercase();
-        let folded = strip_vietnamese_diacritics(&stripped);
+        let folded = normalize_metadata(&stripped);
         const PLACEHOLDERS: &[&str] = &[
             "纯音乐",
             "请欣赏",
@@ -831,7 +835,7 @@ fn has_unrequested_translation_marker(cand_title: &str, query_tags: &HashSet<&'s
         return false;
     }
     let lower = cand_title.to_lowercase();
-    let folded = strip_vietnamese_diacritics(cand_title);
+    let folded = normalize_metadata(cand_title);
     TRANSLATED_COVER_MARKERS
         .iter()
         .any(|m| lower.contains(m) || folded.contains(m))
@@ -1050,7 +1054,8 @@ pub fn split_bilingual_pair(raw: &str) -> Vec<String> {
     out
 }
 
-pub fn is_pure_noise_segment(seg: &str) -> bool {
+// Historical policy: only used to derive pre-existing manual override/config identities.
+pub(super) fn legacy_noise_segment(seg: &str) -> bool {
     let folded = strip_vietnamese_diacritics(seg);
     let words: Vec<&str> = folded.split_whitespace().collect();
     if words.is_empty() {
@@ -1066,6 +1071,21 @@ pub fn is_pure_noise_segment(seg: &str) -> bool {
         "1080p", "60fps",
     ];
     words.iter().all(|w| noise_words.contains(w) || w.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Only unambiguous upload/format boilerplate. Never discard ordinary words or digits
+/// solely because they can also occur in a video description.
+pub fn is_pure_noise_segment(seg: &str) -> bool {
+    let folded = super::normalize_metadata(seg);
+    let words: Vec<&str> = folded.split_whitespace().collect();
+    const BOILERPLATE: &[&str] = &[
+        "official", "video", "audio", "mv", "lyric", "lyrics", "vietsub", "engsub",
+        "pinyin", "visualizer", "hd", "4k", "hq", "1080p", "hd1080", "60fps",
+    ];
+    words.is_empty()
+        || words.iter().all(|w| BOILERPLATE.contains(w))
+        || (words.len() > 1 && words.contains(&"official")
+            && words.iter().all(|w| BOILERPLATE.contains(w) || *w == "music"))
 }
 
 fn clean_credit_value(raw: &str) -> String {
@@ -1104,7 +1124,7 @@ fn match_labeled_line<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
     let (lhs, rhs) = trimmed
         .split_once(':')
         .or_else(|| trimmed.split_once('：'))?;
-    let lhs_norm = strip_vietnamese_diacritics(lhs)
+    let lhs_norm = normalize_metadata(lhs)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -1203,19 +1223,19 @@ pub fn extract_description_credits(desc: &str) -> Vec<(String, String)> {
     let mut push_pair = |t: String, a: String| {
         let tt = t.trim().to_string();
         let aa = clean_artist_text(&a);
-        if tt.chars().count() < 2 || tt.chars().count() > 110 || is_pure_noise_segment(&tt) {
+        if tt.is_empty() || tt.chars().count() > 110 || is_pure_noise_segment(&tt) {
             return;
         }
         let key = format!(
             "{}|{}",
-            strip_vietnamese_diacritics(&tt),
-            strip_vietnamese_diacritics(&aa)
+            normalize_metadata(&tt),
+            normalize_metadata(&aa)
         );
         if !out.iter().any(|(et, ea)| {
             format!(
                 "{}|{}",
-                strip_vietnamese_diacritics(et),
-                strip_vietnamese_diacritics(ea)
+                normalize_metadata(et),
+                normalize_metadata(ea)
             ) == key
         }) {
             out.push((tt, aa));
@@ -1239,12 +1259,12 @@ pub fn extract_description_credits(desc: &str) -> Vec<(String, String)> {
 
     // 2. Plain-text "Music in this video" block (`Song\n<title>\nArtist\n<artist>`)
     for i in 0..lines.len().saturating_sub(1) {
-        let low = strip_vietnamese_diacritics(lines[i]);
+        let low = normalize_metadata(lines[i]);
         if matches!(low.as_str(), "song" | "bai hat" | "bai nhac") && !lines[i + 1].is_empty() {
             let song_val = clean_credit_value(lines[i + 1]);
             let mut artist_val = String::new();
             for j in (i + 2)..(i + 5).min(lines.len().saturating_sub(1)) {
-                let alow = strip_vietnamese_diacritics(lines[j]);
+                let alow = normalize_metadata(lines[j]);
                 if matches!(alow.as_str(), "artist" | "nghe si" | "ca si") && !lines[j + 1].is_empty() {
                     artist_val = clean_credit_value(lines[j + 1]);
                     break;
@@ -1344,7 +1364,7 @@ pub fn extract_keyword_clues(keywords: &[String], raw_title: &str) -> Vec<String
         if !(2..=65).contains(&char_len) || is_pure_noise_segment(&kw) {
             continue;
         }
-        let folded = strip_vietnamese_diacritics(&kw);
+        let folded = normalize_metadata(&kw);
         if folded.contains("nhac trung")
             || folded.contains("nhac hoa")
             || folded.contains("nhac tre")
@@ -1405,6 +1425,11 @@ pub fn score_lyric_candidate(
         return None;
     }
 
+    // An explicitly different alternate arrangement is never a studio-reference fallback.
+    // Keep intentional studio-reference lookup for a requested alternate version only.
+    if !super::version_candidate_compatible(cand_label, query_tags, true) {
+        return None;
+    }
     let is_remix_query = !query_tags.is_empty();
     let is_ref_fallback = crate::providers::is_version_mismatch(cand_label, query_tags);
 

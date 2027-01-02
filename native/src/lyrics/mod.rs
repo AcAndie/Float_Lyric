@@ -11,7 +11,7 @@ use crate::providers::metadata::{
 };
 use crate::providers::resolver;
 use crate::providers::{
-    conflicts_named_remix, is_version_mismatch, kugou, netease, qqmusic, track_cache_key, track_offset_key,
+    conflicts_named_remix, is_version_mismatch, kugou, lookup_signature, netease, qqmusic, track_cache_key, track_offset_key,
     ProviderConfig, VersionKind,
 };
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,22 @@ pub fn save_manual_override_for(video_id: &str, sig: &str, duration: f64, raw_lr
     }
 }
 
+/// Export completely before touching the existing override, then report persistence failure
+/// to the UI. The caller must only reset the active timeline after success.
+pub(crate) fn save_warped_override_for(
+    video_id: &str,
+    sig: &str,
+    duration: f64,
+    lines: &[crate::lrc::SyncedLine],
+    bubbles: &[crate::lrc::LyricWordBubble],
+    time_map: &crate::clock::LyricTimeMap,
+) -> Result<String, String> {
+    let lrc = crate::lrc::export_warped_lrc(lines, bubbles, time_map, Some(duration))
+        .map_err(|e| format!("{e}. Giữ nguyên bản cũ."))?;
+    save_manual_override_for_in(&overrides_dir(), video_id, sig, duration, &lrc)?;
+    Ok(lrc)
+}
+
 pub fn clear_manual_override_for(video_id: &str, sig: &str, duration: f64) {
     clear_manual_override_for_in(&overrides_dir(), video_id, sig, duration);
 }
@@ -258,9 +274,9 @@ pub fn clear_cached_entry(sig: &str, duration: f64, pcfg: ProviderConfig) {
 /// Builds the scoped cache signature for a `TrackContext` (used identically by lookup & refetch clear).
 fn scoped_cache_sig_for_ctx(ctx: &TrackContext, base_sig: &str) -> String {
     let mut cache_sig = if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
-        format!("{base_sig}|ov:{}", track_signature(ov_t, ov_a))
+        format!("{base_sig}|ov:{}", lookup_signature(ov_t, ov_a))
     } else if let Some(ref ma) = ctx.music_attribution {
-        format!("{base_sig}|cid:{}", track_signature(&ma.track, &ma.artist))
+        format!("{base_sig}|cid:{}", lookup_signature(&ma.track, &ma.artist))
     } else {
         base_sig.to_string()
     };
@@ -285,7 +301,7 @@ fn scoped_cache_sig_for_ctx(ctx: &TrackContext, base_sig: &str) -> String {
 /// base signature, manual query override (`ov:`), and YouTube Content ID (`cid:`), so Refetch never
 /// falls back onto a stale variant key.
 pub fn clear_cached_entry_for_ctx(ctx: &TrackContext, duration: f64, pcfg: ProviderConfig) {
-    let base_sig = track_signature(&ctx.title, &ctx.artist);
+    let base_sig = lookup_signature(&ctx.title, &ctx.artist);
     let scoped = scoped_cache_sig_for_ctx(ctx, &base_sig);
     if !scoped.is_empty() {
         clear_cached_entry(&scoped, duration, pcfg);
@@ -294,11 +310,11 @@ pub fn clear_cached_entry_for_ctx(ctx: &TrackContext, duration: f64, pcfg: Provi
         clear_cached_entry(&base_sig, duration, pcfg);
     }
     if let Some((ref ov_t, ref ov_a)) = ctx.manual_override {
-        let ov_sig = format!("{base_sig}|ov:{}", track_signature(ov_t, ov_a));
+        let ov_sig = format!("{base_sig}|ov:{}", lookup_signature(ov_t, ov_a));
         clear_cached_entry(&ov_sig, duration, pcfg);
     }
     if let Some(ref ma) = ctx.music_attribution {
-        let cid_sig = format!("{base_sig}|cid:{}", track_signature(&ma.track, &ma.artist));
+        let cid_sig = format!("{base_sig}|cid:{}", lookup_signature(&ma.track, &ma.artist));
         clear_cached_entry(&cid_sig, duration, pcfg);
     }
 }
@@ -344,12 +360,14 @@ fn write_cache_file_atomic(path: &std::path::Path, json: &str) {
 }
 
 fn load_cached(cache_key: &str) -> CacheLookup {
-    let path = cache_dir().join(format!("{}.json", fnv1a_hex(cache_key)));
+    load_cached_in(&cache_dir(), cache_key, now_unix_secs())
+}
+
+fn load_cached_in(dir: &std::path::Path, cache_key: &str, now: i64) -> CacheLookup {
+    let path = dir.join(format!("{}.json", fnv1a_hex(cache_key)));
     let Ok(raw) = fs::read_to_string(&path) else {
         return CacheLookup::Miss;
     };
-    let now = now_unix_secs();
-
     if let Ok(entry) = serde_json::from_str::<DiskCacheEntry>(&raw) {
         if entry.not_found || entry.matched.is_some() {
             return evaluate_cache_entry(entry, now);
@@ -357,6 +375,12 @@ fn load_cached(cache_key: &str) -> CacheLookup {
     }
 
     CacheLookup::Miss
+}
+
+// A cold AMLL index is not a reason to withhold an immediately playable fallback,
+// but keeping it for 90 days would prevent the next lookup from trying loaded AMLL.
+fn can_persist_positive_match(amll_enabled: bool, amll_index_ready: bool, provider: &str) -> bool {
+    !amll_enabled || amll_index_ready || canonical_provider_family(provider) == "amll"
 }
 
 fn save_cached(cache_key: &str, matched: &MatchedLyrics, candidates: &[MatchedLyrics]) {
@@ -540,7 +564,7 @@ fn rank_and_pick_from_pool(pool: ProviderPool<'_>) -> Option<PoolSelection> {
                 expected_iso_lang,
                 true,
             )?;
-            let cand_label = format!("{} {}", it.track_name, it.album_name);
+            let cand_label = format!("{} | {}", it.track_name, it.album_name);
             let is_ref = is_version_mismatch(&cand_label, query_tags);
             if !allow_reference_fallback && is_ref {
                 return None;
@@ -1093,7 +1117,7 @@ impl LyricsFetcher {
                 ProviderOutcome::LrclibSearch(ok, items) => {
                     any_network_ok |= ok;
                     all_network_ok &= ok;
-                    all_lrclib_candidates.extend(items.into_iter().filter(|it| !conflicts_named_remix(&format!("{} {}", it.track_name, it.album_name), resolved.requested_remix.as_deref())));
+                    all_lrclib_candidates.extend(items.into_iter().filter(|it| !conflicts_named_remix(&format!("{} | {}", it.track_name, it.album_name), resolved.requested_remix.as_deref())));
                 }
                 ProviderOutcome::Netease(ok, res) => {
                     any_network_ok |= ok;
@@ -1128,7 +1152,7 @@ impl LyricsFetcher {
                     )
                     .is_some_and(|d| d.score >= 720.0)
                         && !is_version_mismatch(
-                            &format!("{} {}", it.track_name, it.album_name),
+                            &format!("{} | {}", it.track_name, it.album_name),
                             &query_tags,
                         )
                 });
@@ -1438,7 +1462,7 @@ impl LyricsFetcher {
 
     /// Full track matching pipeline:
     /// 0. Manual `.lrc` / `.ttml` / `.yrc` / `.krc` override
-    /// 1. Persistent disk cache (`v3|` keyed by sig, duration bucket, provider mask, and manual query override)
+    /// 1. Persistent disk cache (revisioned key, duration bucket, provider mask, and manual query override)
     /// 2. Stage A+B (Local Content ID / description / title + free iTunes/Deezer catalog)
     /// 3. Progressive multi-provider race (AMLL / LRCLIB / QQ / NetEase / Kugou)
     pub async fn match_track_with_context(
@@ -1450,7 +1474,7 @@ impl LyricsFetcher {
         self.maybe_schedule_periodic_cache_prune();
 
         let base_sig = track_signature(&ctx.title, &ctx.artist);
-        let cache_sig = scoped_cache_sig_for_ctx(&ctx, &base_sig);
+        let cache_sig = scoped_cache_sig_for_ctx(&ctx, &lookup_signature(&ctx.title, &ctx.artist));
         let cache_key = track_cache_key(&cache_sig, ctx.duration, pcfg);
 
         // Tier 0: Permanent user manual .lrc/.ttml override
@@ -1533,6 +1557,7 @@ impl LyricsFetcher {
         let client = self.http_client();
         crate::logger::log_info(&format!("Lookup start provider_mask={:05b} bypass_cache={bypass_cache}", pcfg.bitmask()));
         let resolved = resolver::resolve_local_and_catalog(&client, &ctx, bypass_cache).await;
+        let amll_index_ready = !pcfg.enable_amll || tokio::task::spawn_blocking(crate::providers::amll::has_index_on_disk).await.unwrap_or(false);
         let race = self
             .run_provider_race(&client, &resolved, ctx.duration, pcfg)
             .await;
@@ -1545,13 +1570,14 @@ impl LyricsFetcher {
                 .into_iter()
                 .map(|c| annotate_resolved(c, &resolved))
                 .collect();
-            let ck_save = cache_key.clone();
-            let ann_save = annotated.clone();
-            let cands_save = annotated_cands.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                save_cached(&ck_save, &ann_save, &cands_save);
-            })
-            .await;
+            if can_persist_positive_match(pcfg.enable_amll, amll_index_ready, &annotated.provider) {
+                let ck_save = cache_key.clone();
+                let ann_save = annotated.clone();
+                let cands_save = annotated_cands.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    save_cached(&ck_save, &ann_save, &cands_save);
+                }).await;
+            }
             return MatchOutcome {
                 resolved_title: resolved.canonical_title,
                 resolved_artist: resolved.canonical_artist,

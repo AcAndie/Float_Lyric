@@ -6,3 +6,5 @@ Từ phản hồi 0:20 và 1:05 bài đầu SvMyoe4aaOg. Bản H2O Remix ghép L
 clock.rs nội suy .62–1.65, ngoài khoảng chạy rate rồi đổi neo. Nếu chương bắt đầu ở 0, giây 20 ánh xạ về 0 sau clamp, giây 65 khoảng 64.37. Gần 163.73s nhảy 10.36 giây lời. Đây là lỗi hình học xác định được, chưa chứng minh mọi lệch do cùng nguyên nhân. Pause có thể tạm sửa drift video độc lập. Extension trước đây chặn cả timed lẫn live CC khi ở tracklist. Ca vapbGmiF7I0 cần kiểm tra riêng. Không thay đổi dữ liệu trên máy để tạo fixture.
 
 [Plan và tiến độ](../plans/2027-01-01-project2.5-adaptive-alignment.md)
+
+Cập nhật 02/01/2027: [Task 2.3 — H7](../reports/2027-01-02-stabilization-task-2.3.md) sửa miền local slope và inverse/occurrence, giữ kiểm thử từ chối cấu trúc thiếu bằng chứng. Ca thực có độ dốc ngoài dải hoặc thiếu neo vẫn cần kiểm chứng nghe và H4/H5 ở 2.4.

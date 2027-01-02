@@ -229,6 +229,10 @@ pub fn stagger_flow_x(candidate: f32, prev1: Option<f32>, prev2: Option<f32>) ->
 /// 2. Each line's words stay contiguous in `bubbles` (preserving `word_start_idx..word_end_idx` for Karaoke).
 /// 3. `bubbles` is strictly monotonic in `start_time` (safe for `partition_point` in KineticBurst).
 pub(crate) fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
+    finalize_with_timing_floor(synced, 0.045, 0.06);
+}
+
+fn finalize_with_timing_floor(synced: &mut SyncedLyrics, start_spacing: f64, end_floor: f64) {
     if synced.lines.len() > 1 {
         let mut order: Vec<usize> = (0..synced.lines.len()).collect();
         order.sort_by(|&a, &b| {
@@ -275,16 +279,16 @@ pub(crate) fn finalize_synced_lyrics(synced: &mut SyncedLyrics) {
 
         for i in 1..synced.bubbles.len() {
             let prev_start = synced.bubbles[i - 1].start_time;
-            if synced.bubbles[i].start_time < prev_start + 0.045 {
-                synced.bubbles[i].start_time = prev_start + 0.045;
+            if synced.bubbles[i].start_time < prev_start + start_spacing {
+                synced.bubbles[i].start_time = prev_start + start_spacing;
             }
-            if synced.bubbles[i].end_time < synced.bubbles[i].start_time + 0.06 {
-                synced.bubbles[i].end_time = synced.bubbles[i].start_time + 0.06;
+            if synced.bubbles[i].end_time < synced.bubbles[i].start_time + end_floor {
+                synced.bubbles[i].end_time = synced.bubbles[i].start_time + end_floor;
             }
             let next_start = synced.bubbles[i].start_time;
             if synced.bubbles[i - 1].end_time > next_start {
                 synced.bubbles[i - 1].end_time =
-                    next_start.max(synced.bubbles[i - 1].start_time + 0.045);
+                    next_start.max(synced.bubbles[i - 1].start_time + start_spacing);
             }
         }
     }
@@ -406,6 +410,16 @@ pub(crate) fn push_line_bubbles(
     line_idx: usize,
     timed_words: Vec<(String, f64, f64)>,
 ) {
+    push_line_bubbles_with_floor(bubbles, global_idx, line_idx, timed_words, 0.06);
+}
+
+fn push_line_bubbles_with_floor(
+    bubbles: &mut Vec<LyricWordBubble>,
+    global_idx: &mut usize,
+    line_idx: usize,
+    timed_words: Vec<(String, f64, f64)>,
+    end_floor: f64,
+) {
     let count = timed_words.len();
     if count == 0 {
         return;
@@ -428,7 +442,7 @@ pub(crate) fn push_line_bubbles(
             id: (*global_idx + 1) as u64,
             text: w_text,
             start_time: ws,
-            end_time: we.max(ws + 0.06),
+            end_time: we.max(ws + end_floor),
             line_index: line_idx,
             emphasis,
             flow_x,
@@ -534,7 +548,6 @@ fn strip_inline_timestamps(text: &str) -> String {
             if let Some(rel_end) = text[i..].find('>') {
                 let tag = &text[i + 1..i + rel_end];
                 if parse_mmss(tag).is_some() {
-                    out.push(' ');
                     i += rel_end + 1;
                     continue;
                 }
@@ -632,7 +645,7 @@ pub fn parse_lrc_lines(lrc_text: &str) -> Vec<ParsedLrcLine> {
             if let Some(rel_end) = trimmed[pos..].find(']') {
                 let tag = &trimmed[pos + 1..pos + rel_end];
                 if let Some(ts) = parse_mmss(tag) {
-                    timestamps.push((ts - offset_sec).max(0.0));
+                    timestamps.push(ts);
                     pos += rel_end + 1;
                     while pos < bytes.len() && bytes[pos] == b' ' {
                         pos += 1;
@@ -646,7 +659,8 @@ pub fn parse_lrc_lines(lrc_text: &str) -> Vec<ParsedLrcLine> {
             continue;
         }
         let content = trimmed[pos..].trim();
-        if content.is_empty() {
+        // Ignore non-vocal rows before pairing bilingual timestamps.
+        if split_line_into_words(content).is_empty() {
             continue;
         }
         for ts in timestamps {
@@ -656,15 +670,21 @@ pub fn parse_lrc_lines(lrc_text: &str) -> Vec<ParsedLrcLine> {
 
     raw_lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Merge bilingual lines sharing the same timestamp (<50ms) into primary + secondary
+    // Group on authored timestamps BEFORE applying offset/clamping. Two enhanced
+    // rows are independently timed primary lines, even at the same timestamp.
     let mut parsed: Vec<ParsedLrcLine> = Vec::new();
     for (ts, content) in raw_lines {
         if let Some(prev) = parsed.last_mut() {
             if (ts - prev.start_time).abs() < 0.05 {
-                if prev.secondary.is_none() && content != prev.primary {
-                    prev.secondary = Some(content);
+                if content == prev.primary || prev.secondary.as_deref() == Some(&content) {
+                    continue;
                 }
-                continue;
+                let both_enhanced = lrc_has_enhanced_word_tags(&prev.primary)
+                    && lrc_has_enhanced_word_tags(&content);
+                if prev.secondary.is_none() && !both_enhanced {
+                    prev.secondary = Some(content);
+                    continue;
+                }
             }
         }
         parsed.push(ParsedLrcLine {
@@ -672,6 +692,9 @@ pub fn parse_lrc_lines(lrc_text: &str) -> Vec<ParsedLrcLine> {
             primary: content,
             secondary: None,
         });
+    }
+    for line in &mut parsed {
+        line.start_time = (line.start_time - offset_sec).max(0.0);
     }
 
     parsed
@@ -694,70 +717,56 @@ fn find_next_enhanced_tag(raw: &str, from: usize) -> usize {
     raw.len()
 }
 
+// A terminal empty timestamp is an explicit end marker. Consecutive tags
+// allow an authored gap between words without inserting visible characters.
 fn parse_enhanced_line_words(
     raw_text: &str,
+    line_start_time: f64,
     line_end_time: f64,
     offset_sec: f64,
-) -> Vec<(String, f64, f64)> {
-    let mut segs: Vec<(f64, String)> = Vec::new();
-    let mut i = 0;
-    let bytes = raw_text.as_bytes();
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(rel_end) = raw_text[i..].find('>') {
-                let tag = &raw_text[i + 1..i + rel_end];
-                if let Some(ts) = parse_mmss(tag) {
-                    let text_start = i + rel_end + 1;
-                    let text_end = find_next_enhanced_tag(raw_text, text_start);
-                    let seg_text = raw_text[text_start..text_end].trim();
-                    if !seg_text.is_empty() {
-                        segs.push(((ts - offset_sec).max(0.0), seg_text.to_string()));
-                    }
-                    i = text_end;
-                    continue;
-                }
-            }
-        }
-        let ch = raw_text[i..].chars().next().unwrap();
-        i += ch.len_utf8();
+) -> (Vec<(String, f64, f64)>, Option<f64>) {
+    let first = find_next_enhanced_tag(raw_text, 0);
+    if first == raw_text.len() {
+        return (Vec::new(), None);
     }
-
-    if segs.is_empty() {
-        return Vec::new();
+    let mut segs = vec![(line_start_time, &raw_text[..first])];
+    let mut pos = first;
+    while pos < raw_text.len() {
+        let close = pos + raw_text[pos..].find('>').expect("validated timing tag");
+        let ts = parse_mmss(&raw_text[pos + 1..close]).expect("validated timestamp");
+        let next = find_next_enhanced_tag(raw_text, close + 1);
+        segs.push(((ts - offset_sec).max(0.0), &raw_text[close + 1..next]));
+        pos = next;
     }
+    let explicit_end = segs.last().filter(|(_, text)| text.trim().is_empty()).map(|(ts, _)| *ts);
 
     let mut result = Vec::new();
-    for idx in 0..segs.len() {
-        let (start, ref txt) = segs[idx];
-        let end = if idx + 1 < segs.len() {
-            segs[idx + 1].0.max(start + 0.14)
-        } else {
-            line_end_time.max(start + 0.45)
-        };
-
+    for (idx, &(start, txt)) in segs.iter().enumerate() {
         let sub_words = split_line_into_words(txt);
-        if sub_words.len() <= 1 {
-            if let Some(w) = sub_words.into_iter().next() {
-                result.push((w, start, end));
-            }
+        if sub_words.is_empty() {
             continue;
         }
-
+        let end = segs.get(idx + 1).map_or_else(
+            || line_end_time.max(start + 0.45),
+            |(next, _)| next.max(start + 0.001),
+        );
+        if sub_words.len() == 1 {
+            result.push((sub_words.into_iter().next().unwrap(), start, end));
+            continue;
+        }
         let weights: Vec<f64> = sub_words
             .iter()
             .map(|w| (w.chars().count() as f64 + 1.0).max(2.0))
             .collect();
         let total_w: f64 = weights.iter().sum();
-        let span = (end - start).max(0.08);
         let mut cursor = start;
         for (w, weight) in sub_words.into_iter().zip(weights) {
-            let dur = (weight / total_w) * span;
+            let dur = (weight / total_w) * (end - start);
             result.push((w, cursor, cursor + dur));
             cursor += dur;
         }
     }
-    result
+    (result, explicit_end)
 }
 
 /// Vietnamese whitespace tokens are usually syllables. Retain a weak length prior
@@ -771,6 +780,7 @@ pub(crate) fn vietnamese_duration_weight(word: &str, pause_bonus: f64) -> f64 {
 pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics {
     let offset_sec = extract_lrc_offset_ms(lrc_text) / 1000.0;
     let parsed = parse_lrc_lines(lrc_text);
+    let mut has_enhanced = false;
 
     let mut bubbles = Vec::new();
     let mut lines = Vec::new();
@@ -793,15 +803,16 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
         let line_end = start + line_vocal_span;
         let word_start_idx = bubbles.len();
 
-        let enhanced = parse_enhanced_line_words(text, line_end, offset_sec);
+        let (enhanced, explicit_end) = parse_enhanced_line_words(text, start, line_end, offset_sec);
         if !enhanced.is_empty() {
             let enhanced_end = enhanced
                 .last()
                 .map(|&(_, _, we)| we)
                 .unwrap_or(line_end)
-                .max(line_end);
+                .max(explicit_end.unwrap_or(line_end));
             let line_idx = lines.len();
-            push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, enhanced);
+            has_enhanced = true;
+            push_line_bubbles_with_floor(&mut bubbles, &mut global_idx, line_idx, enhanced, 0.001);
             let clean_primary = clean_display_line(text);
             let clean_sec = parsed[i]
                 .secondary
@@ -879,7 +890,13 @@ pub fn parse_lrc_full(lrc_text: &str, total_duration_hint: f64) -> SyncedLyrics 
     }
 
     let mut synced = SyncedLyrics { bubbles, lines };
-    finalize_synced_lyrics(&mut synced);
+    if has_enhanced {
+        // Authored word-level tags have finer resolution than the synthetic
+        // pacing floor. Preserve them while still enforcing monotonic order.
+        finalize_with_timing_floor(&mut synced, 0.001, 0.001);
+    } else {
+        finalize_synced_lyrics(&mut synced);
+    }
     synced
 }
 
@@ -902,6 +919,9 @@ pub fn parse_youtube_captions_full(cues: &[YoutubeCaptionCue]) -> SyncedLyrics {
 
     for i in 0..sorted.len() {
         let cue = &sorted[i];
+        if split_line_into_words(&cue.text).is_empty() {
+            continue;
+        }
         let cue_start = cue.start_ms / 1000.0;
         let next_start = sorted.get(i + 1).map(|n| n.start_ms / 1000.0);
         let raw_dur = if cue.duration_ms.is_finite() && cue.duration_ms > 100.0 {
@@ -1089,6 +1109,9 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
         })
         .sum();
 
+    let word_count: usize = parsed_lines.iter().map(|(_, ws)| ws.len()).sum();
+    let min_step = 0.08_f64.min(active_span / word_count as f64);
+    let weighted_span = (active_span - min_step * word_count as f64).max(0.0);
     let mut cursor = intro_pad;
     let mut bubbles = Vec::new();
     let mut lines = Vec::new();
@@ -1099,7 +1122,6 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
         let line_start = cursor;
         let mut timed = Vec::with_capacity(words.len());
 
-        let max_end_bound = (intro_pad + active_span).max(intro_pad + 1.0);
         for word in words {
             let pause = if word.ends_with([',', ';', '.', '!', '?']) {
                 2.0
@@ -1107,12 +1129,12 @@ pub fn parse_plain_lyrics_full(plain_text: &str, duration: f64) -> SyncedLyrics 
                 0.0
             };
             let weight = (word.chars().count() as f64 + 1.5 + pause).max(2.5);
-            let seg_dur = ((weight / total_w) * active_span).max(0.08);
-            let next_cursor = (cursor + seg_dur).min(max_end_bound);
-            timed.push((word, cursor, next_cursor.max(cursor + 0.05)));
+            let seg_dur = min_step + (weight / total_w) * weighted_span;
+            let next_cursor = cursor + seg_dur;
+            timed.push((word, cursor, next_cursor));
             cursor = next_cursor;
         }
-        push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, timed);
+        push_line_bubbles_with_floor(&mut bubbles, &mut global_idx, line_idx, timed, 0.0);
 
         lines.push(SyncedLine {
             start_time: line_start,
@@ -1189,6 +1211,9 @@ fn group_timed_syllables(raw_tokens: Vec<(String, f64, f64)>) -> Vec<(String, f6
         };
 
     for (tok, st, en) in raw_tokens {
+        // The display path already removes music-note/bullet markers. Match it
+        // here without trimming meaningful whitespace between timed syllables.
+        let tok = tok.replace(['\u{266a}', '\u{266b}', '\u{2022}'], " ");
         if tok.is_empty() {
             continue;
         }
@@ -1324,6 +1349,10 @@ pub fn parse_yrc_full(yrc_text: &str, tlyric: Option<&str>) -> SyncedLyrics {
             i += ch.len_utf8();
         }
 
+        let display = clean_display_line(&full_text);
+        if split_line_into_words(&display).is_empty() {
+            continue;
+        }
         let words = group_timed_syllables(raw_tokens);
         if words.is_empty() {
             continue;
@@ -1332,7 +1361,6 @@ pub fn parse_yrc_full(yrc_text: &str, tlyric: Option<&str>) -> SyncedLyrics {
         let line_idx = lines.len();
         push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
-        let display = clean_display_line(&full_text);
         if !display.is_empty() {
             lines.push(SyncedLine {
                 start_time: line_start,
@@ -1461,6 +1489,10 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
             i += ch.len_utf8();
         }
 
+        let display = clean_display_line(&full_text);
+        if split_line_into_words(&display).is_empty() {
+            continue;
+        }
         let words = group_timed_syllables(raw_tokens);
         if words.is_empty() {
             continue;
@@ -1470,7 +1502,6 @@ pub fn parse_krc_full(krc_text: &str) -> SyncedLyrics {
         let line_idx = lines.len();
         push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
-        let display = clean_display_line(&full_text);
         if !display.is_empty() {
             kept_raw_indices.push(this_raw_idx);
             lines.push(SyncedLine {
@@ -1659,6 +1690,18 @@ fn xml_ttm_role<'a>(node: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
         .or_else(|| node.attributes().find(|a| a.name() == "role").map(|a| a.value()))
 }
 
+// A timed wrapper is not a word if it contains more precise primary timings.
+// Do not let translated, romanized or background timing trigger subdivision.
+fn has_timed_primary_span(node: roxmltree::Node<'_, '_>) -> bool {
+    node.children().any(|child| {
+        child.is_element()
+            && child.tag_name().name() == "span"
+            && !matches!(xml_ttm_role(child), Some("x-translation" | "x-roman" | "x-bg"))
+            && (child.attribute("begin").and_then(parse_ttml_time).is_some()
+                || has_timed_primary_span(child))
+    })
+}
+
 struct TtmlParagraphAcc {
     raw_tokens: Vec<(String, f64, f64)>,
     full_text: String,
@@ -1673,9 +1716,46 @@ impl TtmlParagraphAcc {
             if !last.0.ends_with(' ') {
                 last.0.push(' ');
             }
+        } else if !self.leading_text.is_empty() && !self.leading_text.ends_with(' ') {
+            self.leading_text.push(' ');
         }
         if !self.full_text.is_empty() && !self.full_text.ends_with(' ') {
             self.full_text.push(' ');
+        }
+    }
+
+    // Return true for a complete non-primary subtree. The timed-leaf path
+    // collects primary text separately, so it must also retain nested secondary.
+    fn collect_secondary(&mut self, node: roxmltree::Node<'_, '_>) -> bool {
+        let role = xml_ttm_role(node);
+        if role == Some("x-bg") {
+            return true;
+        }
+        if !matches!(role, Some("x-translation" | "x-roman")) {
+            return false;
+        }
+        let mut buf = String::new();
+        for sub in node.descendants().filter(|d| d.is_text()) {
+            if let Some(t) = sub.text() {
+                buf.push_str(t);
+            }
+        }
+        let clean = clean_display_line(&buf);
+        if !clean.is_empty() {
+            if role == Some("x-translation") {
+                self.translations.push((xml_lang_attr(node).map(str::to_string), clean));
+            } else if self.roman.is_none() {
+                self.roman = Some(clean);
+            }
+        }
+        true
+    }
+
+    fn collect_nested_secondaries(&mut self, node: roxmltree::Node<'_, '_>) {
+        for child in node.children().filter(|n| n.is_element()) {
+            if !self.collect_secondary(child) {
+                self.collect_nested_secondaries(child);
+            }
         }
     }
 
@@ -1732,39 +1812,13 @@ impl TtmlParagraphAcc {
                 continue;
             }
 
-            match xml_ttm_role(child) {
-                Some("x-translation") => {
-                    let mut buf = String::new();
-                    for sub in child.descendants().filter(|d| d.is_text()) {
-                        if let Some(t) = sub.text() {
-                            buf.push_str(t);
-                        }
-                    }
-                    let clean = clean_display_line(&buf);
-                    if !clean.is_empty() {
-                        let lang = xml_lang_attr(child).map(str::to_string);
-                        self.translations.push((lang, clean));
-                    }
-                    continue;
-                }
-                Some("x-roman") => {
-                    let mut buf = String::new();
-                    for sub in child.descendants().filter(|d| d.is_text()) {
-                        if let Some(t) = sub.text() {
-                            buf.push_str(t);
-                        }
-                    }
-                    let clean = clean_display_line(&buf);
-                    if !clean.is_empty() && self.roman.is_none() {
-                        self.roman = Some(clean);
-                    }
-                    continue;
-                }
-                Some("x-bg") => {
-                    // Cleanly skips entire nested background-vocal subtree without breaking outer <p>!
-                    continue;
-                }
-                _ => {}
+            if self.collect_secondary(child) {
+                continue;
+            }
+
+            if has_timed_primary_span(child) {
+                self.walk_children(child);
+                continue;
             }
 
             if let Some(ws) = child.attribute("begin").and_then(parse_ttml_time) {
@@ -1775,6 +1829,7 @@ impl TtmlParagraphAcc {
                     .max(ws + 0.08);
                 let mut text_piece = String::new();
                 collect_xml_text(child, &mut text_piece);
+                self.collect_nested_secondaries(child);
                 if !text_piece.is_empty() {
                     if !self.leading_text.is_empty() {
                         let prefix = std::mem::take(&mut self.leading_text);
@@ -1877,7 +1932,7 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
         };
 
         let display = clean_display_line(&acc.full_text);
-        if display.is_empty() || words.is_empty() {
+        if split_line_into_words(&display).is_empty() || words.is_empty() {
             continue;
         }
 
@@ -1911,56 +1966,142 @@ fn format_lrc_ts(sec: f64) -> String {
     format!("{mins:02}:{secs:02}.{cs:02}")
 }
 
-/// Exports the current synced lyrics warped through `time_map` as Enhanced LRC (`[mm:ss.xx]<mm:ss.xx>word`),
-/// allowing users to permanently save a Remix / Speed Up / Tap-Sync alignment to `%APPDATA%\FloatLyric\overrides`.
+/// Failure is explicit: callers must not replace an existing override with partial output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarpExportError {
+    InvalidMap,
+    InvalidLyrics,
+    Boundary,
+    AmbiguousHold,
+    NoPlayableLines,
+}
+
+impl std::fmt::Display for WarpExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMap => "Bản đồ thời gian không hợp lệ",
+            Self::InvalidLyrics => "Dữ liệu lời hoặc thời gian không hợp lệ",
+            Self::Boundary => "Đoạn lặp/cắt/nghỉ chia giữa câu; cần neo rõ hơn",
+            Self::AmbiguousHold => "Hai neo cùng mốc lời: chưa rõ lặp hay nghỉ; hãy thêm neo xác định đoạn phát",
+            Self::NoPlayableLines => "Không có câu lời trong đoạn phát",
+        })
+    }
+}
+
+/// Exports vocal occurrences in playback order, with every repeat and no skipped rows.
+/// A line crossing a discontinuity cannot safely be written as a whole line.
+/// The media duration bounds the extrapolated tail when known.
 pub fn export_warped_lrc(
     lines: &[SyncedLine],
     bubbles: &[LyricWordBubble],
     time_map: &crate::clock::LyricTimeMap,
-) -> String {
-    let mut out = String::with_capacity(lines.len() * 48);
-    let mut prev_line_media = -1.0f64;
-    for line in lines {
-        let mut line_media = time_map.lyric_to_media(line.start_time);
-        // Prevent consecutive clamped lines (e.g. multiple lines hitting 00:00.00 on negative offset)
-        // from falling inside `parse_lrc_lines`'s 0.05s bilingual merge window and getting merged/dropped!
-        if line_media <= prev_line_media + 0.055 {
-            line_media = prev_line_media + 0.06;
+    media_duration: Option<f64>,
+) -> Result<String, WarpExportError> {
+    let runs = time_map.playback_runs().ok_or(WarpExportError::InvalidMap)?;
+    // An equal-lyric anchor pair is the explicit hold encoding used by Audio DSP.
+    // Manual/legacy pairs can instead mean a repeated chorus, so do not guess
+    // and persist a potentially wrong silent interval.
+    if time_map.effective_auto_sync_source() != crate::clock::AutoSyncSource::AudioDsp
+        && time_map.anchors.windows(2).any(|p| (p[1].lyric_sec - p[0].lyric_sec).abs() < 1e-8)
+    {
+        return Err(WarpExportError::AmbiguousHold);
+    }
+    let limit = media_duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(f64::INFINITY);
+    let mut occurrences = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let words = bubbles.get(line.word_start_idx..line.word_end_idx).ok_or(WarpExportError::InvalidLyrics)?;
+        if !line.start_time.is_finite() || !line.end_time.is_finite()
+            || line.end_time < line.start_time
+            || words.iter().any(|w| !w.start_time.is_finite() || !w.end_time.is_finite() || w.end_time < w.start_time)
+        {
+            return Err(WarpExportError::InvalidLyrics);
         }
-        prev_line_media = line_media;
-        let ts = format_lrc_ts(line_media);
-        let words = bubbles
-            .get(line.word_start_idx..line.word_end_idx)
-            .unwrap_or(&[]);
-
-        if words.len() > 1 {
-            out.push('[');
-            out.push_str(&ts);
-            out.push_str("] ");
-            let mut prev_word_t = line_media;
-            for (i, w) in words.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
+        for (run_idx, run) in runs.iter().enumerate() {
+            if let Some(start) = run.onset(line.start_time) {
+                if start < limit {
+                    occurrences.push((start, index, run_idx));
                 }
-                let mut wt_sec = time_map.lyric_to_media(w.start_time).max(prev_word_t);
-                if i > 0 && wt_sec <= prev_word_t + 0.005 {
-                    wt_sec = prev_word_t + 0.01;
-                }
-                prev_word_t = wt_sec;
-                let wt = format_lrc_ts(wt_sec);
-                out.push('<');
-                out.push_str(&wt);
-                out.push_str("> ");
-                out.push_str(&w.text);
+            } else if words.iter().any(|w| run.onset(w.start_time).is_some_and(|t| t >= 0.0 && t < limit)) {
+                // A jump lands inside a line, not at its onset. Do not silently
+                // omit the remaining audible words or replay its skipped prefix.
+                return Err(WarpExportError::Boundary);
             }
-            out.push('\n');
-        } else {
-            out.push('[');
-            out.push_str(&ts);
-            out.push_str("] ");
-            out.push_str(&line.text);
-            out.push('\n');
         }
+    }
+    if occurrences.is_empty() {
+        return Err(WarpExportError::NoPlayableLines);
+    }
+    occurrences.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut out = String::with_capacity(occurrences.len() * 48);
+    for (line_media, index, run_idx) in occurrences {
+        let line = &lines[index];
+        let run = &runs[run_idx];
+        let words = &bubbles[line.word_start_idx..line.word_end_idx];
+        let ts = format_lrc_ts(line_media);
+        // Validate even when the serializer needs the display-only fallback.
+        // Never stretch an audible word across a discontinuity or media end.
+        for word in words {
+            let start = run.onset(word.start_time).ok_or(WarpExportError::Boundary)?;
+            let end = run.endpoint(word.end_time).ok_or(WarpExportError::Boundary)?;
+            if start >= limit || end > limit + 1e-8 {
+                return Err(WarpExportError::Boundary);
+            }
+        }
+        // A line's estimated envelope may extend beyond its last audible word.
+        // Clip that envelope at the boundary only when all words are represented.
+        let mapped_end = match run.endpoint(line.end_time) {
+            Some(end) if end <= limit => end,
+            _ if !words.is_empty() => run.media_end().min(limit),
+            _ => return Err(WarpExportError::Boundary),
+        };
+
+        out.push('[');
+        out.push_str(&ts);
+        out.push_str("] ");
+        let mut ranges = Vec::with_capacity(words.len());
+        let mut pos = 0;
+        // Locate exact word occurrences left-to-right in original display text.
+        for word in words {
+            let Some(rel) = line.text[pos..].find(&word.text) else {
+                ranges.clear();
+                break;
+            };
+            let end = pos + rel + word.text.len();
+            ranges.push(pos..end);
+            pos = end;
+        }
+        let mut last_end = line_media;
+        let has_ranges = !ranges.is_empty();
+        if has_ranges {
+            let last = ranges.len() - 1;
+            ranges[last].end = line.text.len();
+            for (word, range) in words.iter().zip(ranges) {
+                let start = run.onset(word.start_time).ok_or(WarpExportError::Boundary)?.max(last_end);
+                let end = run.endpoint(word.end_time).ok_or(WarpExportError::Boundary)?.max(start);
+                out.push('<');
+                out.push_str(&format_lrc_ts(start));
+                out.push('>');
+                out.push_str(&line.text[range]);
+                out.push('<');
+                out.push_str(&format_lrc_ts(end));
+                out.push('>');
+                last_end = end;
+            }
+        } else {
+            // If a provider's kinetic tokens do not match the display exactly,
+            // keep the complete line rather than inventing or dropping text.
+            out.push('<');
+            out.push_str(&ts);
+            out.push('>');
+            out.push_str(&line.text);
+        }
+        let line_end = mapped_end.max(last_end);
+        if !has_ranges || format_lrc_ts(line_end) != format_lrc_ts(last_end) {
+            out.push('<');
+            out.push_str(&format_lrc_ts(line_end));
+            out.push('>');
+        }
+        out.push('\n');
 
         if let Some(ref sec) = line.secondary {
             if !sec.trim().is_empty() {
@@ -1972,7 +2113,7 @@ pub fn export_warped_lrc(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Auto-detects format (`Ttml` / `Yrc` / `Krc` / `Lrc` / `Plain`) for dropped files or cached strings.
@@ -2038,3 +2179,6 @@ pub const SHOWCASE_ENHANCED_LRC: &str = r#"
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fixtures;

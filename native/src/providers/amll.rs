@@ -8,7 +8,7 @@ use crate::logger;
 use crate::lyrics::MatchedLyrics;
 use crate::providers::metadata::{score_lyric_candidate, ScriptLang};
 use crate::providers::{
-    artist_similarity, is_definitive_http_miss, is_version_mismatch, strip_vietnamese_diacritics,
+    artist_similarity, is_definitive_http_miss, is_version_mismatch, normalize_metadata, tokenize,
     token_similarity, version_tag_penalty,
 };
 use serde_json::Value;
@@ -51,6 +51,10 @@ pub struct AmllProvider {
 
 fn index_cache_path() -> PathBuf {
     app_data_dir().join("amll_index.jsonl")
+}
+
+pub(crate) fn has_index_on_disk() -> bool {
+    index_cache_path().metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
 fn etag_cache_path() -> PathBuf {
@@ -190,7 +194,9 @@ fn score_amll_entry(
         return None;
     }
 
-    best_score -= version_tag_penalty(&format!("{} {}", entry.music_name, entry.album), query_tags);
+    let label = format!("{} | {}", entry.music_name, entry.album);
+    if !super::version_candidate_compatible(&label, query_tags, true) { return None; }
+    best_score -= version_tag_penalty(&label, query_tags);
     let floor = if query_tags.is_empty() {
         620.0
     } else if best_title_sim >= 0.78 {
@@ -205,43 +211,10 @@ fn score_amll_entry(
     }
 }
 
-/// Extracts fast lowercase raw anchors (for CJK & accented exact matches) AND ASCII-folded anchors
-/// (for unaccented Vietnamese/European queries like `"Lac Troi"` matching `"Lạc Trôi"` in the index).
-fn extract_prefilter_anchors(hyps: &[(String, String)]) -> (Vec<String>, Vec<String>) {
-    let mut raw_anchors: Vec<String> = Vec::new();
-    let mut folded_anchors: Vec<String> = Vec::new();
-    for (ht, _) in hyps.iter().take(5) {
-        for tok in ht.split_whitespace() {
-            let lower = tok
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase();
-            if lower.chars().count() >= 2 && !raw_anchors.contains(&lower) {
-                raw_anchors.push(lower);
-            }
-        }
-        let folded = strip_vietnamese_diacritics(ht);
-        let mut short_folded: Vec<String> = Vec::new();
-        for tok in folded.split_whitespace() {
-            if tok.len() >= 3 && tok.is_ascii() && !folded_anchors.contains(&tok.to_string()) {
-                folded_anchors.push(tok.to_string());
-            } else if tok.len() == 2 && tok.is_ascii() && !short_folded.contains(&tok.to_string()) {
-                short_folded.push(tok.to_string());
-            }
-        }
-        // Handle short 2-char Vietnamese titles like "Di Ve", "Mo Ho", "Lo Do", "Co Le"
-        if folded_anchors.is_empty() {
-            folded_anchors.extend(short_folded);
-        }
-    }
-    (raw_anchors, folded_anchors)
-}
-
-#[inline]
-fn has_accented_latin(s: &str) -> bool {
-    s.chars().any(|c| {
-        let u = c as u32;
-        (0x00C0..=0x024F).contains(&u) || (0x1E00..=0x1EFF).contains(&u)
-    })
+/// Every hypothesis contributing to scoring contributes normalized anchors.
+/// Even short numeric/one-character titles must remain searchable.
+fn extract_prefilter_anchors(hyps: &[(String, String)]) -> HashSet<String> {
+    hyps.iter().take(5).flat_map(|(title, _)| tokenize(title)).collect()
 }
 
 /// Zero-persistent-RAM streaming search over `amll_index.jsonl` via `BufReader`.
@@ -263,7 +236,7 @@ fn stream_find_top_amll_scored<R: BufRead>(
     query_tags: &HashSet<&'static str>,
     limit: usize,
 ) -> Vec<(AmllIndexEntry, f64, f64)> {
-    let (raw_anchors, folded_anchors) = extract_prefilter_anchors(hyps);
+    let anchors = extract_prefilter_anchors(hyps);
     let mut top: Vec<(AmllIndexEntry, f64, f64, f64)> = Vec::with_capacity(limit + 1);
 
     for line_res in reader.lines() {
@@ -273,23 +246,14 @@ fn stream_find_top_amll_scored<R: BufRead>(
         if line.len() < 16 {
             continue;
         }
-        if !raw_anchors.is_empty() || !folded_anchors.is_empty() {
-            let lower_line = line.to_lowercase();
-            let raw_hit = raw_anchors.iter().any(|a| lower_line.contains(a.as_str()));
-            if !raw_hit {
-                // Only fold diacritics on lines containing Latin/Vietnamese extended chars
-                // (skips 95%+ of pure ASCII & CJK lines cleanly while catching "Lac Troi" -> "Lạc Trôi")
-                let folded_hit = !folded_anchors.is_empty()
-                    && has_accented_latin(&line)
-                    && {
-                        let folded_line = strip_vietnamese_diacritics(&line);
-                        folded_anchors
-                            .iter()
-                            .any(|a| folded_line.contains(a.as_str()))
-                    };
-                if !folded_hit {
-                    continue;
-                }
+        // Fast raw substring path. Escaped JSON must be decoded before exclusion.
+        if !anchors.is_empty() && !line.contains('\\') {
+            let lower = line.to_lowercase();
+            let hit = anchors.iter().any(|a| lower.contains(a));
+            if !hit {
+                if line.is_ascii() { continue; }
+                let normalized = normalize_metadata(&line);
+                if !anchors.iter().any(|a| normalized.contains(a)) { continue; }
             }
         }
         let Some(entry) = parse_amll_index_line(&line) else {
@@ -338,13 +302,11 @@ fn stream_find_top_amll_on_disk(
     hyps: &[(String, String)],
     query_tags: &HashSet<&'static str>,
     limit: usize,
-) -> Vec<(AmllIndexEntry, f64, f64)> {
-    let _read_guard = amll_index_rwlock().read().ok();
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
+) -> Option<Vec<(AmllIndexEntry, f64, f64)>> {
+    let _read_guard = amll_index_rwlock().read().ok()?;
+    let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(32 * 1024, file);
-    stream_find_top_amll_scored(reader, hyps, query_tags, limit)
+    Some(stream_find_top_amll_scored(reader, hyps, query_tags, limit))
 }
 
 impl AmllProvider {
@@ -409,7 +371,7 @@ impl AmllProvider {
         let cache_path = index_cache_path();
         let has_index = tokio::task::spawn_blocking({
             let p = cache_path.clone();
-            move || p.is_file()
+            move || p.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
         })
         .await
         .unwrap_or(false);
@@ -419,44 +381,42 @@ impl AmllProvider {
         }
 
         let query_tags_for_scan = query_tags.clone();
-        let top_entries = tokio::task::spawn_blocking(move || {
+        let Ok(Some(top_entries)) = tokio::task::spawn_blocking(move || {
             stream_find_top_amll_on_disk(&cache_path, &hyps, &query_tags_for_scan, 3)
-        })
-        .await
-        .unwrap_or_default();
+        }).await else { return (false, None); };
 
         if top_entries.is_empty() {
             return (true, None);
         }
 
         let target_dur = if duration > 5.0 { Some(duration) } else { None };
-        let mut any_http_ok = false;
+        let mut completion = super::LookupCompletion::new();
         let mut best_match: Option<MatchedLyrics> = None;
 
         for (entry, t_sim, a_sim) in top_entries {
             let encoded = percent_encode_path_segment(&entry.raw_file);
             let url = format!("{AMLL_RAW_BASE_URL}{encoded}");
             let Ok(res) = client.get(&url).send().await else {
+                completion.record(false);
                 continue;
             };
             if !res.status().is_success() {
-                if is_definitive_http_miss(res.status()) {
-                    any_http_ok = true;
-                }
+                completion.record(is_definitive_http_miss(res.status()));
                 continue;
             }
             let Ok(ttml) =
                 crate::providers::resolver::read_response_text_bounded(res, 2 * 1024 * 1024).await
             else {
+                completion.record(false);
                 continue;
             };
-            any_http_ok = true;
             if !ttml.contains("<tt") || !ttml.contains("<p") {
+                completion.record(false);
                 continue;
             }
 
             let ttml_dur = estimate_ttml_duration(&ttml);
-            let cand_label = format!("{} {}", entry.music_name, entry.album);
+            let cand_label = format!("{} | {}", entry.music_name, entry.album);
             let version_mismatch = is_version_mismatch(&cand_label, &query_tags);
             let a_sim_opt = if entry.artists.is_empty() {
                 None
@@ -504,12 +464,13 @@ impl AmllProvider {
                 let strong_hit = candidate.match_score >= 920.0 && good_dur_match;
                 best_match = Some(candidate);
                 if strong_hit {
+                    completion.record(false);
                     break;
                 }
             }
         }
 
-        (any_http_ok, best_match)
+        (completion.is_complete(), best_match)
     }
 }
 

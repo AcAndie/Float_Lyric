@@ -264,13 +264,13 @@ fn test_provider_priority_tiebreaker_and_catalog_parsers() {
     assert_eq!(picked.provider, "qqmusic");
 
     let itunes = r#"{"resultCount":1,"results":[{"trackName":"BIRDS OF A FEATHER","artistName":"Billie Eilish","collectionName":"HIT ME HARD AND SOFT","trackTimeMillis":210373}]}"#;
-    let it_cands = resolver::parse_itunes_candidates(itunes);
+    let it_cands = resolver::parse_itunes_candidates(itunes).unwrap();
     assert_eq!(it_cands.len(), 1);
     assert_eq!(it_cands[0].0, "BIRDS OF A FEATHER");
     assert_eq!(it_cands[0].1, "Billie Eilish");
 
     let deezer = r#"{"data":[{"title":"Cắt Đôi Nỗi Sầu","duration":184,"artist":{"name":"Tăng Duy Tân"},"album":{"title":"Single"}}]}"#;
-    let dz_cands = resolver::parse_deezer_candidates(deezer);
+    let dz_cands = resolver::parse_deezer_candidates(deezer).unwrap();
     assert_eq!(dz_cands[0].0, "Cắt Đôi Nỗi Sầu");
     assert_eq!(dz_cands[0].1, "Tăng Duy Tân");
 }
@@ -304,7 +304,7 @@ fn test_duration_and_provider_cache_key_separation() {
     let k_mv = track_cache_key("son tung|lac troi", 295.0, p_all);
     let k_no_qq = track_cache_key("son tung|lac troi", 232.0, p_no_qq);
 
-    assert!(k_spotify.starts_with("v3|"));
+    assert!(k_spotify.starts_with("v4|"));
     assert_ne!(k_spotify, k_mv, "Different song lengths must separate cache keys");
     assert_ne!(k_spotify, k_no_qq, "Provider toggle must invalidate stale cache key");
 }

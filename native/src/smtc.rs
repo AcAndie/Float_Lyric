@@ -20,8 +20,70 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 const SAFETY_POLL_PLAYING_MS: u64 = 1500;
 const SAFETY_POLL_IDLE_MS: u64 = 4000;
+const SAFETY_POLL_TRANSIENT_MS: u64 = 500;
+const TRANSIENT_STOP_MIN_SKIPS: u8 = 3;
+const TRANSIENT_STOP_MIN_ELAPSED: Duration = Duration::from_millis(1500);
 const MEDIA_PROPS_TIMEOUT_MS: u64 = 800;
 const MANAGER_REQ_TIMEOUT_MS: u64 = 2000;
+
+/// Tracks transient `Changing` / `Opened` / missing-property states so a rapid burst of WinRT
+/// wakes (~70ms) never triggers a false `is_stopped`, while a genuinely stopped session clears
+/// promptly once both minimum skip count AND minimum wall-clock duration have elapsed.
+#[derive(Debug, Default)]
+struct TransientSkipTracker {
+    count: u8,
+    first_at: Option<Instant>,
+}
+
+impl TransientSkipTracker {
+    fn reset(&mut self) {
+        self.count = 0;
+        self.first_at = None;
+    }
+
+    fn is_pending(&self) -> bool {
+        self.count > 0
+    }
+
+    fn record(&mut self, now: Instant) -> bool {
+        self.count = self.count.saturating_add(1);
+        let first = *self.first_at.get_or_insert(now);
+        self.count >= TRANSIENT_STOP_MIN_SKIPS
+            && now.saturating_duration_since(first) >= TRANSIENT_STOP_MIN_ELAPSED
+    }
+}
+
+/// Waits the full anti-stale debounce window (`wait_dur`) even when intermediate WinRT `Wake`
+/// bursts arrive, preserving `TogglePlayPause` requests and aborting immediately on `shutdown`.
+/// Returns `true` if at least one `Wake` arrived during the window (signaling that media
+/// properties may have advanced again on rapid track skips A -> B -> C).
+fn wait_anti_stale_debounce(
+    cmd_rx: &mpsc::Receiver<SmtcCommand>,
+    wait_dur: Duration,
+    pending_toggle: &mut bool,
+    shutdown: &AtomicBool,
+) -> bool {
+    let deadline = Instant::now() + wait_dur;
+    let mut saw_wake = false;
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return saw_wake;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match cmd_rx.recv_timeout(remaining) {
+            Ok(SmtcCommand::TogglePlayPause) => *pending_toggle = true,
+            Ok(SmtcCommand::Wake) => saw_wake = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return saw_wake,
+        }
+    }
+    saw_wake
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmtcSnapshot {
@@ -350,7 +412,7 @@ fn read_session_snapshot(
         .map(|s| s.to_string())
         .unwrap_or_default();
 
-    let playback_rate = playback_info
+    let mut playback_rate = playback_info
         .as_ref()
         .and_then(|info| info.PlaybackRate().ok())
         .and_then(|r| r.Value().ok())
@@ -358,16 +420,19 @@ fn read_session_snapshot(
         .map(|v| v.clamp(0.25, 4.0))
         .unwrap_or(1.0);
 
-    let is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let is_stopped =
+    let mut is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let mut is_stopped =
         !is_playing && status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
 
     let (mut position, mut duration, mut last_updated_unix_ms) = read_timeline(session);
 
     // Interruptible anti-stale timeline debounce on track change (compares against BOTH raw
-    // and time-extrapolated previous position so Chrome's stale end-of-song position is caught!)
-    let trimmed_title = title.trim().to_string();
-    let trimmed_artist = artist.trim().to_string();
+    // and time-extrapolated previous position so Chrome's stale end-of-song position is caught!).
+    // Waits the FULL 180ms despite WinRT Wake bursts, and re-reads media properties if another
+    // track change arrived during the window (rapid A -> B -> C skips).
+    let mut trimmed_title = title.trim().to_string();
+    let mut trimmed_artist = artist.trim().to_string();
+    let mut trimmed_album = album.trim().to_string();
     if let Some(p) = prev {
         let track_changed = p.title != trimmed_title || p.artist != trimmed_artist;
         if track_changed
@@ -375,17 +440,60 @@ fn read_session_snapshot(
             && is_near_stale_prev_position(p, position, now_unix_ms())
             && !shutdown.load(Ordering::Relaxed)
         {
-            if let Ok(SmtcCommand::TogglePlayPause) =
-                cmd_rx.recv_timeout(Duration::from_millis(180))
-            {
-                *pending_toggle = true;
-            }
+            let saw_wake = wait_anti_stale_debounce(
+                cmd_rx,
+                Duration::from_millis(180),
+                pending_toggle,
+                shutdown,
+            );
             if shutdown.load(Ordering::Relaxed) {
                 return SessionRead::TransientSkip;
             }
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                if cmd == SmtcCommand::TogglePlayPause {
-                    *pending_toggle = true;
+            if saw_wake {
+                if let Ok(info2) = session.GetPlaybackInfo() {
+                    if let Ok(st2) = info2.PlaybackStatus() {
+                        if st2 == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing
+                            || st2 == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened
+                        {
+                            return SessionRead::TransientSkip;
+                        }
+                        is_playing =
+                            st2 == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                        is_stopped = !is_playing
+                            && st2
+                                != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused;
+                    }
+                    if let Some(r2) = info2
+                        .PlaybackRate()
+                        .ok()
+                        .and_then(|r| r.Value().ok())
+                        .filter(|&v| v.is_finite() && v > 0.05)
+                    {
+                        playback_rate = r2.clamp(0.25, 4.0);
+                    }
+                }
+                if let Some(props2) = try_get_media_properties_bounded(session) {
+                    let t2 = props2
+                        .Title()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !t2.is_empty() {
+                        trimmed_title = t2;
+                        trimmed_artist = props2
+                            .Artist()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        trimmed_album = props2
+                            .AlbumTitle()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                    }
                 }
             }
             let (p2, d2, u2) = read_timeline(session);
@@ -398,7 +506,7 @@ fn read_session_snapshot(
     SessionRead::Snapshot(SmtcSnapshot {
         title: trimmed_title,
         artist: trimmed_artist,
-        album: album.trim().to_string(),
+        album: trimmed_album,
         source_app_id,
         is_playing,
         is_stopped,
@@ -567,7 +675,7 @@ pub fn spawn_smtc_watcher(
         let mut active_sub: Option<SessionEventSubscription> = None;
         let mut last_emitted: Option<SmtcSnapshot> = None;
         let mut last_heartbeat = Instant::now();
-        let mut consecutive_skips: u8 = 0;
+        let mut skip_tracker = TransientSkipTracker::default();
         let mut pending_toggle = false;
 
         while !shutdown_bg.load(Ordering::Relaxed) {
@@ -629,7 +737,7 @@ pub fn spawn_smtc_watcher(
                             )
                         }) {
                             Some(SessionRead::Snapshot(snapshot)) => {
-                                consecutive_skips = 0;
+                                skip_tracker.reset();
                                 let changed = should_emit(&last_emitted, &snapshot);
                                 let heartbeat = snapshot.is_playing
                                     && last_heartbeat.elapsed() >= Duration::from_millis(2400);
@@ -642,9 +750,9 @@ pub fn spawn_smtc_watcher(
                                 }
                             }
                             Some(SessionRead::TransientSkip) => {
-                                consecutive_skips = consecutive_skips.saturating_add(1);
-                                // Only emit stopped if media properties stay unavailable across 3 consecutive polls
-                                if consecutive_skips >= 3 {
+                                // Only emit stopped if media properties stay unavailable across
+                                // >= 3 polls AND >= 1.5s elapsed (rapid WinRT wake bursts never flash stop).
+                                if skip_tracker.record(Instant::now()) {
                                     if let Some(ref prev) = last_emitted {
                                         if !prev.is_stopped {
                                             let mut stopped = prev.clone();
@@ -661,7 +769,7 @@ pub fn spawn_smtc_watcher(
                                 }
                             }
                             None => {
-                                consecutive_skips = 0;
+                                skip_tracker.reset();
                                 if let Some(ref prev) = last_emitted {
                                     if !prev.is_stopped {
                                         let mut stopped = prev.clone();
@@ -691,7 +799,9 @@ pub fn spawn_smtc_watcher(
             }
 
             if !pending_toggle {
-                let wait_ms = if last_emitted.as_ref().is_some_and(|s| s.is_playing) {
+                let wait_ms = if skip_tracker.is_pending() {
+                    SAFETY_POLL_TRANSIENT_MS
+                } else if last_emitted.as_ref().is_some_and(|s| s.is_playing) {
                     SAFETY_POLL_PLAYING_MS
                 } else {
                     SAFETY_POLL_IDLE_MS
@@ -817,5 +927,63 @@ mod tests {
             ..base.clone()
         };
         assert!(should_emit(&Some(base), &stopped));
+    }
+
+    #[test]
+    fn test_wait_anti_stale_debounce_waits_full_duration_despite_wake_burst() {
+        let (tx, rx) = mpsc::channel();
+        let shutdown = AtomicBool::new(false);
+        let mut pending_toggle = false;
+
+        // Pre-queue a burst of Wake events + a TogglePlayPause (simulates WinRT event burst at t=2ms)
+        tx.send(SmtcCommand::Wake).unwrap();
+        tx.send(SmtcCommand::TogglePlayPause).unwrap();
+        tx.send(SmtcCommand::Wake).unwrap();
+
+        let started = Instant::now();
+        let saw_wake =
+            wait_anti_stale_debounce(&rx, Duration::from_millis(60), &mut pending_toggle, &shutdown);
+        let elapsed = started.elapsed();
+
+        assert!(saw_wake, "Wake burst during debounce must be reported so caller refreshes media props");
+        assert!(pending_toggle, "TogglePlayPause arriving during debounce must be preserved");
+        assert!(
+            elapsed >= Duration::from_millis(45),
+            "Debounce must wait full window despite Wake burst, exited after {elapsed:?}"
+        );
+
+        // Shutdown flag aborts debounce immediately without waiting
+        let shutdown_now = AtomicBool::new(true);
+        let t0 = Instant::now();
+        let _ = wait_anti_stale_debounce(
+            &rx,
+            Duration::from_millis(200),
+            &mut pending_toggle,
+            &shutdown_now,
+        );
+        assert!(t0.elapsed() < Duration::from_millis(40));
+    }
+
+    #[test]
+    fn test_transient_skip_tracker_requires_elapsed_time_not_rapid_wakes() {
+        let mut tracker = TransientSkipTracker::default();
+        let t0 = Instant::now();
+
+        // 3 rapid WinRT wakes within 75ms MUST NOT trigger is_stopped
+        assert!(!tracker.record(t0));
+        assert!(!tracker.record(t0 + Duration::from_millis(30)));
+        assert!(!tracker.record(t0 + Duration::from_millis(75)));
+        assert!(!tracker.record(t0 + Duration::from_millis(500)));
+        assert!(tracker.is_pending());
+
+        // Once >= 1500ms has elapsed with >= 3 skips, emits stopped cleanly
+        assert!(tracker.record(t0 + Duration::from_millis(1500)));
+
+        // Valid snapshot resets tracker
+        tracker.reset();
+        assert!(!tracker.is_pending());
+        assert!(!tracker.record(t0 + Duration::from_millis(2000)));
+        assert!(!tracker.record(t0 + Duration::from_millis(3600))); // only 2 skips so far
+        assert!(tracker.record(t0 + Duration::from_millis(3700))); // 3 skips & >= 1500ms elapsed
     }
 }

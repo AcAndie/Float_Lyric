@@ -72,9 +72,16 @@ fn test_learned_line_does_not_copy_repeated_chorus_and_preserves_monotonicity() 
 
     // export_warped_lrc serializes <mm:ss.xx> tags matching learned offsets
     let exported =
-        crate::lrc::export_warped_lrc(&synced.lines, &synced.bubbles, &crate::clock::LyricTimeMap::default());
-    assert!(exported.contains("<00:10.05> Mình"));
-    assert!(exported.contains("<00:10.95> đi"));
+        crate::lrc::export_warped_lrc(&synced.lines, &synced.bubbles, &crate::clock::LyricTimeMap::default(), None).unwrap();
+    let reparsed = crate::lrc::parse_lrc_full(&exported, 40.0);
+    let l0_rt = &reparsed.bubbles[reparsed.lines[0].word_start_idx..reparsed.lines[0].word_end_idx];
+    assert_eq!(reparsed.lines[0].text, synced.lines[0].text);
+    assert_eq!(l0_rt.len(), l0.len());
+    for (actual, expected) in l0_rt.iter().zip(l0) {
+        assert_eq!(actual.text, expected.text);
+        assert!((actual.start_time - expected.start_time).abs() <= 0.00501);
+        assert!((actual.end_time - expected.end_time).abs() <= 0.00501);
+    }
 }
 
 #[test]
@@ -360,7 +367,8 @@ fn test_milestone2_e2e_learn_propagate_cache_and_export_enhanced_lrc() {
         &synced.lines,
         &synced.bubbles,
         &crate::clock::LyricTimeMap::default(),
-    );
+        None,
+    ).unwrap();
     assert!(
         crate::lrc::lrc_has_enhanced_word_tags(&exported),
         "Exported LRC must contain enhanced word tags:\n{exported}"

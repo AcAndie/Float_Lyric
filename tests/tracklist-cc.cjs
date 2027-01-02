@@ -10,7 +10,7 @@ const timers = [];
 const ctx = vm.createContext({
   setTimeout: fn => timers.push(fn),
   player, window: { addEventListener() {} },
-  chrome: { runtime: { sendMessage({ payload }, cb) { packets.push(payload); cb({ ok: true, needCaptions: requestCC }); } } },
+  chrome: { runtime: { sendMessage({ payload }, cb) { packets.push(payload); cb({ ok: true, acceptedVideoId: payload.videoId, needCaptions: requestCC }); } } },
 });
 const setup = source.slice(0, source.indexOf('  const captionObserver ='));
 vm.runInContext(setup + `

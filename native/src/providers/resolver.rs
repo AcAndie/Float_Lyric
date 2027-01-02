@@ -11,7 +11,7 @@ use crate::providers::metadata::{
 };
 use crate::providers::{
     artist_similarity, classify_version_kind, clean_artist_text, clean_single_text,
-    detect_version_tags, generate_search_plan, is_likely_reup_channel, strip_vietnamese_diacritics,
+    detect_version_tags, generate_search_plan, has_explicit_original_marker, is_likely_reup_channel, normalize_metadata,
     token_similarity, version_tag_penalty, VersionKind, named_remix_descriptor, matches_named_remix,
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use std::fs;
 use std::time::Duration;
 
 const RESOLVE_CACHE_TTL_SECS: i64 = 30 * 24 * 3600; // 30 days
+const RESOLVE_NEGATIVE_TTL_SECS: i64 = 30 * 60;
 const CATALOG_TIMEOUT_MS: u64 = 2200;
 const MAX_CATALOG_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -101,14 +102,14 @@ fn push_unique_hyp(list: &mut Vec<(String, String)>, t: String, a: String) {
     }
     let key = format!(
         "{}|{}",
-        strip_vietnamese_diacritics(&tt),
-        strip_vietnamese_diacritics(&aa)
+        normalize_metadata(&tt),
+        normalize_metadata(&aa)
     );
     if !list.iter().any(|(et, ea)| {
         format!(
             "{}|{}",
-            strip_vietnamese_diacritics(et),
-            strip_vietnamese_diacritics(ea)
+            normalize_metadata(et),
+            normalize_metadata(ea)
         ) == key
     }) {
         list.push((tt, aa));
@@ -141,7 +142,7 @@ fn build_remix_hyps(
             "mashup",
         ] {
             if query_tags.contains(preferred) {
-                let norm_t = strip_vietnamese_diacritics(bt);
+                let norm_t = normalize_metadata(bt);
                 if !norm_t.contains(preferred) {
                     push_unique_hyp(&mut out, format!("{bt} {preferred}"), ba.clone());
                 }
@@ -150,6 +151,16 @@ fn build_remix_hyps(
         }
     }
     out
+}
+
+fn explicit_version(title: &str, artist: &str, tags: &HashSet<&'static str>) -> bool {
+    !tags.is_empty() || has_explicit_original_marker(title) || has_explicit_original_marker(artist)
+}
+
+fn requested_remixer(title: &str, artist: &str, tags: &HashSet<&'static str>) -> Option<String> {
+    tags.contains("remix")
+        .then(|| named_remix_descriptor(title).or_else(|| named_remix_descriptor(artist)))
+        .flatten()
 }
 
 /// Stage A (0 ms, local): builds the initial `ResolvedTrack` from manual overrides,
@@ -163,7 +174,33 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         let tt = ov_t.trim().to_string();
         let aa = ov_a.trim().to_string();
         if !tt.is_empty() {
-            let query_tags = detect_version_tags(&format!("{} {}", ctx.title, ctx.artist));
+            // An explicit version in the manual query wins. An untagged title
+            // correction must not erase a known remix on the playing video.
+            let ov_plan = generate_search_plan(&tt, &aa);
+            let use_override_version = explicit_version(&tt, &aa, &ov_plan.query_tags);
+            let (query_tags, requested_remix, mut seeds) = if use_override_version {
+                let name = requested_remixer(&tt, &aa, &ov_plan.query_tags);
+                (ov_plan.query_tags, name, ov_plan.remix_hyps)
+            } else {
+                let mut tags = detect_version_tags(&ctx.title);
+                tags.extend(detect_version_tags(&ctx.artist));
+                let name = requested_remixer(&ctx.title, &ctx.artist, &tags);
+                (tags, name, Vec::new())
+            };
+            if let Some(name) = requested_remix.as_deref() {
+                // Preserve the exact named version on the corrected title, not
+                // the stale upload title from which an inherited version came.
+                let version_title = if matches_named_remix(&tt, name) {
+                    tt.clone()
+                } else {
+                    format!("{tt} ({name} Remix)")
+                };
+                let mut named = vec![(version_title, aa.clone())];
+                for (t, a) in seeds {
+                    push_unique_hyp(&mut named, t, a);
+                }
+                seeds = named;
+            }
             let version_kind = classify_version_kind(&query_tags);
             for v in split_bilingual_pair(&tt) {
                 push_unique_hyp(&mut base_hyps, v, aa.clone());
@@ -175,9 +212,7 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
             let expected_lang = detect_script_lang(&tt);
             let expected_iso_lang = infer_local_iso_lang(&tt, expected_lang);
             let provider_priority = default_provider_priority_for_lang(expected_lang, version_kind);
-            let ov_plan = generate_search_plan(&tt, "");
-            let remix_hyps = build_remix_hyps(&base_hyps, &ov_plan.remix_hyps, &query_tags);
-            let requested_remix = named_remix_descriptor(&tt).or_else(|| named_remix_descriptor(&ctx.title));
+            let remix_hyps = build_remix_hyps(&base_hyps, &seeds, &query_tags);
             return ResolvedTrack {
                 canonical_title: tt,
                 canonical_artist: aa.clone(),
@@ -355,8 +390,21 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         }
     };
 
-    let provider_priority = default_provider_priority_for_lang(expected_lang, plan.version_kind);
-    let remix_hyps = build_remix_hyps(&base_hyps, &plan.remix_hyps, &plan.query_tags);
+    // Keep explicit video version evidence even when Content ID points to a
+    // studio/alternate reference. Only use accepted attribution as version
+    // evidence if the video itself did not specify a version.
+    let attribution_version = ctx.music_attribution.as_ref().filter(|_| {
+        resolve_source == "YouTube Music ID"
+            && !explicit_version(&ctx.title, &ctx.artist, &plan.query_tags)
+    });
+    let (version_plan, version_title, version_artist) = if let Some(ma) = attribution_version {
+        (generate_search_plan(&ma.track, &ma.artist), ma.track.as_str(), ma.artist.as_str())
+    } else {
+        (plan, ctx.title.as_str(), ctx.artist.as_str())
+    };
+    let requested_remix = requested_remixer(version_title, version_artist, &version_plan.query_tags);
+    let provider_priority = default_provider_priority_for_lang(expected_lang, version_plan.version_kind);
+    let remix_hyps = build_remix_hyps(&base_hyps, &version_plan.remix_hyps, &version_plan.query_tags);
 
     ResolvedTrack {
         canonical_title,
@@ -365,9 +413,9 @@ pub fn resolve_local(ctx: &TrackContext) -> ResolvedTrack {
         canonical_duration: if ctx.duration > 5.0 { Some(ctx.duration) } else { None },
         base_hyps,
         remix_hyps,
-        requested_remix: named_remix_descriptor(&ctx.title),
-        query_tags: plan.query_tags,
-        version_kind: plan.version_kind,
+        requested_remix,
+        query_tags: version_plan.query_tags,
+        version_kind: version_plan.version_kind,
         expected_lang,
         expected_iso_lang,
         artist_trusted,
@@ -409,7 +457,6 @@ struct CatalogCandidate {
 
 #[derive(Deserialize)]
 struct ItunesResp {
-    #[serde(default)]
     results: Vec<ItunesItem>,
 }
 
@@ -428,7 +475,6 @@ struct ItunesItem {
 
 #[derive(Deserialize)]
 struct DeezerResp {
-    #[serde(default)]
     data: Vec<DeezerItem>,
 }
 
@@ -456,11 +502,13 @@ struct DeezerAlbum {
     title: String,
 }
 
-pub fn parse_itunes_candidates(json: &str) -> Vec<(String, String, String, Option<f64>)> {
+type CatalogMetadata = (String, String, String, Option<f64>);
+
+pub fn parse_itunes_candidates(json: &str) -> Option<Vec<CatalogMetadata>> {
     let Ok(parsed) = serde_json::from_str::<ItunesResp>(json) else {
-        return Vec::new();
+        return None;
     };
-    parsed
+    Some(parsed
         .results
         .into_iter()
         .filter(|it| !it.track_name.trim().is_empty() && !it.artist_name.trim().is_empty())
@@ -471,14 +519,14 @@ pub fn parse_itunes_candidates(json: &str) -> Vec<(String, String, String, Optio
                 .filter(|&s| s > 5.0);
             (it.track_name, it.artist_name, it.collection_name, dur)
         })
-        .collect()
+        .collect())
 }
 
-pub fn parse_deezer_candidates(json: &str) -> Vec<(String, String, String, Option<f64>)> {
+pub fn parse_deezer_candidates(json: &str) -> Option<Vec<CatalogMetadata>> {
     let Ok(parsed) = serde_json::from_str::<DeezerResp>(json) else {
-        return Vec::new();
+        return None;
     };
-    parsed
+    Some(parsed
         .data
         .into_iter()
         .filter_map(|it| {
@@ -494,7 +542,7 @@ pub fn parse_deezer_candidates(json: &str) -> Vec<(String, String, String, Optio
             };
             Some((it.title, artist, album, dur))
         })
-        .collect()
+        .collect())
 }
 
 async fn fetch_itunes_search(
@@ -526,9 +574,10 @@ async fn fetch_itunes_search(
     let Ok(txt) = read_response_text_bounded(res, MAX_CATALOG_BODY_BYTES).await else {
         return (false, Vec::new());
     };
+    let Some(candidates) = parse_itunes_candidates(&txt) else { return (false, Vec::new()); };
     (
         true,
-        parse_itunes_candidates(&txt)
+        candidates
             .into_iter()
             .map(|(title, artist, album, duration)| CatalogCandidate {
                 title,
@@ -570,9 +619,10 @@ async fn fetch_deezer_search(
         logger::log_warn("Deezer catalog quota/API error (skipping negative-cache mark)");
         return (false, Vec::new());
     }
+    let Some(candidates) = parse_deezer_candidates(&txt) else { return (false, Vec::new()); };
     (
         true,
-        parse_deezer_candidates(&txt)
+        candidates
             .into_iter()
             .map(|(title, artist, album, duration)| CatalogCandidate {
                 title,
@@ -591,7 +641,8 @@ fn score_catalog_candidate(
     local: &ResolvedTrack,
     target_dur: Option<f64>,
 ) -> Option<f64> {
-    if local.requested_remix.as_deref().is_some_and(|name| !matches_named_remix(&format!("{} {}", cand.title, cand.album), name)) {
+    if !super::version_candidate_compatible(&format!("{} | {}", cand.title, cand.album), &local.query_tags, false) { return None; }
+    if local.requested_remix.as_deref().is_some_and(|name| !matches_named_remix(&format!("{} | {}", cand.title, cand.album), name)) {
         return None;
     }
     let cand_title_clean = clean_single_text(&cand.title);
@@ -645,13 +696,28 @@ fn score_catalog_candidate(
         }
     }
 
-    score -= version_tag_penalty(&format!("{} {}", cand.title, cand.album), &local.query_tags);
+    score -= version_tag_penalty(&format!("{} | {}", cand.title, cand.album), &local.query_tags);
 
     if score >= 620.0 {
         Some(score)
     } else {
         None
     }
+}
+
+fn catalog_cache_key(title: &str, artist: &str, ctx: &TrackContext, local: &ResolvedTrack, country: Option<&str>) -> String {
+    let mut tags: Vec<_> = local.query_tags.iter().copied().collect();
+    tags.sort_unstable();
+    let normalize = |s: &str| normalize_metadata(s).split_whitespace().collect::<Vec<_>>().join(" ");
+    // Distinguish version, name, country and duration even if the canonical title is identical.
+    format!("cat_v4|{}|{}|{:?}|{}|{}|{}|{}", normalize(title), normalize(artist),
+        local.version_kind, tags.join(","), local.requested_remix.as_deref().unwrap_or(""),
+        country.unwrap_or("global"), super::duration_bucket(ctx.duration))
+}
+
+fn catalog_entry_fresh(entry: &CachedCatalogEntry, now: i64) -> bool {
+    let ttl = if entry.found { RESOLVE_CACHE_TTL_SECS } else { RESOLVE_NEGATIVE_TTL_SECS };
+    now.saturating_sub(entry.cached_at_unix) < ttl
 }
 
 /// Runs Stage A (local) + optional Stage B (cached iTunes + Deezer catalog lookup) to produce
@@ -666,7 +732,7 @@ pub async fn resolve_local_and_catalog(
         return resolved;
     }
 
-    let (h0_t, h0_a) = (if resolved.requested_remix.is_some() { &resolved.remix_hyps } else { &resolved.base_hyps })
+    let (h0_t, h0_a) = (if !resolved.remix_hyps.is_empty() { &resolved.remix_hyps } else { &resolved.base_hyps })
         .first()
         .cloned()
         .unwrap_or_else(|| (resolved.canonical_title.clone(), resolved.canonical_artist.clone()));
@@ -679,21 +745,16 @@ pub async fn resolve_local_and_catalog(
         return resolved;
     }
 
-    let cache_key = format!(
-        "cat_v2|{}|{}",
-        strip_vietnamese_diacritics(&term),
-        if ctx.duration > 5.0 {
-            (ctx.duration / 15.0).round() as i32
-        } else {
-            0
-        }
-    );
+    let is_vn_context = resolved.expected_lang == ScriptLang::Vietnamese
+        || detect_script_lang(&ctx.title) == ScriptLang::Vietnamese;
+    let itunes_country = if is_vn_context { Some("VN") } else { None };
+    let cache_key = catalog_cache_key(&h0_t, &h0_a, ctx, &resolved, itunes_country);
 
     if !bypass_cache {
         if let Some(entry) =
             load_json_cache_async::<CachedCatalogEntry>("cat", cache_key.clone()).await
         {
-            if now_unix_secs() - entry.cached_at_unix < RESOLVE_CACHE_TTL_SECS {
+            if catalog_entry_fresh(&entry, now_unix_secs()) {
                 if entry.found && !entry.title.is_empty() {
                     apply_catalog_match(
                         &mut resolved,
@@ -709,10 +770,6 @@ pub async fn resolve_local_and_catalog(
         }
     }
 
-    let is_vn_context = resolved.expected_lang == ScriptLang::Vietnamese
-        || detect_script_lang(&ctx.title) == ScriptLang::Vietnamese;
-    let itunes_country = if is_vn_context { Some("VN") } else { None };
-
     let mut cat_set: tokio::task::JoinSet<(bool, Vec<CatalogCandidate>)> =
         tokio::task::JoinSet::new();
     cat_set.spawn(fetch_itunes_search(
@@ -722,18 +779,18 @@ pub async fn resolve_local_and_catalog(
     ));
     cat_set.spawn(fetch_deezer_search(client.clone(), term.clone()));
 
-    let mut any_catalog_network_ok = false;
+    let mut completion = super::LookupCompletion::new();
     let mut all_cands: Vec<CatalogCandidate> = Vec::new();
     while let Some(res) = cat_set.join_next().await {
         if let Ok((ok, cands)) = res {
-            any_catalog_network_ok |= ok;
+            completion.record(ok);
             all_cands.extend(cands);
-        }
+        } else { completion.record(false); }
     }
 
     if all_cands.is_empty() && itunes_country.is_some() {
         let (gl_ok, gl_cands) = fetch_itunes_search(client.clone(), term.clone(), None).await;
-        any_catalog_network_ok |= gl_ok;
+        completion.record(gl_ok);
         all_cands = gl_cands;
     }
 
@@ -796,7 +853,7 @@ pub async fn resolve_local_and_catalog(
             cand.duration,
             cand.source.to_string(),
         );
-    } else if any_catalog_network_ok {
+    } else if completion.is_complete() {
         save_json_cache_async(
             "cat",
             cache_key,
@@ -833,6 +890,27 @@ fn apply_catalog_match(
         push_unique_hyp(&mut new_hyps, et, ea);
     }
     resolved.base_hyps = new_hyps;
+    if !resolved.query_tags.is_empty() {
+        // The catalog may correct spelling or artist. Rebuild a version-preserving canonical
+        // hypothesis first, then retain the upload hypotheses as fallback.
+        let mut version_title = title.clone();
+        if let Some(name) = resolved.requested_remix.as_deref() {
+            if !matches_named_remix(&version_title, name) {
+                version_title.push_str(&format!(" ({name} remix)"));
+            }
+        }
+        let existing = detect_version_tags(&version_title);
+        let mut missing: Vec<_> = resolved.query_tags.difference(&existing).copied().collect();
+        missing.sort_unstable();
+        if !missing.is_empty() {
+            version_title.push_str(&format!(" ({})", missing.join(" ")));
+        }
+        let mut seeds = vec![(version_title, artist.clone())];
+        for (t, a) in std::mem::take(&mut resolved.remix_hyps) {
+            push_unique_hyp(&mut seeds, t, a);
+        }
+        resolved.remix_hyps = build_remix_hyps(&resolved.base_hyps, &seeds, &resolved.query_tags);
+    }
     resolved.canonical_title = title.clone();
     resolved.canonical_artist = artist.clone();
     if !album.trim().is_empty() {
@@ -891,6 +969,8 @@ mod tests {
             title: "Payphone (Supreme Cuts Remix)".into(), artist: "Maroon 5".into(), album: String::new(), duration: Some(240.0), source: "test"
         };
         assert!(score_catalog_candidate(&cand, &ctx.title, &local, Some(240.0)).is_none());
+        cand.title = "Payphone (Beta Vicetone Remix)".into();
+        assert!(score_catalog_candidate(&cand, &ctx.title, &local, Some(240.0)).is_none());
         cand.title = "Payphone (Vicetone Remix)".into();
         assert!(score_catalog_candidate(&cand, &ctx.title, &local, Some(240.0)).is_some());
         assert!(crate::providers::conflicts_named_remix("Payphone (Supreme Cuts Remix)", local.requested_remix.as_deref()));
@@ -905,4 +985,72 @@ mod tests {
         ));
         assert!(!deezer_json_has_error(r#"{"data":[]}"#));
     }
+
+    #[test]
+    fn catalog_version_and_named_remix_keys_are_isolated() {
+        let make = |title: &str| {
+            let ctx = TrackContext { title: title.into(), artist: "Demo Artist".into(), duration: 180.0, ..Default::default() };
+            let local = resolve_local(&ctx);
+            // Deliberately use IDENTICAL query terms: only the requested version differs.
+            let key = catalog_cache_key("Demo Song", "Demo Artist", &ctx, &local, None);
+            (ctx, local, key)
+        };
+        let (ctx, original, k0) = make("Demo Song");
+        let (_, acoustic, ka) = make("Demo Song (Acoustic)");
+        let (_, remix, kr) = make("Demo Song (Remix)");
+        let (_, speed, ks) = make("Demo Song (Speed Up)");
+        let (_, _, kx) = make("Demo Song (Alpha Remix)");
+        let (_, _, ky) = make("Demo Song (Beta Remix)");
+        assert_eq!([&k0, &ka, &kr, &ks, &kx, &ky].into_iter().collect::<HashSet<_>>().len(), 6);
+        assert!(k0.starts_with("cat_v4|"));
+        assert_ne!(fnv1a_hex(&k0), fnv1a_hex(&k0.replacen("cat_v4|", "cat_v3|", 1)));
+        assert_ne!(fnv1a_hex(&k0), fnv1a_hex("cat_v2|demo song demo artist|12"));
+        assert_ne!(k0, catalog_cache_key("Demo Song", "Demo Artist", &ctx, &original, Some("VN")));
+        let mut cand = CatalogCandidate { title: "Demo Song (Acoustic)".into(), artist: "Demo Artist".into(), album: String::new(), duration: Some(180.0), source: "fixture" };
+        assert!(score_catalog_candidate(&cand, "Demo Song Demo Artist", &original, Some(180.0)).is_none());
+        assert!(score_catalog_candidate(&cand, "Demo Song Demo Artist", &acoustic, Some(180.0)).is_some());
+        assert!(score_catalog_candidate(&cand, "Demo Song Demo Artist", &remix, Some(180.0)).is_none());
+        cand.title = "Demo Song".into();
+        assert!(score_catalog_candidate(&cand, "Demo Song Demo Artist", &acoustic, Some(180.0)).is_none());
+        assert!(score_catalog_candidate(&cand, "Demo Song Demo Artist", &speed, Some(180.0)).is_none());
+        assert!(score_catalog_candidate(&cand, "Demo Song Demo Artist", &original, Some(180.0)).is_some());
+    }
+
+    #[test]
+    fn catalog_malformed_or_degraded_search_cannot_prove_a_negative() {
+        assert!(parse_itunes_candidates("<html>blocked</html>").is_none());
+        assert!(parse_itunes_candidates(r#"{"error":"rate limit"}"#).is_none());
+        assert!(parse_deezer_candidates(r#"{"error":{"code":4}}"#).is_none());
+        assert!(parse_itunes_candidates(r#"{"results":[]}"#).unwrap().is_empty());
+        assert!(parse_deezer_candidates(r#"{"data":[]}"#).unwrap().is_empty());
+        let mut attempt = super::super::LookupCompletion::new();
+        attempt.record(true); // iTunes VN genuine empty result
+        attempt.record(false); // Deezer timeout
+        attempt.record(false); // global iTunes HTTP 429
+        assert!(!attempt.is_complete());
+        let mut retry = super::super::LookupCompletion::new();
+        retry.record(true);
+        retry.record(true);
+        assert!(retry.is_complete());
+        let mut entry = CachedCatalogEntry { cached_at_unix: 1000, found: false, title: String::new(), artist: String::new(), album: String::new(), duration: None, source: String::new() };
+        assert!(catalog_entry_fresh(&entry, 1000 + RESOLVE_NEGATIVE_TTL_SECS - 1));
+        assert!(!catalog_entry_fresh(&entry, 1000 + RESOLVE_NEGATIVE_TTL_SECS));
+        entry.found = true;
+        assert!(catalog_entry_fresh(&entry, 1000 + RESOLVE_NEGATIVE_TTL_SECS));
+        assert!(!catalog_entry_fresh(&entry, 1000 + RESOLVE_CACHE_TTL_SECS));
+    }
+
+
+    #[test]
+    fn catalog_match_rebuilds_named_version_hypotheses() {
+        let ctx = TrackContext { title: "Demo Song (Alpha Remix)".into(), artist: "Unverified Artist".into(), ..Default::default() };
+        let mut resolved = resolve_local(&ctx);
+        assert_eq!(resolved.requested_remix.as_deref(), Some("alpha"));
+        apply_catalog_match(&mut resolved, "Canonical Song".into(), "Canonical Artist".into(), String::new(), Some(180.0), "fixture".into());
+        assert_eq!(resolved.remix_hyps[0].1, "Canonical Artist");
+        assert!(resolved.remix_hyps[0].0.starts_with("Canonical Song"));
+        assert!(matches_named_remix(&resolved.remix_hyps[0].0, "alpha"));
+        assert!(resolved.remix_hyps.iter().any(|(t, _)| t.contains("Demo Song")));
+    }
+
 }

@@ -334,78 +334,100 @@ impl AppState {
         while let Ok(pkt) = self.ext_rx.try_recv() {
             ext_packets.push(pkt);
         }
-        for pkt in ext_packets {
-            if self.source.showcase_active {
-                let is_new_real_play = !pkt.is_stopped
-                    && !pkt.is_ad
-                    && pkt.is_playing
-                    && !pkt.video_id.is_empty()
-                    && (self.source.showcase_prev_video_id.is_empty()
-                        || pkt.video_id != self.source.showcase_prev_video_id);
-                if is_new_real_play {
-                    self.source.showcase_active = false;
-                    self.source.showcase_prev_video_id.clear();
-                    self.source.showcase_prev_sig.clear();
-                    self.source.last_ext_video_id.clear();
-                    self.track.sig.clear();
-                    self.show_toast("Đã tự tắt Chạy thử · Đang bắt nhạc thật");
-                } else {
-                    continue;
-                }
-            }
-
-            if pkt.is_stopped {
-                if !self.source.ext_driving {
-                    continue;
-                }
-                let matches_active = pkt.tab_id.is_none()
-                    || self.source.active_ext_tab_id.is_none()
-                    || pkt.tab_id == self.source.active_ext_tab_id;
-                if matches_active {
-                    self.source.active_ext_tab_id = None;
-                    self.source.active_ext_playing_at = None;
-                    self.source.ext_driving = false;
-                    self.source.last_ext_update = None;
-                    if let Some(smtc_snap) = self
-                        .source
-                        .latest_smtc_snapshot
-                        .clone()
-                        .filter(|s| s.is_playing && !s.is_stopped)
-                    {
-                        self.apply_smtc_snapshot(smtc_snap);
-                    } else {
-                        self.clear_stopped_playback();
-                    }
-                }
+        for request in ext_packets {
+            // Do not apply transport changes from already timed-out HTTP requests.
+            if request.reply.is_closed() {
                 continue;
             }
-
-            if let Some(tid) = pkt.tab_id {
-                if pkt.is_playing && !pkt.is_ad {
-                    self.source.active_ext_tab_id = Some(tid);
-                    self.source.active_ext_playing_at = Some(Instant::now());
-                } else if self.source.active_ext_tab_id.is_some_and(|active| active != tid)
-                    && self
-                        .source
-                        .active_ext_playing_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(3000))
-                {
-                    continue;
-                }
-            }
-            self.source.last_ext_update = Some(Instant::now());
-            self.source.ext_driving = true;
-            self.source.playback_stopped = false;
-
-            let Some(exited_ad) = self.handle_ext_ad_state(&pkt) else {
-                continue;
-            };
-            self.handle_ext_track_or_meta_change(&pkt, exited_ad);
-            let prev_cc_user = self.source.ext_cc_user_enabled;
-            self.source.ext_cc_user_enabled = pkt.cc_user_enabled;
-            self.handle_ext_captions(&pkt, prev_cc_user);
-            self.ensure_pacer();
+            let accepted = self.apply_extension_packet(request.packet);
+            let _ = request.reply.send(accepted);
         }
+    }
+
+    fn apply_extension_packet(&mut self, pkt: ExtensionMediaPacket) -> Option<bool> {
+        if self.source.showcase_active {
+            let is_new_real_play = !pkt.is_stopped
+                && !pkt.is_ad
+                && pkt.is_playing
+                && !pkt.video_id.is_empty()
+                && (self.source.showcase_prev_video_id.is_empty()
+                    || pkt.video_id != self.source.showcase_prev_video_id);
+            if is_new_real_play {
+                self.source.showcase_active = false;
+                self.source.showcase_prev_video_id.clear();
+                self.source.showcase_prev_sig.clear();
+                self.source.last_ext_video_id.clear();
+                self.track.sig.clear();
+                self.show_toast("Đã tự tắt Chạy thử · Đang bắt nhạc thật");
+            } else {
+                return None;
+            }
+        }
+
+        if pkt.is_stopped {
+            if !self.source.ext_driving {
+                return None;
+            }
+            let matches_active = pkt.tab_id.is_none()
+                || self.source.active_ext_tab_id.is_none()
+                || pkt.tab_id == self.source.active_ext_tab_id;
+            if matches_active {
+                self.source.active_ext_tab_id = None;
+                self.source.active_ext_playing_at = None;
+                self.source.ext_driving = false;
+                self.source.last_ext_update = None;
+                if let Some(smtc_snap) = self
+                    .source
+                    .latest_smtc_snapshot
+                    .clone()
+                    .filter(|s| s.is_playing && !s.is_stopped)
+                {
+                    self.apply_smtc_snapshot(smtc_snap);
+                } else {
+                    self.clear_stopped_playback();
+                }
+            }
+            return None;
+        }
+
+        if pkt.video_id.is_empty() || should_ignore_inactive_extension(&self.source, &pkt) {
+            return None;
+        }
+        if let Some(tid) = pkt.tab_id {
+            if pkt.is_playing && !pkt.is_ad {
+                self.source.active_ext_tab_id = Some(tid);
+                self.source.active_ext_playing_at = Some(Instant::now());
+            } else if self.source.active_ext_tab_id.is_some_and(|active| active != tid)
+                && (self
+                    .source
+                    .active_ext_playing_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(3000))
+                    || self
+                        .source
+                        .last_ext_update
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(EXT_WATCHDOG_MS)))
+            {
+                return None;
+            }
+        }
+        self.source.active_ext_tab_id = pkt.tab_id;
+        self.source.last_ext_update = Some(Instant::now());
+        self.source.ext_driving = true;
+        self.source.playback_stopped = false;
+
+        let Some(exited_ad) = self.handle_ext_ad_state(&pkt) else {
+            return Some(false);
+        };
+        let need_meta = self.source.last_ext_video_id != pkt.video_id
+            && pkt.description.is_none() && pkt.music_attribution.is_none()
+            && pkt.music_attributions.is_empty() && pkt.keywords.is_empty()
+            && pkt.video_category.is_none();
+        self.handle_ext_track_or_meta_change(&pkt, exited_ad);
+        let prev_cc_user = self.source.ext_cc_user_enabled;
+        self.source.ext_cc_user_enabled = pkt.cc_user_enabled;
+        self.handle_ext_captions(&pkt, prev_cc_user);
+        self.ensure_pacer();
+        Some(need_meta)
     }
 
     fn handle_ext_ad_state(&mut self, pkt: &ExtensionMediaPacket) -> Option<bool> {
@@ -518,8 +540,19 @@ impl AppState {
                 self.trigger_async_lyrics_lookup(ctx, false);
             }
         } else {
+            let prev_dur = self.clock.duration;
+            let mut dur_triggered_lookup = false;
             if pkt.duration > 5.0 {
                 self.clock.duration = pkt.duration;
+                let video_id = self.source.last_ext_video_id.clone();
+                if did_duration_become_known(prev_dur, pkt.duration)
+                    && self.on_duration_became_known(&video_id, pkt.duration)
+                {
+                    if self.track.has_manual_override && !self.source.last_ext_video_id.is_empty() {
+                        self.set_active_caption_video(&self.source.last_ext_video_id);
+                    }
+                    dur_triggered_lookup = true;
+                }
             }
             if let Some(ref st) = pkt.cc_fetch_state {
                 if !st.is_empty() && *st != self.track.cc_fetch_state {
@@ -612,6 +645,9 @@ impl AppState {
                 }
                 let ctx = self.track.ctx.clone();
                 self.trigger_async_lyrics_lookup(ctx, true);
+            } else if dur_triggered_lookup && !self.track.ctx.title.is_empty() {
+                let ctx = self.track.ctx.clone();
+                self.trigger_async_lyrics_lookup(ctx, false);
             }
         }
     }
@@ -834,6 +870,11 @@ impl AppState {
                 .source
                 .last_ext_update
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(EXT_WATCHDOG_MS));
+            // Browser SMTC may advertise the ad's own title as playing. While the extension
+            // is keeping the real song alive, that snapshot must not replace its identity.
+            if ext_is_fresh && self.source.was_in_ad && is_browser_smtc_app(&snap.source_app_id) {
+                continue;
+            }
             // Keep background-throttled browser tracklist (`yttrk:`) & ContentID lyrics protected
             // ONLY while SMTC is still playing the SAME track (never swallow Spotify Web / SoundCloud / Zing!).
             if self.source.browser_bg_protected {
@@ -882,6 +923,7 @@ impl AppState {
             self.source.last_ext_update = None;
             self.source.active_ext_tab_id = None;
             self.source.active_ext_playing_at = None;
+            self.source.was_in_ad = false;
             self.apply_smtc_snapshot(snap);
         }
     }

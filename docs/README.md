@@ -2,7 +2,7 @@
 
 ## Sau v0.6.0 · Kế hoạch sửa lỗi và tổ chức lại mã
 
-[Kế hoạch tổng hợp, kiểm chứng và bản đồ tách file](superpowers/plans/2027-01-02-stabilization.md) · [Báo cáo Antigravity](superpowers/reports/audit-antigravity.md). Chưa triển khai sửa runtime.
+[Kế hoạch tổng hợp, kiểm chứng và bản đồ tách file](superpowers/plans/2027-01-02-stabilization.md) · [Báo cáo Antigravity](superpowers/reports/audit-antigravity.md) · [Kiểm chứng và review Milestone 1](superpowers/reports/2027-01-02-stabilization-milestone1.md) · [Verify Milestone 2 — sửa lỗi và kiểm chứng cuối](superpowers/reports/2027-01-02-stabilization-milestone2.md). Đã triển khai Đợt 0–1 và [tách runtime F2](superpowers/reports/2027-01-02-stabilization-f2.md); [Task 2.1: metadata, phiên bản và cache](superpowers/reports/2027-01-02-stabilization-task-2.1.md), [Task 2.2: parser, xuất LRC, đa ngôn ngữ](superpowers/reports/2027-01-02-stabilization-task-2.2.md), [Task 2.3: timeline, loop/cut, lưu LRC](superpowers/reports/2027-01-02-stabilization-task-2.3.md) và [Task 2.4: CC alignment, jitter và loop](superpowers/reports/2027-01-02-stabilization-task-2.4.md) đã triển khai; Verify Milestone 2 đã sửa 4 phát hiện review và chạy lại: gate tự động PASS (302/302 Rust); F3, nghiệm thu thủ công và Đợt 3 vẫn mở.
 
 [Changelog](CHANGELOG.md) · Mỗi thay đổi quan trọng nối từ vấn đề đến quyết định, triển khai và kiểm chứng.
 

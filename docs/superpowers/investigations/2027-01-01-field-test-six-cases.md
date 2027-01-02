@@ -89,3 +89,7 @@ HEAD `c6ba916`, working tree chứa P3 và R1–R3 trước đó. Nguồn: phả
 - 2027-01-02: ghi nhận [quyết định phối hợp Hybrid CC–DSP](../decisions/2027-01-01-adaptive-pacing-scope.md) cho P3: Hybrid ưu tiên nội dung và mốc xác minh, DSP đề xuất nhịp nội suy khi đủ tin cậy; xung đột lớn không cưỡng ép đồng bộ. Chưa triển khai; [plan P3](../plans/2027-01-01-project3-adaptive-pacing.md) và [report](../reports/2027-01-01-project3-verification.md) giữ trạng thái chưa hoàn tất.
 
 - [Đối chiếu sau v0.6.0 và kế hoạch sửa lỗi trước khi nghiệm thu P3](../plans/2027-01-02-stabilization.md).
+
+### Theo dõi R3b — 02/01/2027
+
+[Task 2.4](../reports/2027-01-02-stabilization-task-2.4.md) đã triển khai đo phase/period từ các cụm CC quan sát được, phục hồi occurrence theo timeline video, kiểm loop 8 chu kỳ và restart mô phỏng. Chưa nghiệm thu seek/restart thực tế, audio-only hoặc hiệu năng trên video dài; không suy từ duration. R4 và các ca đo nghe thực tế vẫn mở.

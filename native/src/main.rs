@@ -20,7 +20,7 @@ mod state;
 mod updater;
 mod window;
 
-use bridge_http::{BridgeControlRequest, DiagnosticsResponse, ExtensionMediaPacket};
+use bridge_http::{BridgeControlRequest, BridgeUpdateRequest, DiagnosticsResponse};
 use clock::MediaClock;
 use config::{
     load_config, prune_disk_cache, prune_dsp_word_cache, prune_resolve_cache,
@@ -249,7 +249,7 @@ fn main() -> windows::core::Result<()> {
         }
 
         let (smtc_raw_tx, smtc_rx) = unbounded_channel::<SmtcSnapshot>();
-        let (ext_raw_tx, ext_rx) = unbounded_channel::<ExtensionMediaPacket>();
+        let (ext_raw_tx, ext_rx) = unbounded_channel::<BridgeUpdateRequest>();
         let (control_raw_tx, control_rx) = unbounded_channel::<BridgeControlRequest>();
         let (diag_raw_tx, diag_rx) =
             unbounded_channel::<tokio::sync::oneshot::Sender<DiagnosticsResponse>>();

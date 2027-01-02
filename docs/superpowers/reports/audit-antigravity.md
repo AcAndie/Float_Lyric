@@ -1,6 +1,6 @@
 # Báo cáo Kiểm tra Toàn diện Float Lyric v0.6.0 (Antigravity)
 
-[Đối chiếu độc lập, thứ tự sửa và kế hoạch tách file](../plans/2027-01-02-stabilization.md)
+[Đối chiếu độc lập, thứ tự sửa và kế hoạch tách file](../plans/2027-01-02-stabilization.md) · [Kiểm chứng và review sau Đợt 0–1](2027-01-02-stabilization-milestone1.md)
 
 - **Ngày kiểm tra:** 2027-01-02
 - **Mốc Git kiểm tra:** `5b02a10` (`feat: release Float Lyric v0.6.0`, nhánh `main`, cây làm việc sạch trước khi thêm test tái hiện)
@@ -385,3 +385,25 @@ Những hạng mục dưới đây phụ thuộc trực tiếp vào Chrome/Edge 
 ---
 
 *Báo cáo kết thúc tại đây. Chờ người dùng chọn các lỗi/hạng mục ưu tiên cần sửa trước khi thay đổi bất kỳ mã chạy nào.*
+
+## Theo dõi xử lý 2.1 (02/01/2027)
+
+- [Báo cáo Task 2.1](2027-01-02-stabilization-task-2.1.md): H10/H11 và phần M5.3 liên quan metadata/cache đã sửa và kiểm tự động. Các nhận xét audit gốc ở trên được giữ làm baseline; phần máy thật và các mục M5.3 khác vẫn mở.
+
+## Theo dõi xử lý 2.2 (02/01/2027)
+
+- [Báo cáo Task 2.2](2027-01-02-stabilization-task-2.2.md): M4 và B9 đã sửa, 13 fixture độc lập PASS sau sửa, toàn bộ 280 test PASS; giữ dữ liệu audit phía trên làm baseline. H4/H5/H7 và nghiệm thu thực tế vẫn mở.
+
+## Theo dõi xử lý 2.3 (02/01/2027)
+
+- [Báo cáo Task 2.3](2027-01-02-stabilization-task-2.3.md): H7 đã sửa và kiểm tự động, gồm 2 audit đảo assertion và 10 test bổ sung. Mô hình run chung xử lý hai biên rate, loop/cut/hold và từ chối xuất khi không biểu diễn được. H4/H5 (jitter, ad-lib, khoảng nghỉ, validate) vẫn thuộc 2.4; giữ audit gốc làm baseline.
+
+## Theo dõi xử lý 2.4 (02/01/2027)
+
+- [Báo cáo Task 2.4](2027-01-02-stabilization-task-2.4.md): H4/H5 đã sửa và kiểm tự động (3 audit RED → PASS, 3 test mới, Rust 293/293). R3b phục hồi loop dựa trên CC quan sát được, không suy ra từ duration. Giữ ngưỡng validate chung và audit gốc. Nghiệm thu ca thật, CC thiếu/audio-only và Verify Milestone 2 còn mở.
+
+## Theo dõi Verify Milestone 2 (02/01/2027)
+
+- [Báo cáo Verify Milestone 2](2027-01-02-stabilization-milestone2.md): 293/293 regression PASS, build/package PASS; 4 probe mới RED tại metadata version (H10/H11) và timed TTML wrapper (M4). Gate chưa đóng; giữ audit gốc và sửa các phát hiện trước F3.
+
+- 02/01/2027 — [Verify Milestone 2 sau sửa](2027-01-02-stabilization-milestone2.md): R1a/R1b/R2/R3 đều sửa, 4 probe RED → PASS, thêm 5 đối chứng; 302/302 Rust, Clippy, CI extension, release/package PASS. Nghiệm thu thật và F3 còn mở.

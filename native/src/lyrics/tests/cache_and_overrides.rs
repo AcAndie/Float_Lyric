@@ -459,3 +459,119 @@ fn test_legacy_lrc_cache_with_ai_fields_deserializes_cleanly() {
     assert!(!resaved.contains("aiReason"));
     assert!(!resaved.contains("resolvedProviders"));
 }
+
+#[test]
+fn task_2_1_old_manual_override_remains_addressable() {
+    let dir = std::env::temp_dir().join(format!("float-lyric-2-1-override-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let old_sig = "demo artist|demo song|v:remix,vinahouse|mix:vinahouse";
+    let key = track_offset_key(old_sig, 180.0);
+    let path = dir.join(format!("{}.lrc", fnv1a_hex(&key)));
+    let fixture = "[00:01.00] Synthetic test entry";
+    fs::write(&path, fixture).unwrap();
+    let current_sig = track_signature("Demo Song (Vinahouse Remix)", "Demo Artist");
+    assert_eq!(current_sig, old_sig);
+    let loaded = load_manual_override_for_in(&dir, "", &current_sig, 180.0).unwrap();
+    assert_eq!(loaded.raw_lrc, fixture);
+    assert!(has_manual_override_for_in(&dir, "", &current_sig, 180.0));
+    // An automatic lookup-key upgrade must not modify the old override bytes.
+    assert_eq!(fs::read_to_string(&path).unwrap(), fixture);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn task_2_1_old_negative_cache_does_not_block_new_lookup() {
+    let dir = std::env::temp_dir().join(format!("float-lyric-2-1-cache-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let sig = lookup_signature("Demo Track", "Demo Artist");
+    let old = format!("v3|r2|{sig}|d12|p1f");
+    let new = track_cache_key(&sig, 180.0, ProviderConfig::default());
+    let acoustic = track_cache_key(&lookup_signature("Demo Track (Acoustic)", "Demo Artist"), 180.0, ProviderConfig::default());
+    let now = 123456;
+    let negative = DiskCacheEntry { cached_at_unix: now, not_found: true, matched: None, candidates: Vec::new() };
+    let old_path = dir.join(format!("{}.json", fnv1a_hex(&old)));
+    fs::write(&old_path, serde_json::to_string(&negative).unwrap()).unwrap();
+    assert!(matches!(load_cached_in(&dir, &old, now), CacheLookup::NegativeHit));
+    assert!(matches!(load_cached_in(&dir, &new, now), CacheLookup::Miss));
+    assert!(matches!(load_cached_in(&dir, &acoustic, now), CacheLookup::Miss));
+    // A successful retry writes a new positive entry only for the current version.
+    let positive = DiskCacheEntry { cached_at_unix: now, not_found: false, matched: Some(MatchedLyrics { raw_lrc: "[00:01.00] fixture".into(), provider: "fixture".into(), ..Default::default() }), candidates: vec![] };
+    let new_path = dir.join(format!("{}.json", fnv1a_hex(&new)));
+    fs::write(&new_path, serde_json::to_string(&positive).unwrap()).unwrap();
+    assert!(matches!(load_cached_in(&dir, &new, now), CacheLookup::Hit(..)));
+    assert!(matches!(load_cached_in(&dir, &acoustic, now), CacheLookup::Miss));
+    assert!(old_path.is_file());
+    fs::remove_file(old_path).unwrap();
+    fs::remove_file(new_path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn task_2_1_cold_amll_does_not_pin_fallback_in_long_lived_cache() {
+    assert!(!can_persist_positive_match(true, false, "lrclib_exact"));
+    assert!(!can_persist_positive_match(true, false, "netease_yrc"));
+    assert!(can_persist_positive_match(true, true, "lrclib_exact"));
+    assert!(can_persist_positive_match(false, false, "lrclib_exact"));
+    assert!(can_persist_positive_match(true, false, "amll_ttml"));
+}
+
+#[test]
+fn milestone2_review_old_policy_cache_does_not_hide_new_version() {
+    crate::config::with_temp_app_data_dir("m2r4_cache", |_| {
+        let mut ctx = TrackContext {
+            title: "Demo Track".into(), artist: "Demo Artist".into(), duration: 180.0,
+            manual_override: Some(("Demo Track (Acoustic)".into(), "Demo Artist".into())),
+            ..Default::default()
+        };
+        let config = ProviderConfig::default();
+        let key = |ctx: &TrackContext| {
+            track_cache_key(&scoped_cache_sig_for_ctx(ctx, &lookup_signature(&ctx.title, &ctx.artist)), ctx.duration, config)
+        };
+        let current = key(&ctx);
+        assert!(current.starts_with("v4|r4|"));
+        let old = current.replacen("v4|r4|", "v4|r3|", 1);
+        let wrong_version = MatchedLyrics { raw_lrc: "[00:01.00] synthetic".into(), provider: "fixture".into(), ..Default::default() };
+        save_cached(&old, &wrong_version, &[]);
+        assert!(matches!(load_cached(&old), CacheLookup::Hit(..)));
+        assert!(matches!(load_cached(&current), CacheLookup::Miss));
+        ctx.manual_override = Some(("Demo Track (Alpha Remix)".into(), "Demo Artist".into()));
+        let current_negative = key(&ctx);
+        let old_negative = current_negative.replacen("v4|r4|", "v4|r3|", 1);
+        save_negative_cache(&old_negative);
+        assert!(matches!(load_cached(&old_negative), CacheLookup::NegativeHit));
+        assert!(matches!(load_cached(&current_negative), CacheLookup::Miss));
+        assert_ne!(current, current_negative);
+        // Both prior files are still intact; this is revision isolation, not deletion.
+        assert!(matches!(load_cached(&old), CacheLookup::Hit(..)));
+    });
+}
+
+#[test]
+fn warped_override_failure_preserves_existing_file_and_success_replaces_it() {
+    use crate::clock::{LyricTimeMap, TimeAnchor};
+    use crate::lrc::parse_lrc_full;
+    crate::config::with_temp_app_data_dir("t23_override", |_| {
+        let sig = "synthetic artist|synthetic track";
+        let dur = 100.0;
+        let old = "[00:01.00] Previous override";
+        save_manual_override_for("", sig, dur, old);
+        let path = overrides_dir().join(format!("{}.lrc", fnv1a_hex(&track_offset_key(sig, dur))));
+        let before = fs::read(&path).unwrap();
+        let s = parse_lrc_full("[00:49.00]<00:49.00>Alpha <00:50.10>bravo<00:51.00>", 100.0);
+        let cut = LyricTimeMap {
+            anchors: vec![TimeAnchor{media_sec:40.0,lyric_sec:40.0},TimeAnchor{media_sec:50.0,lyric_sec:80.0}],
+            ..Default::default()
+        };
+        assert!(save_warped_override_for("", sig, dur, &s.lines, &s.bubbles, &cut).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let ambiguous = LyricTimeMap {
+            anchors: vec![TimeAnchor{media_sec:30.0,lyric_sec:30.0},TimeAnchor{media_sec:60.0,lyric_sec:30.0}],
+            ..Default::default()
+        };
+        assert!(save_warped_override_for("", sig, dur, &s.lines, &s.bubbles, &ambiguous).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let saved = save_warped_override_for("", sig, dur, &s.lines, &s.bubbles, &LyricTimeMap::default()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    });
+}

@@ -6,43 +6,64 @@ const BRIDGE_BASE = 'http://127.0.0.1:18973';
 const BRIDGE_ENDPOINT = `${BRIDGE_BASE}/update`;
 const BACKOFF_MS = 4000;
 const ACTIVE_TAB_HOLD_MS = 3000;
+const SESSION_STALE_MS = 6500;
 const SESSION_KEY = 'floatLyricActiveTab';
 const BOOT_REATTACH_KEY = 'floatLyricBootReattached';
 
 let backoffUntil = 0;
-let activePlayingTabId = null;
-let activePlayingAt = 0;
+let activeTabState = {
+  tabId: null,
+  lastSeenAt: 0,
+  playing: false,
+  audible: null,
+  muted: false,
+};
 let lastBridgeVideoId = '';
 let bootReattachStarted = false;
+let activeTabLoad = null;
 
 // ---- Active Tab Persistence for YouTube CC ----
 
-function persistActiveTab(tabId, playingAt) {
-  activePlayingTabId = tabId;
-  activePlayingAt = playingAt;
+function persistActiveTab(tabId, opts = {}) {
+  if (tabId === null) {
+    activeTabState = { tabId: null, lastSeenAt: 0, playing: false, audible: null, muted: false };
+  } else {
+    activeTabState = {
+      tabId,
+      lastSeenAt: typeof opts.lastSeenAt === 'number' ? opts.lastSeenAt : 0,
+      playing: Boolean(opts.playing),
+      audible: typeof opts.audible === 'boolean' ? opts.audible : null,
+      muted: Boolean(opts.muted),
+    };
+  }
   chrome.storage?.session
     ?.set({
-      [SESSION_KEY]: { tabId, playingAt },
+      [SESSION_KEY]: activeTabState,
     })
     .catch(() => {});
 }
 
 async function loadActiveTabState() {
-  if (activePlayingTabId !== null) {
-    return { tabId: activePlayingTabId, playingAt: activePlayingAt };
-  }
-  try {
-    const data = await chrome.storage?.session?.get(SESSION_KEY);
-    const saved = data?.[SESSION_KEY];
-    if (saved && typeof saved.tabId === 'number') {
-      activePlayingTabId = saved.tabId;
-      activePlayingAt = saved.playingAt || 0;
-      return saved;
+  // Hydrate once per worker. Simultaneous initial messages must not each restore a stale owner.
+  if (!activeTabLoad) activeTabLoad = (async () => {
+    try {
+      const data = await chrome.storage?.session?.get(SESSION_KEY);
+      const saved = data?.[SESSION_KEY];
+      if (saved && typeof saved.tabId === 'number') {
+        activeTabState = {
+          tabId: saved.tabId,
+          lastSeenAt: typeof saved.lastSeenAt === 'number' ? saved.lastSeenAt : saved.playingAt || 0,
+          playing: typeof saved.playing === 'boolean' ? saved.playing : Boolean(saved.playingAt),
+          audible: typeof saved.audible === 'boolean' ? saved.audible : null,
+          muted: Boolean(saved.muted),
+        };
+      }
+    } catch {
+      // Ignore
     }
-  } catch {
-    // Ignore
-  }
-  return { tabId: null, playingAt: 0 };
+  })();
+  await activeTabLoad;
+  return activeTabState;
 }
 
 function postBridge(payload) {
@@ -149,9 +170,10 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  void loadActiveTabState().then((state) => {
+  void loadActiveTabState().then(() => {
+    const state = activeTabState;
     if (tabId === state.tabId) {
-      persistActiveTab(null, 0);
+      persistActiveTab(null);
       postStopSignal(tabId);
     }
   });
@@ -183,11 +205,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender?.tab?.id ?? null;
   const payload = message.payload;
 
-  // Immediate stop notification (tab navigated away from /watch or pagehide)
+  // Immediate stop notification (tab navigated away from /watch or pagehide).
+  // Never let a non-owner tab clear an active session or emit spurious stops!
   if (payload.isStopped) {
-    void loadActiveTabState().then((state) => {
-      if (tabId === state.tabId || state.tabId === null) {
-        persistActiveTab(null, 0);
+    void loadActiveTabState().then(() => {
+      const state = activeTabState;
+      const ownsSession =
+        (state.tabId !== null && tabId === state.tabId) ||
+        (state.tabId === null && tabId === null);
+      if (ownsSession) {
+        persistActiveTab(null);
         postStopSignal(tabId);
       }
     });
@@ -195,38 +222,62 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  // Multi-tab arbitration: hydrate active tab from session storage before deciding ownership
-  void loadActiveTabState().then((tabState) => {
+  // Multi-tab arbitration: separate session liveness (`lastSeenAt`) from active playback (`playing`),
+  // and prevent muted/paused tabs from hijacking or ping-ponging an audible owner tab.
+  void loadActiveTabState().then(() => {
+    const tabState = activeTabState;
     const curActiveId = tabState.tabId;
-    const curActiveAt = tabState.playingAt || 0;
-    if (payload.isPlaying && !payload.isAd) {
-      persistActiveTab(tabId, now);
-    } else if (
-      curActiveId !== null &&
-      tabId !== null &&
-      tabId !== curActiveId &&
-      now - curActiveAt < ACTIVE_TAB_HOLD_MS
-    ) {
-      sendResponse({ ok: true, ignored: true });
-      return;
-    } else if (tabId === curActiveId && !payload.isPlaying) {
-      persistActiveTab(tabId, 0);
+    const curLastSeen = tabState.lastSeenAt || 0;
+    const curAlive = curActiveId !== null && now - curLastSeen < SESSION_STALE_MS;
+    const incomingPlaying = Boolean(payload.isPlaying && !payload.isAd);
+    const incomingMuted = Boolean(sender?.tab?.mutedInfo?.muted);
+    const incomingAudible = incomingMuted ? false :
+      typeof sender?.tab?.audible === 'boolean' ? sender.tab.audible : null;
+
+    if (curActiveId !== null && tabId !== null && tabId !== curActiveId && curAlive) {
+      if (!incomingPlaying) {
+        // Paused or ad tab must NEVER hijack a live owner tab (even if owner is paused/in-ad)
+        sendResponse({ ok: true, ignored: true });
+        return;
+      }
+      if (incomingMuted && !tabState.muted) {
+        // Muted autoplay/background tab must NEVER hijack an unmuted owner tab
+        sendResponse({ ok: true, ignored: true });
+        return;
+      }
+      if (tabState.playing && !tabState.muted) {
+        if (tabState.audible === true && incomingAudible === false) {
+          sendResponse({ ok: true, ignored: true });
+          return;
+        }
+        if (now - curLastSeen < ACTIVE_TAB_HOLD_MS && !(tabState.audible === false && incomingAudible === true)) {
+          sendResponse({ ok: true, ignored: true });
+          return;
+        }
+      }
     }
 
-    // Back off when desktop app isn't running (always allow immediate retry when full captions arrive)
+    if (tabId !== null) {
+      persistActiveTab(tabId, {
+        lastSeenAt: now,
+        playing: incomingPlaying,
+        audible: incomingAudible,
+        muted: incomingMuted,
+      });
+    }
+
+    // Back off unconditionally when desktop app isn't running (even when captions are attached)
     const hasCaptions = Array.isArray(payload.captions) && payload.captions.length > 0;
-    if (now < backoffUntil && !hasCaptions) {
+    if (now < backoffUntil) {
       sendResponse({ ok: false, backoff: true });
       return;
     }
 
-    // Ask content.js to re-attach cached captions if the desktop app switched away or restarted
-    const needCaptions = Boolean(
-      payload.videoId &&
-        !payload.isAd &&
-        !hasCaptions &&
-        lastBridgeVideoId !== payload.videoId,
+    // Ask content.js to re-attach cached captions/metadata if the desktop app switched away or restarted
+    const switchedOrRestarted = Boolean(
+      payload.videoId && !payload.isAd && lastBridgeVideoId !== payload.videoId,
     );
+    const needCaptions = Boolean(switchedOrRestarted && !hasCaptions);
 
     const enriched = tabId !== null ? { ...payload, tabId } : payload;
 
@@ -236,21 +287,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           backoffUntil = 0;
           let bridgeNeedCaptions = false;
           let preferredCcLang = '';
+          let acceptedVideoId = '';
+          let bridgeNeedMeta = false;
+          let ignored = false;
           try {
             const data = await res.json();
             bridgeNeedCaptions = Boolean(data && data.needCaptions);
+            bridgeNeedMeta = Boolean(data && data.needMeta);
+            ignored = Boolean(data && (data.ignored || data.ok === false));
             if (data && typeof data.preferredCcLang === 'string') {
               preferredCcLang = data.preferredCcLang;
+            }
+            if (data && typeof data.videoId === 'string' && data.videoId) {
+              acceptedVideoId = data.videoId;
             }
           } catch {
             // Ignore non-JSON or older bridge builds
           }
-          if (payload.videoId && !payload.isAd) {
-            lastBridgeVideoId = payload.videoId;
+          if (ignored || (tabId !== null && activeTabState.tabId !== tabId)) {
+            sendResponse({ ok: true, ignored: true });
+            return;
+          }
+          if (acceptedVideoId === payload.videoId && !payload.isAd) {
+            lastBridgeVideoId = acceptedVideoId;
           }
           sendResponse({
             ok: true,
+            acceptedVideoId,
             needCaptions: needCaptions || bridgeNeedCaptions,
+            needMeta: switchedOrRestarted || bridgeNeedMeta,
             preferredCcLang: preferredCcLang || undefined,
           });
         } else {

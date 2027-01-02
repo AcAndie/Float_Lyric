@@ -17,7 +17,6 @@ struct KgSearchResp {
     status: i32,
     #[serde(default)]
     errcode: i32,
-    #[serde(default)]
     candidates: Vec<KgCandidate>,
 }
 #[derive(Deserialize)]
@@ -33,7 +32,17 @@ struct KgCandidate {
 }
 #[derive(Deserialize)]
 struct KgDownloadResp {
+    #[serde(default)]
+    status: i32,
+    #[serde(default)]
+    errcode: i32,
     content: Option<String>,
+}
+
+impl KgDownloadResp {
+    fn valid_content(self) -> Option<String> {
+        if self.errcode == 0 && (self.status == 0 || self.status == 200) { self.content } else { None }
+    }
 }
 
 /// Decrypts a Kugou KRC binary blob (`krc1` magic + 16-byte cyclic XOR + RFC 1950 zlib via `miniz_oxide`).
@@ -144,12 +153,15 @@ pub async fn search(
         m.match_score + if m.format == LyricFormat::Krc { 70.0 } else { 0.0 }
     };
 
+    let mut completion = super::LookupCompletion::new();
+    completion.record(ranked.len() <= 3);
     for (best, _pre, t_sim, a_sim) in ranked.into_iter().take(3) {
         let raw_dur = best.duration / 1000.0;
         let matched_dur = if raw_dur > 5.0 { Some(raw_dur) } else { None };
         let song_dur = matched_dur.unwrap_or_else(|| target_dur.unwrap_or(180.0));
         let version_mismatch = is_version_mismatch(&best.song, &query_tags);
         let mut song_cand: Option<MatchedLyrics> = None;
+        let mut decoded = false;
 
         // 1. Try word-level KRC (`fmt=krc`, decrypted via XOR + miniz_oxide zlib)
         if let Ok(dl_res) = client
@@ -167,10 +179,11 @@ pub async fn search(
         {
             if dl_res.status().is_success() {
                 if let Ok(dl_json) = dl_res.json::<KgDownloadResp>().await {
-                    if let Some(b64) = dl_json.content {
+                    if let Some(b64) = dl_json.valid_content() {
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
                         {
                             if let Some(krc_text) = decrypt_kugou_krc_bytes(&bytes) {
+                                decoded = detect_lyric_format(&krc_text) == LyricFormat::Krc;
                                 if detect_lyric_format(&krc_text) == LyricFormat::Krc {
                                     if let Some(final_score) = score_lyric_candidate(
                                         t_sim,
@@ -226,11 +239,12 @@ pub async fn search(
             {
                 if dl_res.status().is_success() {
                     if let Ok(dl_json) = dl_res.json::<KgDownloadResp>().await {
-                        if let Some(b64) = dl_json.content {
+                        if let Some(b64) = dl_json.valid_content() {
                             if let Ok(bytes) =
                                 base64::engine::general_purpose::STANDARD.decode(b64.trim())
                             {
                                 if let Ok(raw_utf8) = String::from_utf8(bytes) {
+                                    decoded |= has_lrc_timestamps(&raw_utf8);
                                     let raw_lrc =
                                         raw_utf8.trim_start_matches('\u{feff}').to_string();
                                     if has_lrc_timestamps(&raw_lrc) {
@@ -272,6 +286,7 @@ pub async fn search(
             }
         }
 
+        completion.record(decoded);
         if let Some(cand) = song_cand {
             if best_match
                 .as_ref()
@@ -285,13 +300,14 @@ pub async fn search(
                     && good_dur;
                 best_match = Some(cand);
                 if decisive {
+                    completion.record(false); // Bounded early win leaves other candidates unprobed.
                     break;
                 }
             }
         }
     }
 
-    (true, best_match)
+    (completion.is_complete(), best_match)
 }
 
 #[cfg(test)]
@@ -334,5 +350,18 @@ mod tests {
         // Corrupt last byte (Adler-32 checksum) -> miniz_oxide must reject it!
         *fake_krc.last_mut().unwrap() ^= 0xFF;
         assert!(decrypt_kugou_krc_bytes(&fake_krc).is_none());
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn kugou_download_error_body_cannot_be_treated_as_content() {
+        let blocked: KgDownloadResp = serde_json::from_str(r#"{"status":429,"errcode":1,"content":"dGVzdA=="}"#).unwrap();
+        assert!(blocked.valid_content().is_none());
+        let valid: KgDownloadResp = serde_json::from_str(r#"{"status":200,"errcode":0,"content":"dGVzdA=="}"#).unwrap();
+        assert_eq!(valid.valid_content().as_deref(), Some("dGVzdA=="));
+        assert!(serde_json::from_str::<KgSearchResp>(r#"{"status":200}"#).is_err());
     }
 }

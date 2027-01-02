@@ -5,7 +5,7 @@
 //! deterministically proving every finding without modifying runtime code.
 //! When a bug is fixed, invert/replace the corresponding `repro_*` test into a regression test.
 
-use crate::align::{align_synced_to_cc, align_tokens};
+use crate::align::align_synced_to_cc;
 use crate::alignment_monitor::AlignmentMonitor;
 use crate::bridge_http::{
     requires_extension_origin_for_control, ExtensionOriginPin, RemoteControlPatch,
@@ -15,8 +15,7 @@ use crate::config::AppConfig;
 use crate::dsp_sync::{LiveDspAligner, VocalFrame, VocalMaskTemplate};
 use crate::logger::redact_sensitive;
 use crate::lrc::{
-    export_warped_lrc, parse_lrc_full, parse_lrc_lines, parse_plain_lyrics_full, parse_ttml_full,
-    parse_yrc_full, SyncedLine, YoutubeCaptionCue,
+    export_warped_lrc, parse_lrc_full, parse_ttml_full, SyncedLine, YoutubeCaptionCue,
 };
 use crate::menu::should_show_clear_anchors;
 use crate::providers::amll::stream_find_best_amll_in_reader;
@@ -114,7 +113,7 @@ fn test_c1_amll_ttml_monolingual_translation_roman_and_wrong_language_gate() {
 }
 
 #[test]
-fn repro_b4_is_pure_noise_segment_drops_real_numeric_vn_and_single_letter_titles() {
+fn regression_h10_preserves_numeric_vn_and_single_letter_titles() {
     let h_2002 = generate_query_hypotheses("Anne-Marie - 2002 [Official Video]", "Anne-Marie");
     let h_22 = generate_query_hypotheses("Taylor Swift - 22", "Taylor Swift");
     let h_hot = generate_query_hypotheses("SEVENTEEN - HOT", "HYBE LABELS");
@@ -124,16 +123,16 @@ fn repro_b4_is_pure_noise_segment_drops_real_numeric_vn_and_single_letter_titles
     println!(
         "[REPRO B4] 2002={h_2002:?} | 22={h_22:?} | HOT={h_hot:?} | V={h_v:?} | Có Lỗi={h_vn:?}"
     );
-    // BUG: numeric / short / ordinary Vietnamese & English titles/artists are discarded as pure noise
-    assert!(!h_2002.iter().any(|(t, _)| t == "2002"));
-    assert!(!h_22.iter().any(|(t, _)| t == "22"));
-    assert!(!h_hot.iter().any(|(t, _)| t.eq_ignore_ascii_case("hot")));
-    assert!(!h_v.iter().any(|(_, a)| a.eq_ignore_ascii_case("v")));
-    assert!(!h_vn.iter().any(|(t, _)| t == "Có Lỗi"));
+    // Legitimate titles and artist identities survive upload-boilerplate filtering.
+    assert!(h_2002.iter().any(|(t, _)| t == "2002"));
+    assert!(h_22.iter().any(|(t, _)| t == "22"));
+    assert!(h_hot.iter().any(|(t, _)| t.eq_ignore_ascii_case("hot")));
+    assert!(h_v.iter().any(|(_, a)| a.eq_ignore_ascii_case("v")));
+    assert!(h_vn.iter().any(|(t, _)| t == "Có Lỗi"));
 }
 
 #[test]
-fn repro_b5_amll_prefilter_misses_unaccented_and_nfd_index_entries() {
+fn regression_h10_amll_matches_unaccented_and_nfd_index_entries() {
     let empty = HashSet::new();
 
     // Case 5a: Accented query (all words accented) vs unaccented ASCII entry in amll_index.jsonl
@@ -154,35 +153,35 @@ fn repro_b5_amll_prefilter_misses_unaccented_and_nfd_index_entries() {
     let hit_nfd = stream_find_best_amll_in_reader(Cursor::new(nfd_jsonl), &hyps_unaccented, &empty);
 
     println!("[REPRO B5] MoHo={hit_ascii:?} | LacTroi_ascii={hit_long:?} | LacTroi_nfd={hit_nfd:?}");
-    // BUG: has_accented_latin returns false for pure ASCII and NFD combining marks, skipping folded_anchors
-    assert!(hit_ascii.is_none());
-    assert!(hit_long.is_none());
-    assert!(hit_nfd.is_none());
+    // ASCII and decomposed metadata reach the same scorer as composed metadata.
+    assert!(hit_ascii.is_some());
+    assert!(hit_long.is_some());
+    assert!(hit_nfd.is_some());
 }
 
 #[test]
-fn repro_b7_dj_artist_unicode_shift_and_named_remix_rejects_vinahouse() {
+fn regression_h10_dj_artist_unicode_and_vinahouse_version() {
     // 7a: 'İ' U+0130 (2 bytes) -> "i\u{0307}" (3 bytes) shifts byte offset past end of string
     // causing strip_known_dj_artists to fail to strip "(DJ Snake)" -> false {"dj"} tag!
     let tags_dotted_i = detect_version_tags("İİ (DJ Snake)");
     // And duplicate non-boundary occurrence prevents stripping later valid "(DJ Snake)"
     let tags_repeat = detect_version_tags("xDJ Snake (DJ Snake)");
 
-    // 7b: "Vinahouse" is misidentified as a specific named remixer
+    // 7b: "Vinahouse" is a style, not a named remixer.
     let desc = named_remix_descriptor("Synthetic Track (Vinahouse Remix)");
     let conflict = conflicts_named_remix("Synthetic Track (Remix Vinahouse)", desc.as_deref());
 
     println!(
         "[REPRO B7] dotted_i_tags={tags_dotted_i:?} repeat_tags={tags_repeat:?} desc={desc:?} conflict={conflict}"
     );
-    assert!(tags_dotted_i.contains("dj"));
-    assert!(tags_repeat.contains("dj"));
-    assert_eq!(desc.as_deref(), Some("vinahouse"));
-    assert!(conflict);
+    assert!(!tags_dotted_i.contains("dj"));
+    assert!(!tags_repeat.contains("dj"));
+    assert_eq!(desc, None);
+    assert!(!conflict);
 }
 
 #[test]
-fn repro_b9_is_predominantly_cjk_fooled_by_ascii_lrc_headers() {
+fn regression_b9_ignores_ascii_lrc_headers() {
     let latin_main = "[00:05.00] Golden river flows quietly tonight";
     let cn_with_ascii_headers = "\
 [ar:Synthetic Artist Name]
@@ -193,13 +192,13 @@ fn repro_b9_is_predominantly_cjk_fooled_by_ascii_lrc_headers() {
 
     let picked = choose_secondary_lrc(latin_main, Some(cn_with_ascii_headers.to_string()), None);
     println!("[REPRO B9] secondary_picked_is_some={}", picked.is_some());
-    // BUG: ASCII header metadata dilutes Hanzi ratio below 45%, letting unsolicited Chinese slip through
-    assert!(picked.is_some());
+    // ASCII metadata must not dilute the CJK ratio.
+    assert!(picked.is_none());
 }
 
 #[test]
 fn repro_align_piecewise_dialogue_break_breaks_under_100ms_jitter() {
-    // 1.0x studio track with 42s MV dialogue break; adding realistic +0.10s jitter on post-break cue
+    // 1.0x studio track with 42s MV dialogue break and +/-0.10s onset jitter.
     let lrc = "\
 [00:10.00] Midnight streetlights flicker softly along the river walk
 [00:18.00] Footsteps echo slowly under silver autumn rain tonight
@@ -211,41 +210,37 @@ fn repro_align_piecewise_dialogue_break_breaks_under_100ms_jitter() {
 [01:10.00] Carrying this melody until the final curtain falls";
     let synced = parse_lrc_full(lrc, 90.0);
 
-    let cc_with_jitter = vec![
+    let mut cc_with_jitter = vec![
         make_cue(15.0, 5.0, "Midnight streetlights flicker softly along the river walk"),
         make_cue(23.0, 5.0, "Footsteps echo slowly under silver autumn rain tonight"),
         make_cue(31.0, 5.0, "Holding onto memories before the northern winds arrive"),
         make_cue(39.0, 5.0, "Distant sirens fading gently over quiet rooftops now"),
         make_cue(58.0, 5.0, "Wait right here I need to tell you something important"),
         make_cue(72.0, 5.0, "Are you sure we should leave before sunrise tomorrow"),
-        // Just +0.10s late (93.1 instead of 93.0) on first post-break cue
-        make_cue(93.1, 5.0, "Morning breaks with golden ribbons painting every cloud"),
+        make_cue(93.0, 5.0, "Morning breaks with golden ribbons painting every cloud"),
         make_cue(101.0, 5.0, "Voices rising together like a choir in the sunlit square"),
         make_cue(109.0, 5.0, "Every shadow disappears beneath the warmth of spring"),
         make_cue(117.0, 5.0, "Carrying this melody until the final curtain falls"),
     ];
 
-    let res = align_synced_to_cc(&synced.lines, &cc_with_jitter, false);
-
-    // Direct demonstration of the underlying LyricTimeMap::lyric_to_media 42s jump:
-    let map = LyricTimeMap {
-        lyric_rate: 1.0,
-        anchors: vec![
-            TimeAnchor { media_sec: 15.0, lyric_sec: 10.0 },
-            TimeAnchor { media_sec: 39.0, lyric_sec: 34.0 },
-            TimeAnchor { media_sec: 93.1, lyric_sec: 46.1 },
-            TimeAnchor { media_sec: 117.0, lyric_sec: 70.0 },
-        ],
-        ..Default::default()
-    };
-    let mapped_media = map.lyric_to_media(46.0);
-    println!(
-        "[REPRO ALIGN-4] align_res_is_none={} | lyric_to_media(46.0)={mapped_media:.2}s (expected ~93.0s)",
-        res.is_none()
-    );
-    // BUG: 46.0 < 46.1 enters preceding dialogue break segment and maps backward to 51.0s (42s error!)
-    assert!((mapped_media - 51.0).abs() < 0.05);
-    assert!(res.is_none());
+    for jitter in [-100., 0., 100.] {
+        cc_with_jitter[3].start_ms = 39000. - jitter;
+        cc_with_jitter[6].start_ms = 93000. + jitter;
+        let res = align_synced_to_cc(&synced.lines, &cc_with_jitter, false)
+            .expect("100ms onset jitter must not reject an otherwise confirmed dialogue break");
+        assert_eq!(res.mode, crate::align::SyncMethod::YtCcPiecewise);
+        assert!((res.time_map.lyric_to_media(46.0).unwrap() - 93.0).abs() <= 0.11);
+        let exported = export_warped_lrc(&synced.lines, &synced.bubbles, &res.time_map, None).unwrap();
+        let rt = parse_lrc_full(&exported, 130.0);
+        assert_eq!(rt.lines.len(), synced.lines.len());
+        assert!((rt.lines[4].start_time - 93.0).abs() <= 0.11);
+        let mut prev = 0.;
+        for n in 0..1300 {
+            let now = res.time_map.media_to_lyric(n as f64 / 10.);
+            assert!(now + 1e-8 >= prev, "time rewound at sample {n}");
+            prev = now;
+        }
+    }
 }
 
 #[test]
@@ -268,8 +263,7 @@ fn repro_align_validate_rejects_exact_track_with_filler_inside_20s_break() {
 
     let res = align_synced_to_cc(&lines, &cc, false);
     println!("[REPRO ALIGN-5] exact_0s_error_with_Oh_filler_res={res:?}");
-    // BUG: span=26s > 20s and idx 4 > idx 2 + 1 sets hole=true and rejects exact 0.00s studio track!
-    assert!(res.is_none());
+    assert_eq!(res.expect("non-distinctive filler is not missing verse evidence").mode, crate::align::SyncMethod::YtCcVerified);
 }
 
 #[test]
@@ -300,13 +294,12 @@ fn repro_align_exact_repeated_blocks_rejects_verified_chorus_with_adlib() {
 
     let res = align_synced_to_cc(&lines, &cc, false);
     println!("[REPRO ALIGN-6] exact_0s_error_chorus_adlib_res={res:?}");
-    // BUG: exact_repeated_blocks matches only chorus #1 and discards 0.00s-error YtCcVerified!
-    assert!(res.is_none());
+    assert_eq!(res.expect("an optional edge ad-lib is not an extra source occurrence").mode, crate::align::SyncMethod::YtCcVerified);
 }
 
 #[test]
-fn repro_clock_slope_range_mismatch_062_165_vs_055_185() {
-    // 1.75x Nightcore with 3 anchors -> seg_slope 1.75 > 1.65 bypasses linear interpolation
+fn regression_clock_slope_supports_advertised_rate_bounds() {
+    // 1.75x Nightcore with three anchors must interpolate at the local slope.
     let tm_fast = LyricTimeMap {
         lyric_rate: 1.70,
         anchors: vec![
@@ -320,7 +313,7 @@ fn repro_clock_slope_range_mismatch_062_165_vs_055_185() {
     let at_a1 = tm_fast.media_to_lyric(50.0);
     let jump_fast = at_a1 - before_a1;
 
-    // 0.58x Slowed with 2 anchors -> seg_slope 0.58 < 0.62 enters DJ-drop hold branch
+    // 0.58x Slowed with two anchors must not be treated as an instrumental hold.
     let tm_slow = LyricTimeMap {
         lyric_rate: 0.58,
         anchors: vec![
@@ -335,22 +328,22 @@ fn repro_clock_slope_range_mismatch_062_165_vs_055_185() {
     println!(
         "[REPRO CLOCK-8] 1.75x: before={before_a1:.2} at={at_a1:.2} jump={jump_fast:.2}s | 0.58x: before={slow_before:.2} at={slow_at:.2}"
     );
-    assert!(jump_fast > 2.0);
-    assert!((slow_at - slow_before) > 0.075);
+    assert!((jump_fast - 0.175).abs() < 0.001);
+    assert!((slow_at - slow_before - 0.029).abs() < 0.001);
 }
 
 #[test]
-fn repro_clock_and_export_repeated_chorus_and_cut_verse_bugs() {
-    // 9a: Repeated chorus anchor followed by outro anchor corrupts lyric_to_media by ~25s
+fn regression_clock_and_export_repeated_chorus_and_cut_verse() {
+    // 9a: Earliest inverse occurrence must survive a repeated chorus and later outro.
     let mut tm = LyricTimeMap::default();
     tm.add_or_update_anchor(10.0, 10.0);
     tm.add_or_update_anchor(50.0, 50.0);
     tm.add_or_update_anchor(60.0, 20.0); // repeat chorus
     tm.add_or_update_anchor(80.0, 60.0); // outro
     let forward_55 = tm.media_to_lyric(55.0);
-    let inverse_55 = tm.lyric_to_media(55.0);
+    let inverse_55 = tm.lyric_to_media(55.0).unwrap();
 
-    // 9b: export_warped_lrc drops repeated chorus occurrence at media=90s
+    // 9b: The export must include the repeated chorus at media=90s.
     let tm_repeat = LyricTimeMap {
         lyric_rate: 1.0,
         anchors: vec![
@@ -362,11 +355,11 @@ fn repro_clock_and_export_repeated_chorus_and_cut_verse_bugs() {
     };
     let raw_repeat = "[00:10.00] verse one\n[00:20.00] chorus alpha\n[00:30.00] chorus bravo\n[00:50.00] verse two";
     let synced_repeat = parse_lrc_full(raw_repeat, 120.0);
-    let exported_repeat = export_warped_lrc(&synced_repeat.lines, &synced_repeat.bubbles, &tm_repeat);
+    let exported_repeat = export_warped_lrc(&synced_repeat.lines, &synced_repeat.bubbles, &tm_repeat, None).unwrap();
     let reparsed_repeat = parse_lrc_full(&exported_repeat, 120.0);
     let lines_near_90 = reparsed_repeat.lines.iter().filter(|l| l.start_time >= 80.0).count();
 
-    // 10: Cut-verse export spills past post-cut anchor by >1.0s
+    // 10: Cut-verse export must omit skipped rows, with the post-cut anchor intact.
     let raw_cut: String = (0..22)
         .map(|i| format!("[00:{:02}.00] cut line {i}", 40 + i * 2))
         .collect::<Vec<_>>()
@@ -380,7 +373,7 @@ fn repro_clock_and_export_repeated_chorus_and_cut_verse_bugs() {
         ],
         ..Default::default()
     };
-    let exported_cut = export_warped_lrc(&synced_cut.lines, &synced_cut.bubbles, &tm_cut);
+    let exported_cut = export_warped_lrc(&synced_cut.lines, &synced_cut.bubbles, &tm_cut, None).unwrap();
     let reparsed_cut = parse_lrc_full(&exported_cut, 100.0);
     let post_cut_line = reparsed_cut
         .lines
@@ -393,68 +386,11 @@ fn repro_clock_and_export_repeated_chorus_and_cut_verse_bugs() {
         post_cut_line.start_time
     );
     assert!((forward_55 - 55.0).abs() < 0.01);
-    assert!((inverse_55 - 79.94).abs() < 0.05);
-    assert_eq!(lines_near_90, 0);
-    assert!(post_cut_line.start_time > 50.8);
-}
-
-#[test]
-fn repro_lrc_parser_and_export_bugs() {
-    // 11: A2 Enhanced LRC drops leading word before first <mm:ss.xx>
-    let a2 = parse_lrc_full("[00:10.00] Alpha <00:10.50>bravo <00:11.00>charlie", 30.0);
-    let a2_words: Vec<&str> = a2.bubbles.iter().map(|b| b.text.as_str()).collect();
-
-    // 12: YRC '♪' line leaves orphaned bubble merged into next line
-    let yrc = "[10000,2000](10000,2000,0)♪\n[15000,2000](15000,500,0)Alpha (15500,500,0)bravo";
-    let yrc_parsed = parse_yrc_full(yrc, None);
-    let yrc_line0_words: Vec<&str> = yrc_parsed.bubbles
-        [yrc_parsed.lines[0].word_start_idx..yrc_parsed.lines[0].word_end_idx]
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect();
-
-    // 13: Dense plain lyrics collapse trailing bubbles onto identical start_time
-    let dense = parse_plain_lyrics_full(&"word ".repeat(300), 20.0);
-    let same_start_tail = dense
-        .bubbles
-        .windows(2)
-        .filter(|w| (w[0].start_time - w[1].start_time).abs() < 1e-9)
-        .count();
-
-    // 16: export_warped_lrc injects spaces into unspaced CJK text
-    let cjk = parse_lrc_full("[00:10.00] 夜空中最亮的星", 30.0);
-    let cjk_exported = export_warped_lrc(&cjk.lines, &cjk.bubbles, &LyricTimeMap::default());
-    let cjk_roundtrip = parse_lrc_full(&cjk_exported, 30.0);
-
-    // 17: [offset:+6000] clamps early lines to 0.0 before bilingual merge, dropping line 3
-    let off_lines =
-        parse_lrc_lines("[offset:+6000]\n[00:01.00] Line One\n[00:03.00] Line Two\n[00:05.00] Line Three");
-
-    // 19: Thai tone marks (Mai Ek U+0E48 / Mai Tho U+0E49) shatter words into space-separated fragments;
-    // Hebrew Niqqud & Arabic Harakat are not stripped so vocalized vs unvocalized forms never match.
-    let th_tone = align_tokens("ไม่ก้าว");
-    let he_vocalized = align_tokens("שָׁלוֹם");
-    let he_plain = align_tokens("שלום");
-    let ar_vocalized = align_tokens("مُحَمَّدْ");
-    let ar_plain = align_tokens("محمد");
-
-    println!(
-        "[REPRO PARSER] a2={a2_words:?} | yrc_l0={yrc_line0_words:?} | plain_dups={same_start_tail} | cjk_rt='{}' | offset_lines={} | th={th_tone:?} he_eq={} ar_eq={}",
-        cjk_roundtrip.lines[0].text,
-        off_lines.len(),
-        he_vocalized == he_plain,
-        ar_vocalized == ar_plain
-    );
-
-    assert_eq!(a2_words, vec!["bravo", "charlie"]);
-    assert_eq!(yrc_line0_words, vec!["♪", "Alpha", "bravo"]);
-    assert!(same_start_tail > 50);
-    assert_eq!(cjk_roundtrip.lines[0].text, "夜空 中最 亮的星");
-    assert_eq!(off_lines.len(), 1);
-    assert_eq!(off_lines[0].secondary.as_deref(), Some("Line Two"));
-    assert_eq!(th_tone, vec!["ไม", "ก", "าว"]);
-    assert_ne!(he_vocalized, he_plain);
-    assert_ne!(ar_vocalized, ar_plain);
+    assert!((inverse_55 - 55.0).abs() < 0.005);
+    assert_eq!(lines_near_90, 3);
+    assert!((post_cut_line.start_time - 50.0).abs() < 0.01);
+    assert_eq!(reparsed_cut.lines.len(), 7); // first five plus the two post-cut lines
+    assert!(!reparsed_cut.lines.iter().any(|l| l.text == "cut line 10"));
 }
 
 #[test]
@@ -654,6 +590,10 @@ fn test_bridge_origin_policy_guards_writes_and_ignores_reads() {
         RemoteControlPatch { lyric_rate: Some(1.15), ..Default::default() },
         RemoteControlPatch { low_ram_mode: Some(false), ..Default::default() },
         RemoteControlPatch { auto_sync_with_audio: Some(false), ..Default::default() },
+        RemoteControlPatch { visible: Some(false), ..Default::default() },
+        RemoteControlPatch { action: Some("toggle_showcase".to_string()), ..Default::default() },
+        RemoteControlPatch { action: Some("resync_with_cc".to_string()), ..Default::default() },
+        RemoteControlPatch { select_candidate_idx: Some(1), ..Default::default() },
     ] {
         assert!(
             requires_extension_origin_for_control(&patch),
@@ -661,19 +601,9 @@ fn test_bridge_origin_policy_guards_writes_and_ignores_reads() {
         );
     }
 
-    // Pure in-memory / ephemeral controls without file mutations do NOT require Origin pin
-    for patch in [
-        RemoteControlPatch { visible: Some(false), ..Default::default() },
-        RemoteControlPatch { action: Some("toggle_play".to_string()), ..Default::default() },
-        RemoteControlPatch { action: Some("toggle_showcase".to_string()), ..Default::default() },
-        RemoteControlPatch { action: Some("resync_cc".to_string()), ..Default::default() },
-        RemoteControlPatch { select_candidate_idx: Some(1), ..Default::default() },
-    ] {
-        assert!(
-            !requires_extension_origin_for_control(&patch),
-            "Ephemeral non-writing control patch should not require Origin: {patch:?}"
-        );
-    }
+    // Direct transport stays compatible with local clients.
+    let patch = RemoteControlPatch { action: Some("toggle_play".to_string()), ..Default::default() };
+    assert!(!requires_extension_origin_for_control(&patch));
 
     // Read-only CORS check (`allows_cors`) must NOT mutate pin state; real extension can still pin first
     let pin = ExtensionOriginPin::default();
@@ -696,17 +626,23 @@ fn test_bridge_origin_policy_guards_writes_and_ignores_reads() {
 }
 
 #[test]
-fn repro_smtc_timelineless_pause_snaps_clock_to_zero() {
+fn test_h13_smtc_timelineless_pause_holds_clock_position() {
     let mut clock = MediaClock::new();
     clock.reset(90.0, true, 0.0, 1.0);
-    // Simulate apply_smtc_snapshot pause branch (`state/mod.rs:797-800`):
-    // `if snap.last_updated_unix_ms > 0 || !snap.is_playing` calls `sync_position(0.0, None, false)`
     clock.set_playing(false);
-    clock.sync_position(0.0, None, false);
-    let pos_after_pause = clock.current_time();
 
-    println!("[REPRO SMTC-8] pos_after_timelineless_pause={pos_after_pause:.2}s (was 90.00s)");
-    assert!((pos_after_pause - 0.0).abs() < 1e-6);
+    // Timeline-less player reports last_updated_unix_ms=0, position=0.0 on pause -> MUST NOT snap to 0!
+    assert!(!crate::state::should_sync_smtc_position(0, false, 0.0));
+    if crate::state::should_sync_smtc_position(0, false, 0.0) {
+        clock.sync_position(0.0, None, false);
+    }
+    assert!((clock.current_time() - 90.0).abs() < 0.25);
+
+    // Valid non-zero paused position without timestamp OR real timestamped position=0.0 STILL syncs!
+    assert!(crate::state::should_sync_smtc_position(0, false, 45.2));
+    assert!(crate::state::should_sync_smtc_position(1_700_000_000_000, false, 0.0));
+    assert!(crate::state::should_sync_smtc_position(1_700_000_000_000, true, 0.0));
+    assert!(!crate::state::should_sync_smtc_position(0, true, 0.0));
 }
 
 #[test]
