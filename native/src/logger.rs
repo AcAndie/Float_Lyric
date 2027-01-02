@@ -67,25 +67,46 @@ pub fn redact_sensitive(input: &str) -> String {
     out.push_str(rest);
     s = out;
 
-    // 2. Redact `Bearer <token>` (case-insensitive)
-    s = redact_after_case_insensitive(&s, "bearer ", |b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-    });
+    // 2. Redact `Bearer <token>` and `Basic <credentials>` (case-insensitive, 1+ spaces/tabs)
+    for scheme in ["bearer", "basic"] {
+        s = redact_auth_scheme(&s, scheme);
+    }
 
-    // 3. Redact sensitive query/assignment params (`key=`, `api_key=`, `apikey=`, `token=`, `access_token=`, `secret=`)
+    // 3. Redact sensitive query/assignment params (including Kugou `accesskey=`)
     for param in [
         "api_key=",
         "apikey=",
+        "access_key=",
+        "accesskey=",
         "access_token=",
         "auth_token=",
         "token=",
         "secret=",
-        "key=",
+        "password=",
     ] {
-        s = redact_param_value(&s, param);
+        s = redact_param_value(&s, param, false);
+    }
+    // Redact generic `key=` only in URL query context (`?key=` / `&key=`) so internal structured
+    // log fields like `DSP word cache flushed: key=...` remain intact.
+    s = redact_param_value(&s, "key=", true);
+
+    // 4. Redact JSON-style sensitive string fields (`"token": "..."`, `"api_key": "..."`, etc.)
+    for field in [
+        "api_key",
+        "apikey",
+        "access_key",
+        "accesskey",
+        "access_token",
+        "auth_token",
+        "token",
+        "secret",
+        "password",
+        "authorization",
+    ] {
+        s = redact_json_string_field(&s, field);
     }
 
-    // 4. Redact well-known secret prefixes (`sk-...`, `gsk_...`, `AIza...`, `dpapi:...`)
+    // 5. Redact well-known secret prefixes (`sk-...`, `gsk_...`, `AIza...`, `dpapi:...`)
     for prefix in ["sk-", "gsk_", "AIza", "dpapi:"] {
         s = redact_prefixed_token(&s, prefix);
     }
@@ -93,17 +114,35 @@ pub fn redact_sensitive(input: &str) -> String {
     s
 }
 
-fn redact_after_case_insensitive(input: &str, marker_lower: &str, pred: fn(u8) -> bool) -> String {
+fn is_auth_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn redact_auth_scheme(input: &str, scheme_lower: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    let mlen = marker_lower.len();
+    let slen = scheme_lower.len();
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find(marker_lower) {
+    while let Some(rel) = lower[pos..].find(scheme_lower) {
         let start = pos + rel;
-        let val_start = start + mlen;
-        let bytes = input.as_bytes();
+        let boundary_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let after_scheme = start + slen;
+        if !boundary_ok
+            || after_scheme >= bytes.len()
+            || !matches!(bytes[after_scheme], b' ' | b'\t')
+        {
+            out.push_str(&input[pos..after_scheme]);
+            pos = after_scheme;
+            continue;
+        }
+        let mut val_start = after_scheme;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
         let mut end = val_start;
-        while end < bytes.len() && pred(bytes[end]) {
+        while end < bytes.len() && is_auth_token_byte(bytes[end]) {
             end += 1;
         }
         out.push_str(&input[pos..val_start]);
@@ -118,24 +157,25 @@ fn redact_after_case_insensitive(input: &str, marker_lower: &str, pred: fn(u8) -
     out
 }
 
-fn redact_param_value(input: &str, param_lower: &str) -> String {
+fn redact_param_value(input: &str, param_lower: &str, require_url_query_delim: bool) -> String {
     let lower = input.to_ascii_lowercase();
     let plen = param_lower.len();
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find(param_lower) {
         let start = pos + rel;
-        // Require boundary before param name (`?`, `&`, space, punctuation, or start of string)
-        let boundary_ok = start == 0
-            || !input.as_bytes()[start - 1].is_ascii_alphanumeric()
-                && input.as_bytes()[start - 1] != b'_';
+        let boundary_ok = if require_url_query_delim {
+            start > 0 && matches!(bytes[start - 1], b'?' | b'&')
+        } else {
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_')
+        };
         let val_start = start + plen;
         if !boundary_ok {
             out.push_str(&input[pos..val_start]);
             pos = val_start;
             continue;
         }
-        let bytes = input.as_bytes();
         let mut end = val_start;
         while end < bytes.len()
             && !matches!(
@@ -147,6 +187,56 @@ fn redact_param_value(input: &str, param_lower: &str) -> String {
         }
         out.push_str(&input[pos..val_start]);
         if end > val_start {
+            out.push_str("[REDACTED]");
+            pos = end;
+        } else {
+            pos = val_start;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn redact_json_string_field(input: &str, field_lower: &str) -> String {
+    let needle = format!("\"{field_lower}\"");
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel;
+        let mut i = start + needle.len();
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            out.push_str(&input[pos..start + needle.len()]);
+            pos = start + needle.len();
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            out.push_str(&input[pos..i]);
+            pos = i;
+            continue;
+        }
+        let val_start = i + 1;
+        let mut end = val_start;
+        while end < bytes.len() {
+            if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                end += 2;
+                continue;
+            }
+            if bytes[end] == b'"' {
+                break;
+            }
+            end += 1;
+        }
+        out.push_str(&input[pos..val_start]);
+        if end < bytes.len() && end > val_start {
             out.push_str("[REDACTED]");
             pos = end;
         } else {

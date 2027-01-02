@@ -144,6 +144,7 @@
   const btnCopyFeedback = document.getElementById('btnCopyFeedback');
   const updateInlineMsg = document.getElementById('updateInlineMsg');
   const feedbackInlineMsg = document.getElementById('feedbackInlineMsg');
+  const controlErrorBanner = document.getElementById('controlErrorBanner');
 
   let activeTab = null;
   let currentPage = 'music';
@@ -752,6 +753,31 @@
     return false;
   }
 
+  function formatControlError(status, rawError) {
+    if (status === 403) {
+      return '⚠ Bị từ chối (HTTP 403): phiên đang ghim extension khác hoặc thiếu quyền Origin. Hãy đóng popup trình duyệt khác hoặc khởi động lại Float Lyric.';
+    }
+    if (status === 504) {
+      return '⚠ Float Lyric Desktop phản hồi quá chậm (HTTP 504). Thử lại sau giây lát.';
+    }
+    if (rawError) return `⚠ ${rawError}`;
+    return status > 0
+      ? `⚠ Float Lyric Desktop từ chối yêu cầu (HTTP ${status}).`
+      : '⚠ Không kết nối được Float Lyric Desktop (hãy kiểm tra app đang chạy).';
+  }
+
+  function showControlError(msg) {
+    if (!controlErrorBanner) return;
+    controlErrorBanner.textContent = msg;
+    controlErrorBanner.classList.remove('hidden');
+  }
+
+  function clearControlError() {
+    if (!controlErrorBanner) return;
+    controlErrorBanner.textContent = '';
+    controlErrorBanner.classList.add('hidden');
+  }
+
   function sendAppControl(patch) {
     stateFetchGen += 1;
     controlInFlight += 1;
@@ -769,6 +795,7 @@
           data = null;
         }
         if (res.ok && data && data.ok) {
+          clearControlError();
           appState = data;
           if (controlInFlight <= 1) {
             renderAppState(data);
@@ -778,17 +805,25 @@
         if (res.status === 404) {
           setConnectionVisual(false, true);
         }
-        const errMsg =
-          (data && typeof data.error === 'string' && data.error) ||
-          `Float Lyric Desktop từ chối yêu cầu (HTTP ${res.status}).`;
+        const errMsg = formatControlError(
+          res.status,
+          data && typeof data.error === 'string' ? data.error : '',
+        );
+        if (!patch?.silent || res.status === 403) {
+          showControlError(errMsg);
+        }
         return { ok: false, state: null, status: res.status, error: errMsg };
       } catch {
         setConnectionVisual(false, false);
+        const errMsg = formatControlError(0, '');
+        if (!patch?.silent) {
+          showControlError(errMsg);
+        }
         return {
           ok: false,
           state: null,
           status: 0,
-          error: 'Không kết nối được Float Lyric Desktop (hãy kiểm tra app đang chạy).',
+          error: errMsg,
         };
       } finally {
         controlInFlight = Math.max(0, controlInFlight - 1);
@@ -1257,10 +1292,17 @@
     }
   });
 
-  btnCheckUpdate.addEventListener('click', () => {
+  btnCheckUpdate.addEventListener('click', async () => {
     btnCheckUpdate.disabled = true;
     btnCheckUpdateLabel.textContent = 'Đang kiểm tra...';
-    void sendAppControl({ action: 'check_update' });
+    const result = await sendAppControl({ action: 'check_update' });
+    if (!result.ok) {
+      btnCheckUpdate.disabled = false;
+      btnCheckUpdateLabel.textContent = 'Kiểm tra cập nhật';
+      updateInlineMsg.style.color = '#fb7185';
+      updateInlineMsg.textContent = result.error;
+      updateInlineMsg.style.display = 'block';
+    }
   });
 
   btnOpenRelease.addEventListener('click', () => {
@@ -1275,7 +1317,16 @@
     feedbackInlineMsg.style.display = 'none';
     try {
       const res = await fetch(`${BRIDGE_BASE}/diagnostics`, { cache: 'no-store' });
-      const data = await res.json();
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        const code = data && typeof data.error === 'string' ? ` (${data.error})` : '';
+        throw new Error(`HTTP ${res.status}${code}`);
+      }
       if (!data?.ok || !data.reportText) {
         throw new Error('Không lấy được thông tin chẩn đoán từ App');
       }
@@ -1284,9 +1335,10 @@
       feedbackInlineMsg.textContent =
         '✓ Đã copy báo cáo lỗi & thông tin bài hát! Hãy dán (Ctrl+V) gửi cho tác giả.';
       feedbackInlineMsg.style.display = 'block';
-    } catch {
+    } catch (err) {
       feedbackInlineMsg.style.color = '#fb7185';
-      feedbackInlineMsg.textContent = '⚠ Không copy được báo cáo (kiểm tra App đang mở).';
+      const detail = err?.message ? `: ${err.message}` : '';
+      feedbackInlineMsg.textContent = `⚠ Không copy được báo cáo${detail} (kiểm tra App đang mở).`;
       feedbackInlineMsg.style.display = 'block';
     } finally {
       btnCopyFeedback.disabled = false;

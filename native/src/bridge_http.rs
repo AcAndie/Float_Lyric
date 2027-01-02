@@ -308,14 +308,17 @@ impl ExtensionOriginPin {
         }
     }
 
-    pub(crate) fn observe(&self, origin: &str) {
-        if is_allowed_origin(origin) {
-            let norm = origin.trim().to_ascii_lowercase();
-            if let Ok(mut guard) = self.0.lock() {
-                if guard.is_none() {
-                    *guard = Some(norm);
-                }
-            }
+    pub(crate) fn allows_cors(&self, origin: &str) -> bool {
+        if !is_allowed_origin(origin) {
+            return false;
+        }
+        let norm = origin.trim().to_ascii_lowercase();
+        let Ok(guard) = self.0.lock() else {
+            return false;
+        };
+        match guard.as_deref() {
+            None => true,
+            Some(pinned) => pinned == norm,
         }
     }
 }
@@ -325,11 +328,42 @@ fn is_json_content_type(ct: Option<&str>) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
-/// Host-sensitive, file-mutating, or credential-bearing control patches must originate from the
-/// pinned companion browser extension context.
+/// Every host-sensitive, config-persisting, cache/override-mutating, or external-network
+/// `/control` patch must originate from the pinned companion browser extension context.
+/// Pure in-memory ephemeral actions (`visible`, `select_candidate_idx`, `toggle_play`,
+/// `toggle_showcase`, `resync_cc`) do not write or delete files.
 pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool {
-    if patch.autostart.is_some()
+    if patch.adjust_offset_ms.is_some()
+        || patch.offset_ms.is_some()
+        || patch.lyric_rate.is_some()
+        || patch.anchor_line_idx.is_some()
+        || patch.locked.is_some()
+        || patch.always_on_top.is_some()
+        || patch.corner.is_some()
+        || patch.display_mode.is_some()
+        || patch.theme.is_some()
+        || patch.custom_accent_color.is_some()
+        || patch.bubble_scale.is_some()
+        || patch.float_speed.is_some()
+        || patch.backdrop_opacity.is_some()
+        || patch.fx_enabled.is_some()
+        || patch.prosody_enabled.is_some()
+        || patch.show_translation.is_some()
+        || patch.show_track_header.is_some()
+        || patch.auto_hide_when_paused.is_some()
+        || patch.fade_on_hover_locked.is_some()
+        || patch.auto_hide_fullscreen.is_some()
+        || patch.exclude_from_capture.is_some()
+        || patch.low_ram_mode.is_some()
+        || patch.autostart.is_some()
         || patch.auto_check_updates.is_some()
+        || patch.enable_amll.is_some()
+        || patch.enable_lrclib.is_some()
+        || patch.enable_qqmusic.is_some()
+        || patch.enable_netease.is_some()
+        || patch.enable_kugou.is_some()
+        || patch.auto_sync_with_cc.is_some()
+        || patch.auto_sync_with_audio.is_some()
         || patch.override_query_title.is_some()
         || patch.override_query_artist.is_some()
     {
@@ -339,12 +373,15 @@ pub fn requires_extension_origin_for_control(patch: &RemoteControlPatch) -> bool
         patch.action.as_deref(),
         Some(
             "open_data_dir"
+                | "open_release"
                 | "clear_cache"
                 | "check_update"
                 | "save_warped_override"
                 | "clear_override"
                 | "refetch_lyrics"
                 | "clear_query_override"
+                | "reset_time_map"
+                | "tap_sync_first"
         )
     )
 }
@@ -764,9 +801,10 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                     header_end = Some(pos + 4);
                                     let (val, orig_opt) = validate_http_headers_bytes(&buf[..pos]);
                                     allowed_origin = orig_opt;
-                                    if let Some(ref orig) = allowed_origin {
-                                        origin_pin_clone.observe(orig);
-                                    }
+                                    // Read-only / rejected routes NEVER mutate the session Origin pin.
+                                    let cors_origin = allowed_origin
+                                        .as_deref()
+                                        .filter(|o| origin_pin_clone.allows_cors(o));
                                     match val {
                                         RequestValidation::Health => {
                                             write_response(
@@ -774,7 +812,7 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                                 200,
                                                 "OK",
                                                 r#"{"ok":true,"app":"FloatLyric-Native"}"#,
-                                                allowed_origin.as_deref(),
+                                                cors_origin,
                                             )
                                             .await;
                                             return;
@@ -784,7 +822,7 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                                 &mut stream,
                                                 &control_clone,
                                                 None,
-                                                allowed_origin.as_deref(),
+                                                cors_origin,
                                             )
                                             .await;
                                             return;
@@ -836,8 +874,17 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                             return;
                                         }
                                         RequestValidation::ExtensionPreflight => {
-                                            if let Some(ref orig) = allowed_origin {
+                                            if let Some(orig) = cors_origin {
                                                 write_preflight_response(&mut stream, orig).await;
+                                            } else {
+                                                write_response(
+                                                    &mut stream,
+                                                    403,
+                                                    "Forbidden",
+                                                    r#"{"ok":false,"error":"extension_origin_mismatch"}"#,
+                                                    None,
+                                                )
+                                                .await;
                                             }
                                             return;
                                         }
@@ -847,7 +894,7 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                                 status,
                                                 reason,
                                                 r#"{"ok":false}"#,
-                                                allowed_origin.as_deref(),
+                                                cors_origin,
                                             )
                                             .await;
                                             return;
@@ -891,6 +938,10 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                     return;
                 };
 
+                let cors_origin = allowed_origin
+                    .as_deref()
+                    .filter(|o| origin_pin_clone.allows_cors(o));
+
                 match val {
                     RequestValidation::Update { content_length } => {
                         match parse_json_body::<ExtensionMediaPacket>(&buf, hend, content_length) {
@@ -918,7 +969,7 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                     200,
                                     "OK",
                                     &resp_body,
-                                    allowed_origin.as_deref(),
+                                    cors_origin,
                                 )
                                 .await;
                             }
@@ -928,7 +979,7 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                     400,
                                     "Bad Request",
                                     r#"{"ok":false}"#,
-                                    allowed_origin.as_deref(),
+                                    cors_origin,
                                 )
                                 .await;
                             }
@@ -953,11 +1004,14 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                         return;
                                     }
                                 }
+                                let reply_cors = allowed_origin
+                                    .as_deref()
+                                    .filter(|o| origin_pin_clone.allows_cors(o));
                                 handle_control_roundtrip(
                                     &mut stream,
                                     &control_clone,
                                     Some(patch),
-                                    allowed_origin.as_deref(),
+                                    reply_cors,
                                 )
                                 .await;
                             }
@@ -967,7 +1021,7 @@ pub async fn run_http_bridge(mut deps: BridgeDeps) {
                                     400,
                                     "Bad Request",
                                     r#"{"ok":false}"#,
-                                    allowed_origin.as_deref(),
+                                    cors_origin,
                                 )
                                 .await;
                             }
@@ -1135,8 +1189,16 @@ mod tests {
             action: Some("check_update".into()),
             ..Default::default()
         }));
-        assert!(!requires_extension_origin_for_control(&RemoteControlPatch {
+        assert!(requires_extension_origin_for_control(&RemoteControlPatch {
             offset_ms: Some(500),
+            ..Default::default()
+        }));
+        assert!(!requires_extension_origin_for_control(&RemoteControlPatch {
+            visible: Some(false),
+            ..Default::default()
+        }));
+        assert!(!requires_extension_origin_for_control(&RemoteControlPatch {
+            action: Some("toggle_play".into()),
             ..Default::default()
         }));
         assert!(requires_extension_origin_for_control(&RemoteControlPatch {

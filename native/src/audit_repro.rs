@@ -507,26 +507,56 @@ fn repro_alignment_monitor_not_mute_safe_and_duet_span_blind() {
 }
 
 #[test]
-fn repro_bridge_origin_pin_hijack_and_unauthenticated_reset_time_map() {
-    // 1. reset_time_map deletes dsp_word_cache files on disk yet does NOT require extension Origin!
-    let patch = RemoteControlPatch {
-        action: Some("reset_time_map".to_string()),
-        ..Default::default()
-    };
-    let requires_origin = requires_extension_origin_for_control(&patch);
+fn test_bridge_origin_policy_guards_writes_and_ignores_reads() {
+    // H9: Every file-mutating / config-writing / cache-deleting /control action requires extension Origin
+    for patch in [
+        RemoteControlPatch { action: Some("reset_time_map".to_string()), ..Default::default() },
+        RemoteControlPatch { action: Some("tap_sync_first".to_string()), ..Default::default() },
+        RemoteControlPatch { action: Some("open_release".to_string()), ..Default::default() },
+        RemoteControlPatch { offset_ms: Some(500), ..Default::default() },
+        RemoteControlPatch { adjust_offset_ms: Some(-100), ..Default::default() },
+        RemoteControlPatch { lyric_rate: Some(1.15), ..Default::default() },
+        RemoteControlPatch { low_ram_mode: Some(false), ..Default::default() },
+        RemoteControlPatch { auto_sync_with_audio: Some(false), ..Default::default() },
+    ] {
+        assert!(
+            requires_extension_origin_for_control(&patch),
+            "Write/delete control patch must require extension Origin: {patch:?}"
+        );
+    }
 
-    // 2. Rival extension hitting any route (e.g. GET /health or 404) triggers observe() and hijacks pin
+    // Pure in-memory / ephemeral controls without file mutations do NOT require Origin pin
+    for patch in [
+        RemoteControlPatch { visible: Some(false), ..Default::default() },
+        RemoteControlPatch { action: Some("toggle_play".to_string()), ..Default::default() },
+        RemoteControlPatch { action: Some("toggle_showcase".to_string()), ..Default::default() },
+        RemoteControlPatch { action: Some("resync_cc".to_string()), ..Default::default() },
+        RemoteControlPatch { select_candidate_idx: Some(1), ..Default::default() },
+    ] {
+        assert!(
+            !requires_extension_origin_for_control(&patch),
+            "Ephemeral non-writing control patch should not require Origin: {patch:?}"
+        );
+    }
+
+    // Read-only CORS check (`allows_cors`) must NOT mutate pin state; real extension can still pin first
     let pin = ExtensionOriginPin::default();
     let rival = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let real_ext = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    pin.observe(rival);
-    let real_allowed = pin.check_or_pin(real_ext);
-
-    println!(
-        "[REPRO BRIDGE-4] reset_time_map_requires_origin={requires_origin} | real_ext_allowed_after_rival_observe={real_allowed}"
+    assert!(pin.allows_cors(rival), "Unpinned CORS read is allowed without pinning");
+    assert!(
+        pin.check_or_pin(real_ext),
+        "Real extension must still be able to pin after a rival read-only request"
     );
-    assert!(!requires_origin);
-    assert!(!real_allowed);
+    assert!(
+        !pin.check_or_pin(rival),
+        "Rival extension must be blocked after real extension pins"
+    );
+    assert!(
+        !pin.allows_cors(rival),
+        "Rival extension must NOT receive CORS echo once real extension is pinned"
+    );
+    assert!(pin.allows_cors(real_ext));
 }
 
 #[test]
@@ -570,18 +600,25 @@ fn repro_hybrid_cc_escape_hidden_in_menu_and_config_audio_dsp_persists() {
 }
 
 #[test]
-fn repro_logger_redaction_overredacts_dsp_key_and_misses_accesskey_and_basic() {
+fn test_logger_redaction_preserves_dsp_key_and_redacts_secrets() {
     let dsp_log = "DSP word cache flushed: key=abc123def456 words=5";
     let kugou_url = "https://lyrics.kugou.com/download?id=1&accesskey=SUPERSECRET999&fmt=krc";
     let auth_hdr = "Authorization: Basic dXNlcjpwYXNz | Bearer  DOUBLE_SPACE_SECRET";
+    let json_secret = r#"{"token": "tok_secret_123", "api_key": "key_secret_456", "ok": true}"#;
+    let query_key = "https://api.example.com/v1?key=QUERYSECRET789&x=1";
 
     let r_dsp = redact_sensitive(dsp_log);
     let r_kugou = redact_sensitive(kugou_url);
     let r_auth = redact_sensitive(auth_hdr);
+    let r_json = redact_sensitive(json_secret);
+    let r_qkey = redact_sensitive(query_key);
 
-    println!("[REPRO LOGGER] dsp='{r_dsp}' | kugou='{r_kugou}' | auth='{r_auth}'");
-    assert!(r_dsp.contains("key=[REDACTED]"));
-    assert!(r_kugou.contains("SUPERSECRET999"));
-    assert!(r_auth.contains("dXNlcjpwYXNz"));
-    assert!(r_auth.contains("DOUBLE_SPACE_SECRET"));
+    assert!(r_dsp.contains("key=abc123def456"), "Internal DSP cache key must not be redacted: {r_dsp}");
+    assert!(!r_kugou.contains("SUPERSECRET999"), "accesskey= must be redacted: {r_kugou}");
+    assert!(r_kugou.contains("accesskey=[REDACTED]"));
+    assert!(!r_auth.contains("dXNlcjpwYXNz"), "Basic auth must be redacted: {r_auth}");
+    assert!(!r_auth.contains("DOUBLE_SPACE_SECRET"), "Multi-space Bearer must be redacted: {r_auth}");
+    assert!(!r_json.contains("tok_secret_123"), "JSON token must be redacted: {r_json}");
+    assert!(!r_json.contains("key_secret_456"), "JSON api_key must be redacted: {r_json}");
+    assert!(!r_qkey.contains("QUERYSECRET789"), "URL ?key= must still be redacted: {r_qkey}");
 }
