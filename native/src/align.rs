@@ -2868,8 +2868,8 @@ Dải ánh sáng trượt nhẹ qua từng chữ";
 
     #[test]
     fn test_align_extreme_offset_no_i32_min_overflow() {
-        // Huge media timestamps (> 2.2M seconds) make refined_offset <= -2_147_484s -> saturating `as i32 == i32::MIN`.
-        // Must NEVER panic on `.abs()` in debug or falsely report YtCcVerified with offset_ms == 0 in release!
+        // 1. Out-of-range timestamps (> 24h = 86_400_000 ms) are filtered by `build_cc_token_stream`
+        //    and must cleanly return `None` without panicking on integer conversions.
         let lrc = "\
 [00:10.00] First shimmering chorus line racing through the neon sky
 [00:20.00] Second heartbeat pulsing faster with electric summer bass
@@ -2879,27 +2879,47 @@ Dải ánh sáng trượt nhẹ qua từng chữ";
 [01:00.00] Sixth final line glowing softly as the rhythm fades";
         let synced = parse_lrc_full(lrc, 75.0);
 
-        let base = 2_500_000.0;
-        let cc = vec![
-            make_cue(base + 10.0, 4.0, "First shimmering chorus line racing through the neon sky"),
-            make_cue(base + 20.0, 4.0, "Second heartbeat pulsing faster with electric summer bass"),
-            make_cue(base + 30.0, 4.0, "Third bright wave crashing over crowded midnight streets"),
-            make_cue(base + 40.0, 4.0, "Fourth soaring hook lifting everyone above the floor"),
-            make_cue(base + 50.0, 4.0, "Fifth sparkling drop echoing across the horizon now"),
-            make_cue(base + 60.0, 4.0, "Sixth final line glowing softly as the rhythm fades"),
-        ];
+        let make_shifted_cc = |base: f64| {
+            vec![
+                make_cue(base + 10.0, 4.0, "First shimmering chorus line racing through the neon sky"),
+                make_cue(base + 20.0, 4.0, "Second heartbeat pulsing faster with electric summer bass"),
+                make_cue(base + 30.0, 4.0, "Third bright wave crashing over crowded midnight streets"),
+                make_cue(base + 40.0, 4.0, "Fourth soaring hook lifting everyone above the floor"),
+                make_cue(base + 50.0, 4.0, "Fifth sparkling drop echoing across the horizon now"),
+                make_cue(base + 60.0, 4.0, "Sixth final line glowing softly as the rhythm fades"),
+            ]
+        };
 
-        if let Some(res) = align_synced_to_cc(&synced.lines, &cc, false) {
-            assert_ne!(
-                res.mode,
-                SyncMethod::YtCcVerified,
-                "Extreme negative offset must NOT falsely verify as offset=0"
-            );
-            assert!(
-                !res.time_map.anchors.is_empty(),
-                "Extreme negative offset should store a TimeAnchor"
-            );
-        }
+        let cc_over_24h = make_shifted_cc(2_500_000.0);
+        assert!(
+            align_synced_to_cc(&synced.lines, &cc_over_24h, false).is_none(),
+            "Cues above 86_400s must be filtered cleanly without panicking"
+        );
+
+        // 2. Valid large offset inside 24h (> 59s MAX_OFFSET_MS) MUST verify via TimeAnchor
+        //    with offset_ms == 0 and accurate media_to_lyric mapping (no i32 overflow or false Verified!).
+        let base_in_range = 50_000.0;
+        let cc_large = make_shifted_cc(base_in_range);
+        let res = align_synced_to_cc(&synced.lines, &cc_large, false)
+            .expect("In-range 50_000s offset must align cleanly via TimeAnchor");
+        assert_eq!(res.mode, SyncMethod::YtCcGlobalOffset);
+        assert_eq!(res.time_map.offset_ms, 0);
+        assert!(
+            !res.time_map.anchors.is_empty(),
+            "Large offset > 59s must be represented as a TimeAnchor"
+        );
+        assert!(
+            (res.time_map.media_to_lyric(base_in_range + 10.0) - 10.0).abs() < 0.35,
+            "Expected media 50010s -> lyric ~10s, got {}",
+            res.time_map.media_to_lyric(base_in_range + 10.0)
+        );
+
+        // 3. Direct integer boundary guard on LyricTimeMap::set_offset_ms (i32::MIN / i32::MAX)
+        let mut tm = LyricTimeMap::default();
+        tm.set_offset_ms(i32::MIN);
+        assert_eq!(tm.offset_ms, crate::clock::MIN_OFFSET_MS);
+        tm.set_offset_ms(i32::MAX);
+        assert_eq!(tm.offset_ms, crate::clock::MAX_OFFSET_MS);
     }
 
     #[test]

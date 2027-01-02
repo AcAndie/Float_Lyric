@@ -437,16 +437,61 @@ impl AppConfig {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_APP_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_temp_app_data_dir<R>(label: &str, f: impl FnOnce(&std::path::Path) -> R) -> R {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "float_lyric_test_{label}_{}_{}",
+        std::process::id(),
+        n
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    let prev = TEST_APP_DATA_DIR.with(|slot| slot.borrow_mut().replace(dir.clone()));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&dir)));
+    TEST_APP_DATA_DIR.with(|slot| *slot.borrow_mut() = prev);
+    let _ = fs::remove_dir_all(&dir);
+    match res {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 pub fn app_data_dir() -> PathBuf {
-    static APP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    APP_DIR
-        .get_or_init(|| {
-            let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-            let dir = base.join("FloatLyric");
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_APP_DATA_DIR.with(|slot| slot.borrow().clone()) {
             let _ = fs::create_dir_all(&dir);
-            dir
-        })
-        .clone()
+            return dir;
+        }
+        static TEST_FALLBACK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        TEST_FALLBACK_DIR
+            .get_or_init(|| {
+                let dir = std::env::temp_dir()
+                    .join(format!("float_lyric_test_default_{}", std::process::id()));
+                let _ = fs::create_dir_all(&dir);
+                dir
+            })
+            .clone()
+    }
+    #[cfg(not(test))]
+    {
+        static APP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        APP_DIR
+            .get_or_init(|| {
+                let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+                let dir = base.join("FloatLyric");
+                let _ = fs::create_dir_all(&dir);
+                dir
+            })
+            .clone()
+    }
 }
 
 pub(crate) fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) {
@@ -899,5 +944,28 @@ mod tests {
                 .map(|m| m.offset_ms),
             Some(-4500)
         );
+    }
+
+    #[test]
+    fn test_app_data_dir_isolated_from_real_appdata() {
+        let real_appdata = dirs::config_dir().map(|d| d.join("FloatLyric"));
+        let default_test_dir = app_data_dir();
+        if let Some(ref real) = real_appdata {
+            assert_ne!(
+                &default_test_dir, real,
+                "tests must never read/write real %APPDATA%\\FloatLyric"
+            );
+        }
+        with_temp_app_data_dir("cfg_roundtrip", |dir| {
+            assert_eq!(app_data_dir(), dir);
+            let cfg = AppConfig {
+                bubble_scale: 1.25,
+                ..Default::default()
+            };
+            save_config(&cfg);
+            let loaded = load_config();
+            assert!((loaded.bubble_scale - 1.25).abs() < 1e-6);
+            assert!(dir.join("native_config.json").exists());
+        });
     }
 }

@@ -47,9 +47,17 @@ jobs:
       - name: Verify Chrome extension syntax, manifest, and DOM integrity
         shell: pwsh
         run: |
-          foreach ($f in @('background.js','content.js','injected.js','popup.js','feedback-core.js','feedback.js')) {
-            node --check "youtube-extension/$f"
-            if ($LASTEXITCODE -ne 0) { throw "node --check failed on $f" }
+          $jsFiles = Get-ChildItem -Path youtube-extension -Filter *.js -File | Sort-Object Name
+          if ($jsFiles.Count -eq 0) { throw "No JS files found in youtube-extension/" }
+          foreach ($f in $jsFiles) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "node --check failed on $($f.Name)" }
+          }
+          $testFiles = Get-ChildItem -Path tests -Filter *.cjs -File | Sort-Object Name
+          if ($testFiles.Count -eq 0) { throw "No CJS test files found in tests/" }
+          foreach ($t in $testFiles) {
+            node --check $t.FullName
+            if ($LASTEXITCODE -ne 0) { throw "node --check failed on $($t.Name)" }
           }
           @'
           const fs = require('fs');
@@ -75,7 +83,7 @@ jobs:
             throw new Error('Missing HTML IDs referenced by popup.js: ' + [...new Set(missing)].join(', '));
           }
           const forbidden = /(reader_inject|chrome\.tts|ai-tracklist|ai-models|videoFrameJpeg|install_update|btnReloadExt|pageReader|tabReader)/;
-          for (const name of ['manifest.json','background.js','content.js','injected.js','popup.html','popup.js']) {
+          for (const name of fs.readdirSync('youtube-extension').filter(n => /\.(json|js|html)$/.test(n))) {
             const m = fs.readFileSync('youtube-extension/' + name, 'utf8').match(forbidden);
             if (m) throw new Error('Residual forbidden token ' + m[0] + ' in ' + name);
           }
@@ -99,12 +107,11 @@ jobs:
           console.log('Extension verification PASSED');
           '@ | node
           if ($LASTEXITCODE -ne 0) { throw "Extension verification failed" }
-          node tests/playback-clock.cjs
-          if ($LASTEXITCODE -ne 0) { throw "Playback checks failed" }
-          node tests/tracklist-cc.cjs
-          if ($LASTEXITCODE -ne 0) { throw "Tracklist CC verification failed" }
-          node tests/feedback.cjs
-          if ($LASTEXITCODE -ne 0) { throw "Feedback verification failed" }
+          foreach ($t in $testFiles) {
+            Write-Host "Running $($t.Name)..."
+            node $t.FullName
+            if ($LASTEXITCODE -ne 0) { throw "$($t.Name) failed" }
+          }
 
       - name: Build & Package Release ZIP
         shell: pwsh
