@@ -788,8 +788,9 @@ fn open_process_loopback_capture(pid: u32, app_label: String) -> Result<ActiveCa
 }
 
 fn compute_drop_shift_at(map: &LyricTimeMap, media_t: f64) -> f64 {
+    let rate = LyricTimeMap::sanitize_lyric_rate(map.lyric_rate);
     let base_off = map.offset_ms as f64 / 1000.0;
-    let eff_off = map.media_to_lyric_unclamped(media_t) - media_t;
+    let eff_off = map.media_to_lyric_unclamped(media_t) - media_t * rate;
     eff_off - base_off
 }
 
@@ -830,6 +831,18 @@ impl ActiveDspRuntime {
             1.0
         };
 
+        let lyric_rate = LyricTimeMap::sanitize_lyric_rate(session.lyric_rate);
+        let mut session_time_map = LyricTimeMap {
+            offset_ms: (initial_offset_sec * 1000.0).round() as i32,
+            lyric_rate,
+            anchors: session.anchors.clone(),
+            ..Default::default()
+        };
+        session_time_map.auto_synced = true;
+        let anchor_t = session.media_anchor_sec.max(0.0);
+        let drop_shift_sec = compute_drop_shift_at(&session_time_map, anchor_t);
+        let active_offset_sec = initial_offset_sec + drop_shift_sec;
+
         let aligner = match session.mode {
             DspSessionMode::LiveAlignOnly | DspSessionMode::LiveAlignAndLearn => {
                 let tpl = VocalMaskTemplate::from_lines(&session.lines, session.duration_sec);
@@ -838,12 +851,15 @@ impl ActiveDspRuntime {
                     .first()
                     .map(|l| l.start_time)
                     .unwrap_or(0.0);
-                Some(LiveDspAligner::new(
-                    tpl,
-                    first_line_start,
-                    initial_offset_sec,
-                    session.start_in_mid_mode,
-                ))
+                Some(
+                    LiveDspAligner::new(
+                        tpl,
+                        first_line_start,
+                        active_offset_sec,
+                        session.start_in_mid_mode,
+                    )
+                    .with_lyric_rate(lyric_rate),
+                )
             }
             DspSessionMode::PlainPace
             | DspSessionMode::WordLearnOnly
@@ -883,27 +899,19 @@ impl ActiveDspRuntime {
             | DspSessionMode::ProsodyOnly { .. } => None,
         };
 
-        let mut session_time_map = LyricTimeMap {
-            offset_ms: (initial_offset_sec * 1000.0).round() as i32,
-            lyric_rate: LyricTimeMap::sanitize_lyric_rate(session.lyric_rate),
-            anchors: session.anchors.clone(),
-            ..Default::default()
-        };
-        session_time_map.auto_synced = true;
-
         let speech = matches!(
             session.mode,
             DspSessionMode::ProsodyOnly { is_speech: true }
         );
         Self {
             seek_epoch: 0,
-            clock_anchor_sec: session.media_anchor_sec.max(0.0),
+            clock_anchor_sec: anchor_t,
             clock_anchor_instant: now,
             playback_rate,
             monitor: Default::default(),
             session_time_map,
-            drop_shift_sec: 0.0,
-            active_offset_sec: initial_offset_sec,
+            drop_shift_sec,
+            active_offset_sec,
             session,
             prosody: ProsodyTracker::new(speech),
             frontend: if speech {
@@ -979,8 +987,12 @@ impl ActiveDspRuntime {
                 learner.reset_active_line();
             }
         } else {
-            // Keep local media_t monotonic on minor periodic heartbeat syncs (never rewind <100ms jitter)
-            self.clock_anchor_sec = media_t.max(est);
+            // Suppress tiny <=120ms heartbeat jitter while correcting real stalls or small backward seeks
+            self.clock_anchor_sec = if media_t < est && (est - media_t) <= 0.12 {
+                est
+            } else {
+                media_t
+            };
             self.clock_anchor_instant = Instant::now();
         }
     }
@@ -1007,31 +1019,35 @@ impl ActiveDspRuntime {
                 self.apply_aligner_lock_update(update, frame.media_t, event_tx);
             }
 
-            let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
-            let lyric_expects = self
-                .aligner
-                .as_ref()
-                .is_some_and(|aln| aln.template().expects_vocal_at(mapped_lyric_t));
-            let next_idx = self
-                .session
-                .lines
-                .partition_point(|l| l.start_time <= mapped_lyric_t);
-            let next_start = self.session.lines.get(next_idx).map(|l| l.start_time);
+            // C2: Only allow VocalPauseGate to hold or emit session drop anchors AFTER alignment is confirmed
+            // so MV instrumental intros never hijack +-30s IntroLock!
+            if self.aligner.as_ref().is_some_and(LiveDspAligner::is_aligned) {
+                let mapped_lyric_t = self.session_time_map.media_to_lyric(frame.media_t);
+                let lyric_expects = self
+                    .aligner
+                    .as_ref()
+                    .is_some_and(|aln| aln.template().expects_vocal_at(mapped_lyric_t));
+                let next_idx = self
+                    .session
+                    .lines
+                    .partition_point(|l| l.start_time <= mapped_lyric_t);
+                let next_start = self.session.lines.get(next_idx).map(|l| l.start_time);
 
-            if let Some(ev) =
-                self.pause_gate
-                    .update(frame, mapped_lyric_t, lyric_expects, next_start)
-            {
-                if let PauseGateEvent::Release {
-                    drop_anchor: Some((ds, de, hl)),
-                } = ev
+                if let Some(ev) =
+                    self.pause_gate
+                        .update(frame, mapped_lyric_t, lyric_expects, next_start)
                 {
-                    self.apply_drop_anchor_release(ds, de, hl);
+                    if let PauseGateEvent::Release {
+                        drop_anchor: Some((ds, de, hl)),
+                    } = ev
+                    {
+                        self.apply_drop_anchor_release(ds, de, hl);
+                    }
+                    let _ = event_tx.send(DspSyncEvent::PauseGate {
+                        track_gen,
+                        event: ev,
+                    });
                 }
-                let _ = event_tx.send(DspSyncEvent::PauseGate {
-                    track_gen,
-                    event: ev,
-                });
             }
         }
 
@@ -1079,12 +1095,18 @@ impl ActiveDspRuntime {
     ) {
         let prev_eff = self.active_offset_sec;
         let delta = (update.offset_sec - prev_eff).abs();
-        self.active_offset_sec = update.offset_sec;
         self.drop_shift_sec = compute_drop_shift_at(&self.session_time_map, at_media_t);
-        let new_base_offset_sec = update.offset_sec - self.drop_shift_sec;
+        let new_base_offset_sec = (update.offset_sec - self.drop_shift_sec).clamp(-60.0, 60.0);
+        self.active_offset_sec = new_base_offset_sec + self.drop_shift_sec;
         self.session_time_map.offset_ms = (new_base_offset_sec * 1000.0).round() as i32;
         update.offset_sec = new_base_offset_sec;
         if delta > 0.15 {
+            if let Some(ev) = self.pause_gate.reset_returning_release() {
+                let _ = event_tx.send(DspSyncEvent::PauseGate {
+                    track_gen: self.session.track_gen,
+                    event: ev,
+                });
+            }
             if let Some(ref mut learner) = self.word_learner {
                 learner.reset_active_line();
             }
@@ -1098,8 +1120,9 @@ impl ActiveDspRuntime {
 
     fn apply_drop_anchor_release(&mut self, ds: f64, de: f64, hl: f64) {
         self.session_time_map.add_session_drop_anchor_pair(ds, de, hl);
+        let rate = LyricTimeMap::sanitize_lyric_rate(self.session_time_map.lyric_rate);
         let base_off = self.session_time_map.offset_ms as f64 / 1000.0;
-        let post_drop_eff = hl - de;
+        let post_drop_eff = hl - de * rate;
         self.drop_shift_sec = post_drop_eff - base_off;
         self.active_offset_sec = post_drop_eff;
         if let Some(ref mut aln) = self.aligner {

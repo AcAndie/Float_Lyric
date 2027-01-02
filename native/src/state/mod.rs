@@ -792,8 +792,11 @@ impl AppState {
             if snap.duration > 5.0 {
                 self.clock.duration = snap.duration;
             }
+            let prev_rate = self.clock.playback_rate();
             self.clock.set_playback_rate(snap.playback_rate);
+            let rate_changed = (self.clock.playback_rate() - prev_rate).abs() > 0.01;
             self.clock.set_playing(snap.is_playing);
+            let mut synced_dsp = false;
             if snap.last_updated_unix_ms > 0 || !snap.is_playing {
                 let prev_t = self.clock.current_time();
                 let ts_opt = (snap.last_updated_unix_ms > 0).then_some(snap.last_updated_unix_ms);
@@ -811,7 +814,18 @@ impl AppState {
                         self.clock.playback_rate(),
                         true,
                     );
+                    synced_dsp = true;
                 }
+            }
+            if rate_changed && !synced_dsp && !self.dsp.active_session_key.is_empty() {
+                self.dsp.last_clock_sync = Instant::now();
+                self.audio_ctrl.sync_clock(
+                    self.dsp.track_gen,
+                    self.dsp.seek_epoch,
+                    self.clock.current_time(),
+                    self.clock.playback_rate(),
+                    false,
+                );
             }
         }
 

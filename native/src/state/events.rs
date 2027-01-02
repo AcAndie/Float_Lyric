@@ -530,7 +530,9 @@ impl AppState {
                     }
                 }
             }
+            let prev_rate = self.clock.playback_rate();
             self.clock.set_playback_rate(pkt.playback_rate);
+            let rate_changed = (self.clock.playback_rate() - prev_rate).abs() > 0.01;
             self.clock.set_playing(pkt.is_playing);
             let prev_clock_t = self.clock.current_time();
             self.clock.sync_position(
@@ -538,11 +540,10 @@ impl AppState {
                 sanitize_client_timestamp_ms(pkt.captured_at_ms),
                 exited_ad || pkt.force_snap,
             );
-            if (exited_ad
+            let jumped = exited_ad
                 || pkt.force_snap
-                || (self.clock.current_time() - prev_clock_t).abs() > 1.0)
-                && !self.dsp.active_session_key.is_empty()
-            {
+                || (self.clock.current_time() - prev_clock_t).abs() > 1.0;
+            if jumped && !self.dsp.active_session_key.is_empty() {
                 self.dsp.pause_hold_sec = None;
                 self.renderer.reset_prosody();
                 self.dsp.seek_epoch = self.dsp.seek_epoch.wrapping_add(1);
@@ -552,6 +553,15 @@ impl AppState {
                     self.clock.current_time(),
                     self.clock.playback_rate(),
                     true,
+                );
+            } else if rate_changed && !self.dsp.active_session_key.is_empty() {
+                self.dsp.last_clock_sync = Instant::now();
+                self.audio_ctrl.sync_clock(
+                    self.dsp.track_gen,
+                    self.dsp.seek_epoch,
+                    self.clock.current_time(),
+                    self.clock.playback_rate(),
+                    false,
                 );
             }
 

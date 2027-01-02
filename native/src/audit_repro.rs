@@ -488,8 +488,8 @@ fn test_ttml_punctuation_br_nested_spans_and_instrumental_symbol() {
 }
 
 #[test]
-fn repro_dsp_mid_refinement_dead_at_2x_playback_rate() {
-    let lines: Vec<SyncedLine> = (0..20)
+fn test_h8_dsp_mid_refinement_locks_at_1x_17x_and_2x_playback_rates() {
+    let lines: Vec<SyncedLine> = (0..24)
         .map(|i| SyncedLine {
             start_time: 10.0 + i as f64 * 4.0,
             end_time: 12.2 + i as f64 * 4.0,
@@ -499,31 +499,38 @@ fn repro_dsp_mid_refinement_dead_at_2x_playback_rate() {
             word_end_idx: 0,
         })
         .collect();
-    let tpl = VocalMaskTemplate::from_lines(&lines, 120.0);
-    let mut aligner = LiveDspAligner::new(tpl, 10.0, 0.0, true);
 
-    // Stream 80s of media at 2.0x playback speed (50 Hz wall-clock = 0.04s media per hop)
-    // with a clear +1.5s offset. Window trims to 20s media = 500 hops < 600 threshold -> dead!
-    let mut updates = 0usize;
-    for step in 0..2000 {
-        let media_t = step as f64 * 0.04;
-        let on = lines
-            .iter()
-            .any(|l| media_t + 1.5 >= l.start_time && media_t + 1.5 <= l.end_time);
-        let frame = VocalFrame {
-            media_t,
-            is_audible_audio: true,
-            vocal_prob: if on { 0.92 } else { 0.05 },
-            vocal_energy: if on { 0.8 } else { 0.1 },
-            ..Default::default()
-        };
-        if aligner.push_frame(frame).is_some() {
-            updates += 1;
+    for playback_rate in [1.0f64, 1.7, 2.0] {
+        let tpl = VocalMaskTemplate::from_lines(&lines, 140.0);
+        let mut aligner = LiveDspAligner::new(tpl, 10.0, 0.0, true);
+        let mut locked = None;
+        for step in 0..2000 {
+            let media_t = step as f64 * 0.02 * playback_rate;
+            if media_t > 95.0 {
+                break;
+            }
+            let on = lines
+                .iter()
+                .any(|l| media_t + 1.5 >= l.start_time && media_t + 1.5 <= l.end_time);
+            let frame = VocalFrame {
+                media_t,
+                is_audible_audio: true,
+                vocal_prob: if on { 0.92 } else { 0.05 },
+                vocal_energy: if on { 0.8 } else { 0.1 },
+                ..Default::default()
+            };
+            if let Some(u) = aligner.push_frame(frame) {
+                locked = Some(u.offset_sec);
+            }
         }
+        let got = locked.unwrap_or_else(|| {
+            panic!("mid refinement failed to fire at playback_rate={playback_rate}x")
+        });
+        assert!(
+            (got - 1.5).abs() <= 0.25,
+            "playback_rate={playback_rate}x: expected ~+1.5s, got {got:.2}s"
+        );
     }
-
-    println!("[REPRO DSP-4] mid_refinement_updates_at_2x={updates}");
-    assert_eq!(updates, 0);
 }
 
 #[test]
