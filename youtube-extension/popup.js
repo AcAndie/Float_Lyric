@@ -388,6 +388,7 @@
     const isRemix = vKind !== 'original' || isRef;
 
     remixDetails.classList.toggle('highlighted', isRemix);
+    const isHybridCc = Boolean(st.isHybridCc);
     if (isRemix) {
       remixStatusBadge.classList.remove('hidden');
       remixStatusBadge.textContent = isRef
@@ -405,6 +406,9 @@
     } else if (anchors > 0 || Math.abs(rate - 1.0) >= 0.01) {
       remixStatusBadge.classList.remove('hidden');
       remixStatusBadge.textContent = `${rate.toFixed(2)}x · ${anchors} neo`;
+    } else if (isHybridCc) {
+      remixStatusBadge.classList.remove('hidden');
+      remixStatusBadge.textContent = 'Hybrid CC';
     } else {
       remixStatusBadge.classList.add('hidden');
     }
@@ -422,9 +426,10 @@
     const hasLines = Array.isArray(st.syncPreviewLines) && st.syncPreviewLines.length > 0;
     btnTapSyncFirst.disabled = !hasLines;
     btnSaveWarpedLrc.disabled =
-      !hasLines || (anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0);
+      !hasLines ||
+      (!isHybridCc && anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0);
     btnResetTimeMap.disabled =
-      anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0;
+      !isHybridCc && anchors === 0 && Math.abs(rate - 1.0) < 0.01 && (st.currentOffsetMs || 0) === 0;
 
     renderRemixSyncLines(st, false);
   }

@@ -870,18 +870,9 @@ pub unsafe extern "system" fn wnd_proc(
                         g.as_mut().map(|app| match id {
                             HK_TOGGLE_LOCK => app.apply_lock_style(!app.cfg.locked, true),
                             HK_TOGGLE_VISIBLE => app.handle_menu_command(CMD_TOGGLE_VISIBLE),
-                            HK_OFFSET_MINUS => {
-                                app.adjust_offset(-100, false);
-                                Vec::new()
-                            }
-                            HK_OFFSET_PLUS => {
-                                app.adjust_offset(100, false);
-                                Vec::new()
-                            }
-                            HK_TAP_SYNC => {
-                                app.tap_sync_hotkey();
-                                Vec::new()
-                            }
+                            HK_OFFSET_MINUS => app.adjust_offset(-100, false),
+                            HK_OFFSET_PLUS => app.adjust_offset(100, false),
+                            HK_TAP_SYNC => app.tap_sync_hotkey(),
                             _ => Vec::new(),
                         })
                     })

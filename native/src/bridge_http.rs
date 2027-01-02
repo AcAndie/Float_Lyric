@@ -147,6 +147,7 @@ pub struct AppRemoteState {
     pub lyric_rate: f64,
     pub version_kind: VersionKind,
     pub is_reference_fallback: bool,
+    pub is_hybrid_cc: bool,
     pub anchors_count: usize,
     pub active_line_idx: Option<usize>,
     pub sync_preview_lines: Vec<SyncPreviewLine>,

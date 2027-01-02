@@ -25,7 +25,13 @@ impl Default for AlignmentMonitor {
 }
 impl AlignmentMonitor {
     pub fn push(&mut self, f: VocalFrame, map: &LyricTimeMap, spans: &[(f64, f64)]) -> Option<f64> {
-        if self.blocked || spans.is_empty() || !f.media_t.is_finite() {
+        if self.blocked || spans.is_empty() || !f.media_t.is_finite() || !f.vocal_prob.is_finite() {
+            return None;
+        }
+        // Ignore muted/silent capture frames without advancing the ring buffer.
+        // Leaving `self.next` at the last audible timestamp ensures a mute gap > 0.5s
+        // cleanly resets the ring buffer on unmute rather than stitching discontinuous audio.
+        if !f.is_audible_audio {
             return None;
         }
         if self.next.is_some_and(|t| (t - f.media_t).abs() > 0.5) {
@@ -34,11 +40,7 @@ impl AlignmentMonitor {
         let mut next = self.next.unwrap_or(f.media_t);
         let mut warning = None;
         while next <= f.media_t + 0.0001 {
-            self.data[self.cursor % N] = if f.is_audible_audio {
-                f.vocal_prob.clamp(0., 1.)
-            } else {
-                0.
-            };
+            self.data[self.cursor % N] = f.vocal_prob.clamp(0., 1.);
             self.cursor += 1;
             if self.cursor >= N && self.cursor.is_multiple_of(100) {
                 let offset = self.estimate(next, map, spans);
@@ -72,11 +74,27 @@ impl AlignmentMonitor {
         if var < 3. {
             return None;
         }
+        // Prefix-max end times handle arbitrary overlapping duet / backing-vocal spans in O(log M).
+        let mut ordered: Vec<(f64, f64)> = spans
+            .iter()
+            .copied()
+            .filter(|(a, b)| a.is_finite() && b.is_finite() && b > a)
+            .collect();
+        if ordered.is_empty() {
+            return None;
+        }
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut prefix_max_end = Vec::with_capacity(ordered.len());
+        let mut running_end = f64::NEG_INFINITY;
+        for &(_, end) in &ordered {
+            running_end = running_end.max(end);
+            prefix_max_end.push(running_end);
+        }
         let mask: [bool; N + 4 * R] = std::array::from_fn(|i| {
             let media = t + (i as f64 - (N - 1 + 2 * R) as f64) * 0.02;
             let lyric = map.media_to_lyric_unclamped(media);
-            let j = spans.partition_point(|s| s.0 <= lyric);
-            j > 0 && lyric < spans[j - 1].1
+            let j = ordered.partition_point(|s| s.0 <= lyric);
+            j > 0 && lyric < prefix_max_end[j - 1]
         });
         let mut scores = [0f32; 2 * R + 1];
         for (i, score) in scores.iter_mut().enumerate() {

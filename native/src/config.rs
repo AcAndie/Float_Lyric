@@ -318,11 +318,14 @@ impl AppConfig {
     }
 
     // Automatic YouTube maps require fresh CC verification. Legacy maps lack a fingerprint.
-    fn unverified_map(m: &LyricTimeMap) -> LyricTimeMap {
-        if m.effective_auto_sync_source() == crate::clock::AutoSyncSource::YoutubeCc {
-            LyricTimeMap::default()
-        } else {
-            m.clone()
+    // Saved AudioDsp maps are ignored when the user has turned Audio DSP auto-sync OFF.
+    fn unverified_map(&self, m: &LyricTimeMap) -> LyricTimeMap {
+        match m.effective_auto_sync_source() {
+            crate::clock::AutoSyncSource::YoutubeCc => LyricTimeMap::default(),
+            crate::clock::AutoSyncSource::AudioDsp if !self.auto_sync_with_audio => {
+                LyricTimeMap::default()
+            }
+            _ => m.clone(),
         }
     }
 
@@ -360,7 +363,7 @@ impl AppConfig {
         if !vid.is_empty() && !vid.starts_with("ytm:") {
             let key = format!("vid:{vid}");
             if let Some(m) = self.track_time_maps.get(&key) {
-                return Self::unverified_map(m);
+                return self.unverified_map(m);
             }
             return LyricTimeMap::default();
         }
@@ -400,10 +403,10 @@ impl AppConfig {
         }
         let scoped = track_offset_key(sig, duration);
         if let Some(m) = self.track_time_maps.get(&scoped) {
-            return Self::unverified_map(m);
+            return self.unverified_map(m);
         }
         if let Some(m) = self.track_time_maps.get(sig) {
-            return Self::unverified_map(m);
+            return self.unverified_map(m);
         }
         // Read-only migration fallback from legacy `track_offsets` saved by older versions
         let legacy_off = self.get_legacy_track_offset(sig, duration);

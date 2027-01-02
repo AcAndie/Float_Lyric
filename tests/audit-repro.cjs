@@ -318,13 +318,28 @@ async function runBackgroundRepros() {
   assert.equal(ytWithLrclib, false);
   assert.equal(ytWithAmll, false);
 
-  // 4b. Verify exact popup.js btnResetTimeMap / btnSaveWarpedLrc disable condition during Hybrid CC
+  // 4b. Verify popup.js enables btnResetTimeMap & btnSaveWarpedLrc during Hybrid CC (even with 0 anchors / 1.0x / 0ms)
   const resetMatch = popupSrc.match(/btnResetTimeMap\.disabled =\s*([^;]+);/);
+  const saveMatch = popupSrc.match(/btnSaveWarpedLrc\.disabled =\s*([^;]+);/);
   assert.ok(resetMatch, 'btnResetTimeMap.disabled expression found');
-  const isResetDisabled = new Function('anchors', 'rate', 'st', `return ${resetMatch[1]};`);
-  const hybridResetDisabled = isResetDisabled(0, 1.0, { currentOffsetMs: 0 });
-  console.log('[REPRO JS-4b] Hybrid CC (anchors=0, rate=1.0, offset=0) -> btnResetTimeMap.disabled=', hybridResetDisabled);
-  assert.equal(hybridResetDisabled, true);
+  assert.ok(saveMatch, 'btnSaveWarpedLrc.disabled expression found');
+  const isResetDisabled = new Function('anchors', 'rate', 'st', 'isHybridCc', `return ${resetMatch[1]};`);
+  const isSaveDisabled = new Function('hasLines', 'anchors', 'rate', 'st', 'isHybridCc', `return ${saveMatch[1]};`);
+  assert.equal(
+    isResetDisabled(0, 1.0, { currentOffsetMs: 0, isHybridCc: true }, true),
+    false,
+    'Hybrid CC with 0 anchors / 1.0x / 0ms must enable btnResetTimeMap'
+  );
+  assert.equal(
+    isSaveDisabled(true, 0, 1.0, { currentOffsetMs: 0, isHybridCc: true }, true),
+    false,
+    'Hybrid CC with 0 anchors / 1.0x / 0ms must enable btnSaveWarpedLrc'
+  );
+  assert.equal(
+    isResetDisabled(0, 1.0, { currentOffsetMs: 0, isHybridCc: false }, false),
+    true,
+    'Non-Hybrid identity map must keep btnResetTimeMap disabled'
+  );
 
   // 4c. Verify exact popup.js candKey collides across two different songs with matching providers
   const candKeyMatch = popupSrc.match(/const candKey = cands\s*([\s\S]*?)\.join\('\|'\);/);

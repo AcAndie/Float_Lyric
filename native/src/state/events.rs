@@ -666,7 +666,13 @@ impl AppState {
                                 );
                             }
                             CcPolicyDecision::BufferAsFallback if lang_ok => {
-                                if self.track.bubbles.is_empty() && !self.track.lookup_in_flight {
+                                if should_apply_fallback_cc_immediately(
+                                    self.track.bubbles.is_empty(),
+                                    self.source.ext_has_captions,
+                                    self.track.has_online_lyrics,
+                                    self.track.lookup_in_flight,
+                                ) {
+                                    self.track.pending_fallback_cc = None;
                                     if self.apply_youtube_captions(
                                         &pkt.video_id,
                                         cues,

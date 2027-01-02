@@ -179,35 +179,53 @@ fn evaluate(job: &Request) -> Option<AlignmentDecision> {
     })
 }
 
+pub(crate) fn can_use_cc_v2_cache(
+    force: bool,
+    has_drift_warning: bool,
+    cached: &LyricTimeMap,
+) -> bool {
+    !force
+        && !has_drift_warning
+        && !cached.is_identity()
+        && cached.effective_auto_sync_source() == AutoSyncSource::YoutubeCc
+}
+
 impl AppState {
     pub(super) fn enqueue_alignment(&mut self, cc: ReferenceCc, force: bool) -> bool {
         let active = self.track.active_candidate_idx;
-        let Some(c) = self.track.candidate_pool.get(active) else {
-            return false;
+        let (cand_raw_lrc, cand_duration) = {
+            let Some(c) = self.track.candidate_pool.get(active) else {
+                return false;
+            };
+            (c.raw_lrc.clone(), c.duration)
         };
-        let key = alignment_key(&cc.video_id, active, &c.raw_lrc,
+        let key = alignment_key(&cc.video_id, active, &cand_raw_lrc,
             &format!("{:x}", fingerprint(&cc.cues, cc.lang.as_deref(), cc.is_asr)));
         if !force && self.track.last_auto_aligned_key == key {
             return false;
         }
-        if !force {
+        if !force && self.track.drift_warning.is_none() {
             if let Some(cached) = self.cfg.get_cc_v2_time_map(&key).cloned() {
-                if !cached.is_identity()
-                    && cached.effective_auto_sync_source() == AutoSyncSource::YoutubeCc
-                {
-                    self.alignment.invalidate();
-                    self.reset_audio_dsp_session();
-                    self.track.cc_sources.clear();
-                    self.track.plain_upgraded_by_cc = false;
-                    self.track.current_time_map = cached;
-                    self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-                    self.track.last_auto_aligned_key = key;
-                    self.track.sync_status_badge = "🎯 Tự căn YT CC (cache v2)".into();
-                    self.renderer.clear_word_cache();
-                    self.renderer.reset_prosody();
-                    self.apply_dsp_word_cache_if_eligible();
-                    self.ensure_pacer();
-                    return false;
+                if can_use_cc_v2_cache(force, self.track.drift_warning.is_some(), &cached) {
+                    let needs_studio_restore =
+                        !self.track.cc_sources.is_empty() || self.track.plain_upgraded_by_cc;
+                    if !needs_studio_restore || self.apply_online_candidate(active, false) {
+                        self.alignment.invalidate();
+                        self.flush_dsp_word_cache();
+                        self.reset_dsp_word_cache_state();
+                        self.reset_audio_dsp_session();
+                        self.track.cc_sources.clear();
+                        self.track.plain_upgraded_by_cc = false;
+                        self.track.current_time_map = cached;
+                        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
+                        self.track.last_auto_aligned_key = key;
+                        self.track.sync_status_badge = "🎯 Tự căn YT CC (cache v2)".into();
+                        self.renderer.clear_word_cache();
+                        self.renderer.reset_prosody();
+                        self.apply_dsp_word_cache_if_eligible();
+                        self.ensure_pacer();
+                        return false;
+                    }
                 }
             }
         }
@@ -233,7 +251,7 @@ impl AppState {
             duration: if self.clock.duration > 5. {
                 self.clock.duration
             } else {
-                c.duration
+                cand_duration
             },
             pool,
             count: self.track.candidate_pool.len(),

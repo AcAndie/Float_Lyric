@@ -534,11 +534,7 @@ fn test_h8_dsp_mid_refinement_locks_at_1x_17x_and_2x_playback_rates() {
 }
 
 #[test]
-fn repro_alignment_monitor_not_mute_safe_and_duet_span_blind() {
-    // Non-periodic vocal spans matching monitor's own cadence; lyrics are 100% synced (0.0s offset),
-    // EXCEPT the player is MUTED (`is_audible_audio: false`) for 4s intervals.
-    // Because AlignmentMonitor writes 0.0 instead of skipping muted frames, muted transitions can
-    // trigger false DriftWarning OR fire drift warnings during muted playback!
+fn test_alignment_monitor_mute_safe_and_handles_overlapping_duet_spans() {
     let spans = vec![
         (1.0, 2.2),
         (3.0, 4.7),
@@ -554,9 +550,6 @@ fn repro_alignment_monitor_not_mute_safe_and_duet_span_blind() {
     let mut fired_during_mute = None;
     for i in 0..950 {
         let t = i as f64 * 0.02;
-        // Player was playing shifted +1.6s for 11s, then user MUTED at t=11.0s..19.0s.
-        // LiveDspAligner/PauseGate ignore !is_audible_audio, but AlignmentMonitor keeps advancing
-        // its ring buffer and firing DriftWarning while muted!
         let muted = t >= 11.0;
         let on = spans.iter().any(|(a, b)| *a <= t - 1.6 && t - 1.6 < *b);
         let frame = VocalFrame {
@@ -572,9 +565,81 @@ fn repro_alignment_monitor_not_mute_safe_and_duet_span_blind() {
             }
         }
     }
-    println!("[REPRO DSP-11] fired_during_mute={fired_during_mute:?} blocked={}", mon.blocked);
-    assert!(fired_during_mute.is_some());
-    assert!(mon.blocked);
+    assert!(
+        fired_during_mute.is_none(),
+        "AlignmentMonitor must ignore muted frames, got {fired_during_mute:?}"
+    );
+    assert!(!mon.blocked, "AlignmentMonitor must not block during mute");
+
+    // Unmuting after a 2s mute gap on a properly synced song must NOT cause a false DriftWarning
+    let mut mon_unmute = AlignmentMonitor::default();
+    let long_spans: Vec<(f64, f64)> = vec![
+        (1.0, 2.2),
+        (3.0, 4.7),
+        (6.0, 7.3),
+        (8.0, 9.6),
+        (11.0, 12.1),
+        (14.0, 15.6),
+        (17.0, 18.2),
+        (19.5, 21.1),
+        (22.0, 23.8),
+        (25.0, 26.5),
+        (28.0, 29.7),
+    ];
+    for i in 0..1500 {
+        let t = i as f64 * 0.02;
+        let muted = (10.0..12.5).contains(&t);
+        let on = long_spans.iter().any(|(a, b)| *a <= t && t < *b);
+        let frame = VocalFrame {
+            media_t: t,
+            is_audible_audio: !muted,
+            vocal_prob: if on { 0.95 } else { 0.05 },
+            ..Default::default()
+        };
+        assert!(
+            mon_unmute.push(frame, &map, &long_spans).is_none(),
+            "Unmuting on a synced track must not trigger a false DriftWarning at t={t:.2}"
+        );
+    }
+
+    // Overlapping duet spans: long primary span (e.g. 1.0..4.5) overlapped by short bg span (1.5..2.1)
+    // With genuine +1.6s drift, AlignmentMonitor must still recognize vocals inside the tail (2.1..4.5)!
+    let duet_spans = vec![
+        (1.0, 3.8),
+        (1.4, 2.0),
+        (5.5, 7.9),
+        (6.0, 6.5),
+        (9.5, 12.3),
+        (10.0, 10.6),
+        (14.0, 16.5),
+        (14.5, 15.1),
+        (18.0, 20.5),
+        (18.4, 19.0),
+        (22.0, 24.4),
+        (22.5, 23.0),
+    ];
+    let mut mon_duet = AlignmentMonitor::default();
+    let mut detected_duet_drift = None;
+    for i in 0..1300 {
+        let t = i as f64 * 0.02;
+        let shifted = t - 1.6;
+        let on = duet_spans.iter().any(|(a, b)| *a <= shifted && shifted < *b);
+        let frame = VocalFrame {
+            media_t: t,
+            is_audible_audio: true,
+            vocal_prob: if on { 0.95 } else { 0.05 },
+            ..Default::default()
+        };
+        if let Some(d) = mon_duet.push(frame, &map, &duet_spans) {
+            detected_duet_drift = Some(d);
+            break;
+        }
+    }
+    let got_drift = detected_duet_drift.expect("Overlapping duet spans must still detect +1.6s drift");
+    assert!(
+        (got_drift + 1.6).abs() <= 0.25,
+        "Expected duet drift ~-1.6s, got {got_drift:.2}s"
+    );
 }
 
 #[test]
@@ -645,11 +710,11 @@ fn repro_smtc_timelineless_pause_snaps_clock_to_zero() {
 }
 
 #[test]
-fn repro_hybrid_cc_escape_hidden_in_menu_and_config_audio_dsp_persists() {
-    // 1. In Hybrid CC, anchors==0 and rate==1.0 -> Tray Menu hides CMD_REMIX_CLEAR_ANCHORS
-    let show_clear = should_show_clear_anchors(0, 1.0);
+fn test_hybrid_cc_escape_in_menu_and_config_ignores_audio_dsp_when_disabled() {
+    // H6: Hybrid CC with 0 anchors & 1.0x rate MUST still surface Clear Anchors / Escape in Tray Menu
+    assert!(should_show_clear_anchors(0, 1.0, true));
+    assert!(!should_show_clear_anchors(0, 1.0, false));
 
-    // 2. Config loads persisted AudioDsp map even if user turns auto_sync_with_audio off
     let mut cfg = AppConfig {
         auto_sync_with_audio: false,
         ..Default::default()
@@ -660,14 +725,28 @@ fn repro_hybrid_cc_escape_hidden_in_menu_and_config_audio_dsp_persists() {
     };
     dsp_map.set_auto_synced(AutoSyncSource::AudioDsp);
     cfg.set_track_time_map("artist|song", 200.0, &dsp_map);
-    let loaded = cfg.get_track_time_map("artist|song", 200.0);
+    cfg.set_track_time_map_for("vid_dsp_123", "artist|song", 200.0, &dsp_map);
 
-    println!(
-        "[REPRO MENU/CFG] show_clear_anchors_in_hybrid={show_clear} | loaded_dsp_offset_when_dsp_off={}ms",
-        loaded.offset_ms
+    let mut manual_map = LyricTimeMap::default();
+    manual_map.set_offset_ms(1200);
+    cfg.set_track_time_map("artist|manual", 200.0, &manual_map);
+
+    // When Audio DSP auto-sync is OFF, persisted AudioDsp maps must be ignored (identity),
+    // while manual user-customized maps are still loaded.
+    let loaded_sig = cfg.get_track_time_map("artist|song", 200.0);
+    let loaded_vid = cfg.get_track_time_map_for("vid_dsp_123", "artist|song", 200.0);
+    let loaded_manual = cfg.get_track_time_map("artist|manual", 200.0);
+    assert!(loaded_sig.is_identity(), "AudioDsp map must be ignored when DSP is OFF");
+    assert!(loaded_vid.is_identity(), "Video AudioDsp map must be ignored when DSP is OFF");
+    assert_eq!(loaded_manual.offset_ms, 1200, "Manual map must still load when DSP is OFF");
+
+    // Re-enabling Audio DSP allows persisted AudioDsp maps to load again
+    cfg.auto_sync_with_audio = true;
+    assert_eq!(cfg.get_track_time_map("artist|song", 200.0).offset_ms, -4500);
+    assert_eq!(
+        cfg.get_track_time_map_for("vid_dsp_123", "artist|song", 200.0).offset_ms,
+        -4500
     );
-    assert!(!show_clear);
-    assert_eq!(loaded.offset_ms, -4500);
 }
 
 #[test]

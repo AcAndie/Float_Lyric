@@ -49,9 +49,9 @@ fn escape_menu_ampersands(s: &str) -> String {
 }
 
 /// Returns true when the slim Tray Menu should surface the conditional Tap-Sync / Remix
-/// reset command so desktop-only users can always undo an accidental `Ctrl+Alt+T`.
-pub fn should_show_clear_anchors(anchors_count: usize, lyric_rate: f64) -> bool {
-    anchors_count > 0 || (lyric_rate - 1.0).abs() >= 0.01
+/// reset command so desktop-only users can always undo an accidental `Ctrl+Alt+T` or escape Hybrid CC.
+pub fn should_show_clear_anchors(anchors_count: usize, lyric_rate: f64, is_hybrid_cc: bool) -> bool {
+    anchors_count > 0 || (lyric_rate - 1.0).abs() >= 0.01 || is_hybrid_cc
 }
 
 /// Minimal owned snapshot captured from `AppState` BEFORE opening the modal Win32 popup menu.
@@ -69,6 +69,7 @@ pub struct MenuSnapshot {
     pub current_offset_ms: i32,
     pub lyric_rate: f64,
     pub anchors_count: usize,
+    pub is_hybrid_cc: bool,
     pub has_manual_override: bool,
     pub current_smtc_app_id: String,
     pub menu_smtc_apps: Vec<String>,
@@ -227,12 +228,20 @@ pub unsafe fn show_popup_menu(hwnd: HWND, snap: &MenuSnapshot) {
             CMD_REMIX_TAP_SYNC,
             w!("Neo nhịp câu hiện tại / câu đầu  (Ctrl+Alt+T)"),
         );
-        if should_show_clear_anchors(snap.anchors_count, snap.lyric_rate) {
+        if should_show_clear_anchors(snap.anchors_count, snap.lyric_rate, snap.is_hybrid_cc) {
+            let clear_lbl = if snap.is_hybrid_cc
+                && snap.anchors_count == 0
+                && (snap.lyric_rate - 1.0).abs() < 0.01
+            {
+                w!("Thoát Hybrid CC && đặt lại lời gốc")
+            } else {
+                w!("Xóa điểm neo && đặt lại 1.00x")
+            };
             let _ = AppendMenuW(
                 sub,
                 MF_STRING,
                 CMD_REMIX_CLEAR_ANCHORS,
-                w!("Xóa điểm neo && đặt lại 1.00x"),
+                clear_lbl,
             );
         }
         let _ = AppendMenuW(
@@ -349,10 +358,11 @@ mod tests {
 
     #[test]
     fn test_should_show_clear_anchors_conditional_visibility() {
-        assert!(!should_show_clear_anchors(0, 1.0));
-        assert!(!should_show_clear_anchors(0, 1.005));
-        assert!(should_show_clear_anchors(1, 1.0));
-        assert!(should_show_clear_anchors(0, 1.20));
-        assert!(should_show_clear_anchors(0, 0.85));
+        assert!(!should_show_clear_anchors(0, 1.0, false));
+        assert!(!should_show_clear_anchors(0, 1.005, false));
+        assert!(should_show_clear_anchors(1, 1.0, false));
+        assert!(should_show_clear_anchors(0, 1.20, false));
+        assert!(should_show_clear_anchors(0, 0.85, false));
+        assert!(should_show_clear_anchors(0, 1.0, true));
     }
 }

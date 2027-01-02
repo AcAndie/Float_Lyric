@@ -151,6 +151,7 @@ impl TrackSessionState {
 
 pub struct DspSessionState {
     pub capture_state: AudioCaptureState,
+    pub worker_active: bool,
     pub track_gen: u64,
     pub seek_epoch: u64,
     pub active_session_mode: Option<crate::audio_capture::DspSessionMode>,
@@ -180,6 +181,7 @@ impl DspSessionState {
     pub fn new(now: Instant) -> Self {
         Self {
             capture_state: AudioCaptureState::Idle,
+            worker_active: false,
             track_gen: 0,
             seek_epoch: 0,
             active_session_key: String::new(),

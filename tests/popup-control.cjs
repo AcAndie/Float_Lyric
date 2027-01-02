@@ -130,7 +130,49 @@ const flush = () => new Promise((r) => setImmediate(r));
   await flush();
   assert.ok(getEl('feedbackInlineMsg').textContent.includes('403'), 'feedbackInlineMsg must include HTTP 403 status');
 
-  console.log('Popup control error & diagnostics feedback checks passed');
+  // 4. H6: Hybrid CC with 0 anchors / 1.0x / 0ms enables btnResetTimeMap and btnSaveWarpedLrc
+  nextControlResponse = {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      trackTitle: 'Hybrid Demo',
+      isHybridCc: true,
+      anchorsCount: 0,
+      lyricRate: 1.0,
+      currentOffsetMs: 0,
+      syncPreviewLines: [{ idx: 0, startSec: 5.0, text: 'Line one' }],
+      updateStatus: {},
+    },
+  };
+  getEl('btnAppClearCache').fire('click');
+  await flush();
+  await flush();
+  assert.equal(getEl('btnResetTimeMap').disabled, false, 'Hybrid CC must enable btnResetTimeMap');
+  assert.equal(getEl('btnSaveWarpedLrc').disabled, false, 'Hybrid CC must enable btnSaveWarpedLrc');
+  assert.equal(getEl('remixStatusBadge').textContent, 'Hybrid CC');
+
+  nextControlResponse = {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      trackTitle: 'Normal Demo',
+      isHybridCc: false,
+      anchorsCount: 0,
+      lyricRate: 1.0,
+      currentOffsetMs: 0,
+      syncPreviewLines: [{ idx: 0, startSec: 5.0, text: 'Line one' }],
+      updateStatus: {},
+    },
+  };
+  getEl('btnAppClearCache').fire('click');
+  await flush();
+  await flush();
+  assert.equal(getEl('btnResetTimeMap').disabled, true, 'Non-Hybrid identity map disables btnResetTimeMap');
+  assert.equal(getEl('btnSaveWarpedLrc').disabled, true, 'Non-Hybrid identity map disables btnSaveWarpedLrc');
+
+  console.log('Popup control error, diagnostics, and Hybrid CC UI checks passed');
 })().catch((err) => {
   console.error(err);
   process.exitCode = 1;

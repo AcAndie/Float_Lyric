@@ -4,6 +4,12 @@ impl AppState {
     pub fn clear_all_caches(&mut self) {
         self.reset_dsp_word_cache_state();
         self.reset_audio_dsp_session();
+        self.track.last_auto_aligned_key.clear();
+        if !self.cfg.cc_v2_time_maps.is_empty() || !self.cfg.cc_v2_time_map_order.is_empty() {
+            self.cfg.cc_v2_time_maps.clear();
+            self.cfg.cc_v2_time_map_order.clear();
+            save_config(&self.cfg);
+        }
         self.update_dsp_status_badge();
         self.rt.spawn_blocking(|| {
             for dir in [cache_dir(), resolve_cache_dir(), dsp_word_cache_dir()] {
@@ -14,7 +20,7 @@ impl AppState {
                 }
             }
         });
-        self.show_toast("Đã xóa toàn bộ bộ nhớ đệm lời & nhận diện (Catalog/DSP)");
+        self.show_toast("Đã xóa toàn bộ bộ nhớ đệm lời & nhận diện (Catalog/DSP/CC)");
     }
 
     pub fn resync_with_cc(&mut self) {
@@ -88,13 +94,13 @@ impl AppState {
             CMD_CORNER_BL => actions.extend(self.snap_to_corner("bottom-left")),
             CMD_CORNER_TR => actions.extend(self.snap_to_corner("top-right")),
             CMD_CORNER_TL => actions.extend(self.snap_to_corner("top-left")),
-            CMD_OFFSET_M1000 => self.adjust_offset(-1000, false),
-            CMD_OFFSET_M100 => self.adjust_offset(-100, false),
-            CMD_OFFSET_ZERO => self.adjust_offset(0, true),
-            CMD_OFFSET_P100 => self.adjust_offset(100, false),
-            CMD_OFFSET_P1000 => self.adjust_offset(1000, false),
-            CMD_REMIX_TAP_SYNC => self.tap_sync_hotkey(),
-            CMD_REMIX_CLEAR_ANCHORS => self.clear_time_anchors(true),
+            CMD_OFFSET_M1000 => actions.extend(self.adjust_offset(-1000, false)),
+            CMD_OFFSET_M100 => actions.extend(self.adjust_offset(-100, false)),
+            CMD_OFFSET_ZERO => actions.extend(self.adjust_offset(0, true)),
+            CMD_OFFSET_P100 => actions.extend(self.adjust_offset(100, false)),
+            CMD_OFFSET_P1000 => actions.extend(self.adjust_offset(1000, false)),
+            CMD_REMIX_TAP_SYNC => actions.extend(self.tap_sync_hotkey()),
+            CMD_REMIX_CLEAR_ANCHORS => actions.extend(self.clear_time_anchors(true)),
             CMD_SMTC_AUTO => {
                 self.cfg.smtc_pinned_app = None;
                 save_config(&self.cfg);
@@ -172,6 +178,15 @@ impl AppState {
                     self.reset_dsp_word_cache_state();
                     clear_cached_entry_for_ctx(&ctx, dur, self.cfg.provider_config());
                     self.reset_track_lyric_state(false);
+                    if reset_auto_synced_time_map_for_new_lyrics(
+                        &mut self.track,
+                        &mut self.cfg,
+                        &self.source.last_ext_video_id,
+                        dur,
+                        self.source.showcase_active,
+                    ) {
+                        save_config(&self.cfg);
+                    }
                     self.source.ext_has_captions = false;
                     if !self.source.last_ext_video_id.is_empty() {
                         self.track.suppress_cc_for_video = self.source.last_ext_video_id.clone();
@@ -181,16 +196,24 @@ impl AppState {
                 }
             }
             CMD_CLEAR_OVERRIDE => {
-                if !self.track.sig.is_empty() {
+                if !self.track.sig.is_empty() || !self.source.last_ext_video_id.is_empty() {
                     let dur = self.clock.duration;
                     clear_manual_override_for(
                         &self.source.last_ext_video_id,
                         &self.track.sig,
                         dur,
                     );
-                    self.track.has_manual_override = false;
                     self.reset_track_lyric_state(false);
-                    self.source.ext_has_captions = false;
+                    let cfg_dirty = apply_cleared_override_state(
+                        &mut self.track,
+                        &mut self.source,
+                        &mut self.cfg,
+                        dur,
+                    );
+                    self.set_active_caption_video("");
+                    if cfg_dirty {
+                        save_config(&self.cfg);
+                    }
                     let mut ctx = self.track.ctx.clone();
                     if ctx.title.is_empty() {
                         ctx.title = self.track.title.clone();

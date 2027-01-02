@@ -265,8 +265,11 @@ pub(super) fn should_replace_ref_cc(
 
 pub(super) fn reset_track_time_anchors(track: &mut TrackSessionState, reset_rate: bool) -> bool {
     track.current_time_map.anchors.clear();
+    track.drift_warning = None;
     let mut restore_online = false;
     if reset_rate {
+        let was_cc_map =
+            track.current_time_map.effective_auto_sync_source() == AutoSyncSource::YoutubeCc;
         track.current_time_map.lyric_rate = 1.0;
         track.current_time_map.offset_ms = 0;
         track.current_offset_ms = 0;
@@ -276,12 +279,290 @@ pub(super) fn reset_track_time_anchors(track: &mut TrackSessionState, reset_rate
             track.last_auto_aligned_key.clear();
             track.sync_status_badge.clear();
             restore_online = track.has_online_lyrics;
+        } else if was_cc_map {
+            track.last_auto_aligned_key.clear();
+            track.sync_status_badge.clear();
         }
     }
     track
         .current_time_map
         .set_auto_synced(AutoSyncSource::None);
     restore_online
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TimeMapMutation {
+    SetOffsetMs(i32),
+    SetLyricRate(f64),
+    AnchorLine { media_sec: f64, lyric_sec: f64 },
+    ClearAnchors { reset_rate: bool },
+    DisableAutoSync(AutoSyncSource),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct TimeMapMutationResult {
+    pub changed: bool,
+    pub config_dirty: bool,
+    pub restore_online_candidate: bool,
+    pub word_timings_restored: bool,
+    pub solved_rate: Option<f64>,
+}
+
+pub(crate) fn update_sync_badge_after_time_map_change(track: &mut TrackSessionState) {
+    let stale_cc_badge = track.cc_sources.is_empty()
+        && track.current_time_map.effective_auto_sync_source() != AutoSyncSource::YoutubeCc
+        && (track.sync_status_badge.starts_with("🎯")
+            || track.sync_status_badge.starts_with("CC chưa đủ tin cậy"));
+    if track.sync_status_badge.starts_with("⚠")
+        || track.sync_status_badge.starts_with("🎧 DSP:")
+        || stale_cc_badge
+    {
+        track.sync_status_badge.clear();
+    }
+}
+
+pub(crate) fn stage_time_map_in_config(
+    cfg: &mut AppConfig,
+    track: &TrackSessionState,
+    video_id: &str,
+    duration: f64,
+    showcase_active: bool,
+) -> bool {
+    if (track.sig.is_empty() && video_id.trim().is_empty())
+        || showcase_active
+        || track.sig == "showcase"
+    {
+        return false;
+    }
+    // Hybrid CC / plain-upgraded lines are already shifted into video time.
+    // Never persist video-domain offsets/anchors into studio `track_time_maps`
+    // (which would double-shift or block CC on restart); Save .lrc exports them permanently.
+    if !track.cc_sources.is_empty() || track.plain_upgraded_by_cc {
+        return false;
+    }
+    if track.current_time_map.effective_auto_sync_source() == AutoSyncSource::YoutubeCc {
+        if !track.last_auto_aligned_key.starts_with("cc2|") {
+            return false;
+        }
+        return cfg.set_cc_v2_time_map(&track.last_auto_aligned_key, &track.current_time_map);
+    }
+    let vid = video_id.trim();
+    let unchanged = if !vid.is_empty() && !vid.starts_with("ytm:") {
+        let key = format!("vid:{vid}");
+        if track.current_time_map.is_identity() {
+            !cfg.track_time_maps.contains_key(&key)
+        } else {
+            cfg.track_time_maps.get(&key) == Some(&track.current_time_map)
+        }
+    } else {
+        let scoped = crate::providers::track_offset_key(&track.sig, duration);
+        if track.current_time_map.is_identity() {
+            !cfg.track_time_maps.contains_key(&scoped) && !cfg.track_time_maps.contains_key(&track.sig)
+        } else {
+            cfg.track_time_maps.get(&scoped) == Some(&track.current_time_map)
+        }
+    };
+    if unchanged {
+        return false;
+    }
+    cfg.set_track_time_map_for(vid, &track.sig, duration, &track.current_time_map);
+    true
+}
+
+/// Unified state transition for every time-map edit (offset slider/hotkey/tray, rate slider/preset,
+/// Tap-Sync/anchor, reset, and toggling CC/DSP auto-sync OFF):
+/// 1. Invalidates pending async CC alignment so stale replies cannot overwrite the edit.
+/// 2. Flushes (or deletes on full reset) the DSP word cache on the OLD timeline BEFORE mutating the map,
+///    then restores original word timings & resets word-cache state.
+/// 3. Mutates `current_time_map` & keeps `current_offset_ms` in lockstep (preserving user manual edits
+///    when toggling CC/DSP off).
+/// 4. Clears `drift_warning` and updates `sync_status_badge` from the new map.
+/// 5. Resets Audio DSP session (bumps `track_gen`, clears `session_time_map`, `pause_hold_sec`, etc.).
+/// 6. Stages updated map in `AppConfig` without persisting ephemeral Hybrid video-domain offsets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_time_map_mutation_core(
+    track: &mut TrackSessionState,
+    dsp: &mut DspSessionState,
+    cfg: &mut AppConfig,
+    alignment: &mut AlignmentWorker,
+    video_id: &str,
+    duration: f64,
+    showcase_active: bool,
+    word_cache_dir: &std::path::Path,
+    fallback_word_cache_key: Option<String>,
+    mutation: TimeMapMutation,
+) -> TimeMapMutationResult {
+    match mutation {
+        TimeMapMutation::SetLyricRate(raw) => {
+            let next = LyricTimeMap::sanitize_lyric_rate(raw);
+            if (next - track.current_time_map.lyric_rate).abs() < 0.002
+                && dsp.session_time_map.is_none()
+                && track.drift_warning.is_none()
+            {
+                return TimeMapMutationResult::default();
+            }
+        }
+        TimeMapMutation::DisableAutoSync(AutoSyncSource::YoutubeCc) => {
+            alignment.invalidate();
+            track.last_auto_aligned_key.clear();
+            // Preserve user manual edits (including manual offset/anchors tweaked on top of Hybrid CC)
+            if track.current_time_map.is_user_customized() {
+                return TimeMapMutationResult::default();
+            }
+            let needs_reset = track.current_time_map.effective_auto_sync_source()
+                == AutoSyncSource::YoutubeCc
+                || !track.cc_sources.is_empty()
+                || track.plain_upgraded_by_cc;
+            if !needs_reset {
+                return TimeMapMutationResult::default();
+            }
+        }
+        TimeMapMutation::DisableAutoSync(AutoSyncSource::AudioDsp) => {}
+        TimeMapMutation::DisableAutoSync(_) => return TimeMapMutationResult::default(),
+        TimeMapMutation::SetOffsetMs(_)
+        | TimeMapMutation::AnchorLine { .. }
+        | TimeMapMutation::ClearAnchors { .. } => {}
+    }
+
+    alignment.invalidate();
+
+    // Flush or delete word cache on the OLD timeline before mutating `current_time_map`
+    if matches!(mutation, TimeMapMutation::ClearAnchors { reset_rate: true }) {
+        let key_opt = if !dsp.word_cache_key.is_empty() {
+            Some(dsp.word_cache_key.clone())
+        } else {
+            fallback_word_cache_key
+        };
+        if let Some(key) = key_opt {
+            delete_dsp_word_cache_in(word_cache_dir, &key);
+        }
+    } else if track.drift_warning.is_none() {
+        let total_audible = dsp.session_audible_sec + dsp.worker_audible_sec;
+        let saved = flush_dsp_word_cache_in(
+            word_cache_dir,
+            &dsp.word_cache_key,
+            &mut dsp.word_cache_complete,
+            dsp.eligible_line_count,
+            &mut dsp.session_learned_words,
+            total_audible,
+            &mut dsp.word_attempt_recorded,
+        );
+        if saved {
+            logger::log_info(&format!(
+                "DSP word cache flushed: key={} words={}/{} complete={}",
+                dsp.word_cache_key,
+                dsp.learned_confidences.len(),
+                dsp.eligible_line_count,
+                dsp.word_cache_complete
+            ));
+        }
+    }
+    let word_timings_restored = restore_word_timings(&mut track.bubbles, &mut dsp.source_word_timings);
+    dsp.reset_word_cache_state();
+
+    let mut restore_online_candidate = false;
+    let mut solved_rate = None;
+
+    match mutation {
+        TimeMapMutation::SetOffsetMs(raw) => {
+            let next = raw.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
+            track.current_time_map.set_offset_ms(next);
+            track.current_offset_ms = track.current_time_map.offset_ms;
+        }
+        TimeMapMutation::SetLyricRate(raw) => {
+            let next = LyricTimeMap::sanitize_lyric_rate(raw);
+            track.current_time_map.set_lyric_rate(next);
+            track.current_offset_ms = track.current_time_map.offset_ms;
+        }
+        TimeMapMutation::AnchorLine {
+            media_sec,
+            lyric_sec,
+        } => {
+            solved_rate = track
+                .current_time_map
+                .add_or_update_anchor(media_sec, lyric_sec);
+            track.current_offset_ms = track.current_time_map.offset_ms;
+        }
+        TimeMapMutation::ClearAnchors { reset_rate } => {
+            restore_online_candidate = reset_track_time_anchors(track, reset_rate);
+        }
+        TimeMapMutation::DisableAutoSync(AutoSyncSource::YoutubeCc) => {
+            track.current_time_map = LyricTimeMap::default();
+            track.current_offset_ms = 0;
+            track.cc_sources.clear();
+            track.plain_upgraded_by_cc = false;
+            track.last_auto_aligned_key.clear();
+            restore_online_candidate = track.has_online_lyrics;
+        }
+        TimeMapMutation::DisableAutoSync(AutoSyncSource::AudioDsp) => {
+            if !track.current_time_map.is_user_customized()
+                && reset_time_map_if_source_matches(
+                    &mut track.current_time_map,
+                    AutoSyncSource::AudioDsp,
+                )
+            {
+                track.current_offset_ms = 0;
+            }
+        }
+        TimeMapMutation::DisableAutoSync(_) => {}
+    }
+
+    track.drift_warning = None;
+    update_sync_badge_after_time_map_change(track);
+    dsp.reset_session();
+
+    let config_dirty = stage_time_map_in_config(cfg, track, video_id, duration, showcase_active);
+    TimeMapMutationResult {
+        changed: true,
+        config_dirty,
+        restore_online_candidate,
+        word_timings_restored,
+        solved_rate,
+    }
+}
+
+/// Resets auto-synced (`AudioDsp` / `YoutubeCc` / `CrossProvider`) time maps when refetching
+/// or changing query override so stale offsets never stick to newly fetched lyrics, while
+/// preserving user-customized manual edits.
+pub(crate) fn reset_auto_synced_time_map_for_new_lyrics(
+    track: &mut TrackSessionState,
+    cfg: &mut AppConfig,
+    video_id: &str,
+    duration: f64,
+    showcase_active: bool,
+) -> bool {
+    if track.current_time_map.is_user_customized()
+        || track.current_time_map.effective_auto_sync_source() == AutoSyncSource::None
+    {
+        return false;
+    }
+    track.current_time_map = LyricTimeMap::default();
+    track.current_offset_ms = 0;
+    stage_time_map_in_config(cfg, track, video_id, duration, showcase_active)
+}
+
+/// Clears manual override state on `CMD_CLEAR_OVERRIDE`, resetting timing map & caption state.
+pub(crate) fn apply_cleared_override_state(
+    track: &mut TrackSessionState,
+    source: &mut SourceArbitrationState,
+    cfg: &mut AppConfig,
+    duration: f64,
+) -> bool {
+    track.has_manual_override = false;
+    source.ext_has_captions = false;
+    track.current_time_map = LyricTimeMap::default();
+    track.current_offset_ms = 0;
+    stage_time_map_in_config(cfg, track, &source.last_ext_video_id, duration, source.showcase_active)
+}
+
+/// Returns true when incoming YouTube CC fallback cues should immediately replace displayed fallback captions.
+pub(crate) fn should_apply_fallback_cc_immediately(
+    bubbles_empty: bool,
+    ext_has_captions: bool,
+    has_online_lyrics: bool,
+    lookup_in_flight: bool,
+) -> bool {
+    !has_online_lyrics && !lookup_in_flight && (bubbles_empty || ext_has_captions)
 }
 
 pub(super) fn apply_worker_none_fallbacks(
@@ -296,6 +577,7 @@ pub(super) fn apply_worker_none_fallbacks(
         || track.candidate_pool.is_empty()
         || track.has_manual_override
         || track.current_time_map.is_user_customized()
+        || track.drift_warning.is_some()
     {
         return None;
     }
@@ -723,6 +1005,7 @@ impl AppState {
         self.source.active_ext_tab_id = None;
         self.source.active_ext_playing_at = None;
         self.audio_ctrl.stop_capture();
+        self.dsp.worker_active = false;
         self.dsp.capture_state = AudioCaptureState::Idle;
         self.source.ext_has_captions = false;
         self.source.ext_cc_user_enabled = false;
@@ -1107,10 +1390,12 @@ impl AppState {
                     self.dsp.grace_timer_armed = false;
                     actions.push(WindowAction::SetDspGraceTimer(false));
                 }
-                if !self.dsp.active_session_key.is_empty()
+                if self.dsp.worker_active
+                    || !self.dsp.active_session_key.is_empty()
                     || self.dsp.capture_state != AudioCaptureState::Idle
                     || self.dsp.plain_pos.is_some()
                     || self.dsp.pause_hold_sec.is_some()
+                    || self.dsp.session_time_map.is_some()
                 {
                     self.flush_dsp_word_cache();
                     commit_worker_audible_progress(
@@ -1120,9 +1405,11 @@ impl AppState {
                     self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
                     self.dsp.seek_epoch = 0;
                     self.audio_ctrl.stop_capture();
+                    self.dsp.worker_active = false;
                     self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.active_session_key.clear();
                     self.dsp.active_session_mode = None;
+                    self.dsp.session_time_map = None;
                     self.dsp.pause_hold_sec = None;
                     self.dsp.plain_pos = None;
                     self.update_dsp_status_badge();
@@ -1134,8 +1421,10 @@ impl AppState {
                 }
             }
             DspRunDecision::DeferForCcGrace => {
-                if !self.dsp.active_session_key.is_empty()
+                if self.dsp.worker_active
+                    || !self.dsp.active_session_key.is_empty()
                     || self.dsp.capture_state != AudioCaptureState::Idle
+                    || self.dsp.session_time_map.is_some()
                 {
                     self.flush_dsp_word_cache();
                     commit_worker_audible_progress(
@@ -1145,9 +1434,11 @@ impl AppState {
                     self.dsp.track_gen = self.dsp.track_gen.wrapping_add(1);
                     self.dsp.seek_epoch = 0;
                     self.audio_ctrl.stop_capture();
+                    self.dsp.worker_active = false;
                     self.dsp.capture_state = AudioCaptureState::Idle;
                     self.dsp.active_session_key.clear();
                     self.dsp.active_session_mode = None;
+                    self.dsp.session_time_map = None;
                 }
                 if !self.dsp.grace_timer_armed {
                     self.dsp.grace_timer_armed = true;
@@ -1207,6 +1498,7 @@ impl AppState {
                     self.dsp.active_session_key = session_key;
                     self.renderer.reset_prosody();
                     self.dsp.capture_state = AudioCaptureState::Idle;
+                    self.dsp.session_time_map = None;
                     self.dsp.pause_hold_sec = None;
                     self.dsp.plain_pos = None;
                     self.dsp.last_clock_sync = now;
@@ -1255,6 +1547,7 @@ impl AppState {
                         words_per_line,
                         learned_confidences,
                     };
+                    self.dsp.worker_active = true;
                     self.audio_ctrl.start_session(sess);
                     self.update_dsp_status_badge();
                 }
@@ -1263,31 +1556,85 @@ impl AppState {
         actions
     }
 
+    pub(super) fn apply_time_map_edit(
+        &mut self,
+        mutation: TimeMapMutation,
+        silent: bool,
+    ) -> (TimeMapMutationResult, Vec<WindowAction>) {
+        let mut actions = Vec::new();
+        let fallback_key = if matches!(mutation, TimeMapMutation::ClearAnchors { reset_rate: true })
+        {
+            self.current_candidate_dsp_word_cache_key()
+        } else {
+            None
+        };
+        let word_cache_dir = dsp_word_cache_dir();
+        let res = apply_time_map_mutation_core(
+            &mut self.track,
+            &mut self.dsp,
+            &mut self.cfg,
+            &mut self.alignment,
+            &self.source.last_ext_video_id,
+            self.clock.duration,
+            self.source.showcase_active,
+            &word_cache_dir,
+            fallback_key,
+            mutation,
+        );
+        if res.word_timings_restored {
+            self.renderer.clear_word_cache();
+        }
+        if res.restore_online_candidate {
+            self.apply_online_candidate(self.track.active_candidate_idx, false);
+        }
+        if res.changed
+            && matches!(
+                mutation,
+                TimeMapMutation::ClearAnchors { reset_rate: true }
+                    | TimeMapMutation::DisableAutoSync(AutoSyncSource::YoutubeCc)
+            )
+        {
+            self.apply_dsp_word_cache_if_eligible();
+        }
+        if res.config_dirty {
+            if silent {
+                self.ui.config_save_pending = true;
+                actions.push(WindowAction::ScheduleConfigSave);
+            } else {
+                self.ui.config_save_pending = false;
+                save_config(&self.cfg);
+            }
+        }
+        if res.changed {
+            actions.extend(self.refresh_audio_dsp_state());
+            self.ensure_pacer();
+        }
+        (res, actions)
+    }
+
     pub fn set_auto_sync_with_audio(&mut self, enabled: bool) -> Vec<WindowAction> {
         if enabled == self.cfg.auto_sync_with_audio {
             return Vec::new();
         }
-        if !enabled {
-            self.flush_dsp_word_cache();
-        }
+        let mut actions = Vec::new();
         self.cfg.auto_sync_with_audio = enabled;
-        save_config(&self.cfg);
         if !enabled {
+            let (_, edit_actions) = self.apply_time_map_edit(
+                TimeMapMutation::DisableAutoSync(AutoSyncSource::AudioDsp),
+                false,
+            );
+            actions.extend(edit_actions);
             self.audio_ctrl.stop_capture();
+            self.dsp.worker_active = false;
             self.dsp.capture_state = AudioCaptureState::Idle;
-            self.reset_audio_dsp_session();
-            if reset_time_map_if_source_matches(
-                &mut self.track.current_time_map,
-                AutoSyncSource::AudioDsp,
-            ) {
-                self.track.current_offset_ms = 0;
-                self.persist_current_time_map();
-            }
-            self.reset_dsp_word_cache_state();
+            save_config(&self.cfg);
         } else {
+            self.track.drift_warning = None;
+            update_sync_badge_after_time_map_change(&mut self.track);
+            save_config(&self.cfg);
             self.apply_dsp_word_cache_if_eligible();
         }
-        let actions = self.refresh_audio_dsp_state();
+        actions.extend(self.refresh_audio_dsp_state());
         self.ensure_pacer();
         actions
     }
@@ -1296,27 +1643,22 @@ impl AppState {
         if enabled == self.cfg.auto_sync_with_cc {
             return Vec::new();
         }
-        self.alignment.invalidate();
+        let mut actions = Vec::new();
         self.cfg.auto_sync_with_cc = enabled;
-        save_config(&self.cfg);
-        self.track.last_auto_aligned_key.clear();
         if enabled {
+            self.alignment.invalidate();
+            self.track.last_auto_aligned_key.clear();
+            save_config(&self.cfg);
             self.reconcile_lyrics_and_cc(false);
-        } else if reset_time_map_if_source_matches(
-            &mut self.track.current_time_map,
-            AutoSyncSource::YoutubeCc,
-        ) || !self.track.cc_sources.is_empty()
-            || self.track.plain_upgraded_by_cc
-        {
-            self.track.current_offset_ms = 0;
-            self.reset_audio_dsp_session();
-            self.apply_online_candidate(self.track.active_candidate_idx, false);
-            self.apply_dsp_word_cache_if_eligible();
-            if !self.track.sync_status_badge.starts_with("🎧 DSP:") {
-                self.track.sync_status_badge.clear();
-            }
+        } else {
+            let (_, edit_actions) = self.apply_time_map_edit(
+                TimeMapMutation::DisableAutoSync(AutoSyncSource::YoutubeCc),
+                false,
+            );
+            actions.extend(edit_actions);
+            save_config(&self.cfg);
         }
-        let actions = self.refresh_audio_dsp_state();
+        actions.extend(self.refresh_audio_dsp_state());
         self.ensure_pacer();
         actions
     }
@@ -1343,42 +1685,32 @@ impl AppState {
     }
 
     pub(super) fn persist_current_time_map(&mut self) {
-        if !self.track.sig.is_empty()
-            && !self.source.showcase_active
-            && self.track.sig != "showcase"
-        {
-            if self.track.current_time_map.effective_auto_sync_source() == AutoSyncSource::YoutubeCc
-            {
-                if !self.track.cc_sources.is_empty()
-                    || !self.track.last_auto_aligned_key.starts_with("cc2|")
-                {
-                    return;
-                }
-                if self.cfg.set_cc_v2_time_map(
-                    &self.track.last_auto_aligned_key,
-                    &self.track.current_time_map,
-                ) {
-                    save_config(&self.cfg);
-                }
-                return;
-            }
-            let scope = self.source.last_ext_video_id.clone();
-            if self.cfg.track_time_maps.get(&format!("vid:{scope}"))
-                == Some(&self.track.current_time_map)
-            {
-                return;
-            }
-            self.cfg.set_track_time_map_for(
-                &scope,
-                &self.track.sig,
-                self.clock.duration,
-                &self.track.current_time_map,
-            );
+        if stage_time_map_in_config(
+            &mut self.cfg,
+            &self.track,
+            &self.source.last_ext_video_id,
+            self.clock.duration,
+            self.source.showcase_active,
+        ) {
+            self.ui.config_save_pending = false;
             save_config(&self.cfg);
         }
     }
 
-    pub fn adjust_offset(&mut self, delta_ms: i32, reset: bool) {
+    pub fn set_offset_ms(&mut self, value_ms: i32, silent: bool) -> Vec<WindowAction> {
+        let next = value_ms.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
+        let (_, actions) = self.apply_time_map_edit(TimeMapMutation::SetOffsetMs(next), silent);
+        if !silent {
+            self.show_toast(format!(
+                "Bù trễ lời: {}{:.2}s",
+                if next >= 0 { "+" } else { "" },
+                next as f64 / 1000.0
+            ));
+        }
+        actions
+    }
+
+    pub fn adjust_offset(&mut self, delta_ms: i32, reset: bool) -> Vec<WindowAction> {
         let next = if reset {
             0
         } else {
@@ -1387,55 +1719,36 @@ impl AppState {
                 .saturating_add(delta_ms)
                 .clamp(MIN_OFFSET_MS, MAX_OFFSET_MS)
         };
-        self.track.current_offset_ms = next;
-        self.flush_dsp_word_cache();
-        self.reset_dsp_word_cache_state();
-        self.track.current_time_map.set_offset_ms(next);
-        self.reset_audio_dsp_session();
-        self.persist_current_time_map();
-        self.show_toast(format!(
-            "Bù trễ lời: {}{:.2}s",
-            if next >= 0 { "+" } else { "" },
-            next as f64 / 1000.0
-        ));
+        self.set_offset_ms(next, false)
     }
 
-    pub fn set_lyric_rate(&mut self, rate: f64, silent: bool) {
+    pub fn set_lyric_rate(&mut self, rate: f64, silent: bool) -> Vec<WindowAction> {
         let next = LyricTimeMap::sanitize_lyric_rate(rate);
-        if (next - self.track.current_time_map.lyric_rate).abs() < 0.002 {
-            return;
-        }
-        self.flush_dsp_word_cache();
-        self.reset_dsp_word_cache_state();
-        self.track.current_time_map.set_lyric_rate(next);
-        self.reset_audio_dsp_session();
-        self.persist_current_time_map();
-        if !silent {
+        let (res, actions) = self.apply_time_map_edit(TimeMapMutation::SetLyricRate(next), silent);
+        if res.changed && !silent {
             self.show_toast(format!("Nhịp lời (Remix / Speed Up): {:.2}x", next));
         }
-        self.ensure_pacer();
+        actions
     }
 
-    pub fn anchor_line_at_current_time(&mut self, line_idx: usize) {
+    pub fn anchor_line_at_current_time(&mut self, line_idx: usize) -> Vec<WindowAction> {
         if self.source.showcase_active || self.track.is_live_wall_mode || self.track.lines.is_empty()
         {
             self.show_toast("Chưa có lời bài hát để neo nhịp");
-            return;
+            return Vec::new();
         }
         let clamped_idx = line_idx.min(self.track.lines.len() - 1);
         let lyric_sec = self.track.lines[clamped_idx].start_time;
         let media_sec = self.clock.current_time();
-        self.flush_dsp_word_cache();
-        self.reset_dsp_word_cache_state();
-        let solved_rate = self
-            .track
-            .current_time_map
-            .add_or_update_anchor(media_sec, lyric_sec);
-        self.track.current_offset_ms = self.track.current_time_map.offset_ms;
-        self.reset_audio_dsp_session();
-        self.persist_current_time_map();
+        let (res, actions) = self.apply_time_map_edit(
+            TimeMapMutation::AnchorLine {
+                media_sec,
+                lyric_sec,
+            },
+            false,
+        );
         let count = self.track.current_time_map.anchors.len();
-        if let Some(r) = solved_rate {
+        if let Some(r) = res.solved_rate {
             self.show_toast(format!(
                 "Neo câu #{} · Tự khóa nhịp {:.2}x ({} điểm neo)",
                 clamped_idx + 1,
@@ -1450,7 +1763,7 @@ impl AppState {
                 count
             ));
         }
-        self.ensure_pacer();
+        actions
     }
 
     /// Global hotkey `Ctrl+Alt+T`:
@@ -1458,15 +1771,14 @@ impl AppState {
     /// - Subsequent taps lock tempo drift: if lyrics just passed `prev` (<=2.5s, slowed/late audio)
     ///   anchor `prev`; otherwise pull `next_pos` forward (speed-up/early audio).
     ///   For big DJ drops or repeated choruses, click the exact line in the Extension Popup.
-    pub fn tap_sync_hotkey(&mut self) {
+    pub fn tap_sync_hotkey(&mut self) -> Vec<WindowAction> {
         if self.source.showcase_active || self.track.is_live_wall_mode || self.track.lines.is_empty()
         {
             self.show_toast("Chưa có lời bài hát để neo nhịp");
-            return;
+            return Vec::new();
         }
         if self.track.current_time_map.anchors.is_empty() {
-            self.anchor_line_at_current_time(0);
-            return;
+            return self.anchor_line_at_current_time(0);
         }
         let eff_t = self.effective_lyric_time();
         let next_pos = self.track.lines.partition_point(|l| l.start_time <= eff_t);
@@ -1485,30 +1797,18 @@ impl AppState {
                 next_pos
             }
         };
-        self.anchor_line_at_current_time(chosen);
+        self.anchor_line_at_current_time(chosen)
     }
 
-    pub fn clear_time_anchors(&mut self, reset_rate: bool) {
-        self.alignment.invalidate();
-        // Changing/removing anchors changes the authority of the timing. Clear the
-        // old learning state before applying a new candidate or flushing again.
-        if reset_rate {
-            self.delete_current_dsp_word_cache();
-        } else {
-            self.flush_dsp_word_cache();
-        }
-        self.reset_dsp_word_cache_state();
-        let restore_online = reset_track_time_anchors(&mut self.track, reset_rate);
-        if reset_rate && restore_online {
-            self.apply_online_candidate(self.track.active_candidate_idx, false);
-        }        self.reset_audio_dsp_session();
-        self.persist_current_time_map();
+    pub fn clear_time_anchors(&mut self, reset_rate: bool) -> Vec<WindowAction> {
+        let (_, actions) =
+            self.apply_time_map_edit(TimeMapMutation::ClearAnchors { reset_rate }, false);
         self.show_toast(if reset_rate {
             "Đã đặt lại toàn bộ đồng bộ Remix (1.00x · 0.00s)"
         } else {
             "Đã xóa các điểm neo Remix"
         });
-        self.ensure_pacer();
+        actions
     }
 
     pub fn save_warped_override(&mut self) {
@@ -1530,6 +1830,7 @@ impl AppState {
             return;
         }
         let dur = self.clock.duration;
+        self.alignment.invalidate();
         self.flush_dsp_word_cache();
         self.reset_dsp_word_cache_state();
         save_manual_override_for(
@@ -1539,6 +1840,7 @@ impl AppState {
             &warped_lrc,
         );
         apply_saved_warped_override_reset(&mut self.track, &mut self.dsp);
+        self.source.ext_has_captions = false;
         self.persist_current_time_map();
         let parsed = parse_lrc_full(&warped_lrc, if dur > 5.0 { dur } else { 180.0 });
         self.track.bubbles = parsed.bubbles;

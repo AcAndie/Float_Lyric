@@ -178,6 +178,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             current_offset_ms: self.track.current_offset_ms,
             lyric_rate: self.track.current_time_map.lyric_rate,
             anchors_count: self.track.current_time_map.anchors.len(),
+            is_hybrid_cc: !self.track.cc_sources.is_empty() || self.track.plain_upgraded_by_cc,
             has_manual_override: self.track.has_manual_override,
             current_smtc_app_id: self.source.current_smtc_app_id.clone(),
             menu_smtc_apps: self.source.menu_smtc_apps.clone(),
@@ -276,6 +277,7 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
             lyric_rate: self.track.current_time_map.lyric_rate,
             version_kind: self.track.current_version_kind,
             is_reference_fallback: self.track.is_reference_fallback,
+            is_hybrid_cc: !self.track.cc_sources.is_empty() || self.track.plain_upgraded_by_cc,
             anchors_count: self.track.current_time_map.anchors.len(),
             active_line_idx,
             sync_preview_lines,
@@ -329,40 +331,19 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
         let silent = patch.silent.unwrap_or(false);
 
         if let Some(delta) = patch.adjust_offset_ms {
-            self.adjust_offset(delta, false);
+            actions.extend(self.adjust_offset(delta, false));
         } else if let Some(val) = patch.offset_ms {
-            let next = val.clamp(MIN_OFFSET_MS, MAX_OFFSET_MS);
-            self.track.current_offset_ms = next;
-            self.track.current_time_map.set_offset_ms(next);
-            if !self.track.sig.is_empty()
-                && !self.source.showcase_active
-                && self.track.sig != "showcase"
-            {
-                self.cfg.set_track_time_map_for(
-                    &self.source.last_ext_video_id,
-                    &self.track.sig,
-                    self.clock.duration,
-                    &self.track.current_time_map,
-                );
-                config_dirty = true;
-            }
-            if !silent {
-                self.show_toast(format!(
-                    "Bù trễ lời: {}{:.2}s",
-                    if next >= 0 { "+" } else { "" },
-                    next as f64 / 1000.0
-                ));
-            }
+            actions.extend(self.set_offset_ms(val, silent));
         }
 
         if let Some(rate) = patch.lyric_rate {
             if rate.is_finite() {
-                self.set_lyric_rate(rate, silent);
+                actions.extend(self.set_lyric_rate(rate, silent));
             }
         }
 
         if let Some(line_idx) = patch.anchor_line_idx {
-            self.anchor_line_at_current_time(line_idx);
+            actions.extend(self.anchor_line_at_current_time(line_idx));
         }
 
         if let Some(locked) = patch.locked {
@@ -622,7 +603,17 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 self.cfg
                     .set_track_query_override(&key, trimmed_t.clone(), trimmed_a.clone());
                 config_dirty = true;
+                self.delete_current_dsp_word_cache();
                 self.reset_track_lyric_state(false);
+                if reset_auto_synced_time_map_for_new_lyrics(
+                    &mut self.track,
+                    &mut self.cfg,
+                    &self.source.last_ext_video_id,
+                    self.clock.duration,
+                    self.source.showcase_active,
+                ) {
+                    config_dirty = true;
+                }
                 self.source.ext_has_captions = false;
                 if !self.source.last_ext_video_id.is_empty() {
                     self.track.suppress_cc_for_video = self.source.last_ext_video_id.clone();
@@ -649,8 +640,8 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                 "clear_override" => actions.extend(self.handle_menu_command(CMD_CLEAR_OVERRIDE)),
                 "clear_cache" => self.clear_all_caches(),
                 "open_data_dir" => actions.extend(self.handle_menu_command(CMD_OPEN_DATA_DIR)),
-                "tap_sync_first" => self.anchor_line_at_current_time(0),
-                "reset_time_map" => self.clear_time_anchors(true),
+                "tap_sync_first" => actions.extend(self.anchor_line_at_current_time(0)),
+                "reset_time_map" => actions.extend(self.clear_time_anchors(true)),
                 "save_warped_override" => self.save_warped_override(),
                 "resync_with_cc" => self.resync_with_cc(),
                 "check_update" => self.trigger_update_check(true),
@@ -659,7 +650,17 @@ Góp ý của bạn: (nhập mô tả ngắn ở đây — VD: lời lệch nhan
                     self.cfg.clear_track_query_override(&key);
                     config_dirty = true;
                     if !self.track.title.is_empty() && !self.source.showcase_active {
+                        self.delete_current_dsp_word_cache();
                         self.reset_track_lyric_state(false);
+                        if reset_auto_synced_time_map_for_new_lyrics(
+                            &mut self.track,
+                            &mut self.cfg,
+                            &self.source.last_ext_video_id,
+                            self.clock.duration,
+                            self.source.showcase_active,
+                        ) {
+                            config_dirty = true;
+                        }
                         self.source.ext_has_captions = false;
                         self.track.ctx.manual_override = None;
                         let ctx = self.track.ctx.clone();
