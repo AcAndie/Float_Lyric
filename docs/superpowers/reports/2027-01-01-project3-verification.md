@@ -140,3 +140,5 @@ A+ bước 1 không đáp ứng toàn bộ Decision Gate trong báo cáo Gemini:
 - git diff --check pass (cảnh báo LF/CRLF). HEAD c6ba916, working tree chưa commit. Không mở app, không chạy nhạc, không thay file cache cũ. Chưa đo tài nguyên và chưa nghiệm thu nghe thực tế.
 
 **Bổ sung công cụ người thử (2027-01-02):** [nhật ký phản hồi và kiểm chứng gói portable](2027-01-02-tester-feedback-verification.md). Bản mới giữ A+, chỉ thêm snapshot chẩn đoán read-only và extension lưu/copy nhận xét. Hash release mới nằm trong báo cáo đó; kết quả nghe thực tế vẫn mở.
+
+- [Đối chiếu sau v0.6.0 và kế hoạch sửa lỗi trước khi nghiệm thu P3](../plans/2027-01-02-stabilization.md).

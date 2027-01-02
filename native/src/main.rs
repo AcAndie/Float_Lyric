@@ -377,3 +377,6 @@ fn main() -> windows::core::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod audit_repro;

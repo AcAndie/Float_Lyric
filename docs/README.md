@@ -1,5 +1,9 @@
 # Float Lyric · Tra cứu kỹ thuật
 
+## Sau v0.6.0 · Kế hoạch sửa lỗi và tổ chức lại mã
+
+[Kế hoạch tổng hợp, kiểm chứng và bản đồ tách file](superpowers/plans/2027-01-02-stabilization.md) · [Báo cáo Antigravity](superpowers/reports/audit-antigravity.md). Chưa triển khai sửa runtime.
+
 [Changelog](CHANGELOG.md) · Mỗi thay đổi quan trọng nối từ vấn đề đến quyết định, triển khai và kiểm chứng.
 
 ## Project 2.5 · Đồng bộ lời thích ứng

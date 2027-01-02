@@ -223,3 +223,5 @@ Nhật ký bổ sung: test CJK đầu tiên giả định 5 từ và fail (parse
 - [ ] Tiếp tục P3 nghe thật bằng báo cáo người dùng, lọc upstream (sai bài, lời, loop/rate) khỏi nhịp trong câu. Không ghi raw báo cáo người dùng vào docs.
 
 - [x] Chuẩn bị bản v0.6.0 cho người dùng thử, gồm A+ và nhật ký phản hồi. [Plan release](2027-01-02-release-v0.6.0.md) · [Kiểm chứng](../reports/2027-01-02-release-v0.6.0-verification.md). Xác nhận 222 test, Clippy/JS, build/ZIP cục bộ; chưa push/tag vì quyền Git/DNS, chưa xác nhận release online. P3 chưa nghiệm thu nghe/hiệu năng.
+
+- [Đối chiếu sau v0.6.0 và kế hoạch sửa lỗi trước khi nghiệm thu P3](2027-01-02-stabilization.md).

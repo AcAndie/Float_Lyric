@@ -87,3 +87,5 @@ HEAD `c6ba916`, working tree chứa P3 và R1–R3 trước đó. Nguồn: phả
 **Kiểm chứng build R2b:** suite 220/220, Clippy pass, release pass (1m54s). File `native/target/release/float-lyric.exe`, 2.413.056 byte, SHA256 `1BCE80EC88919B8D9306BBD913F2D1588D6D9812673B554AFFD726B12384F2B1`. HEAD `c6ba916`, working tree chưa commit, không chạy app hoặc xóa cache. [Report P2.5](../reports/2027-01-01-project2.5-verification.md) · [report P3](../reports/2027-01-01-project3-verification.md). Nghiệm thu thủ công vẫn mở.
 
 - 2027-01-02: ghi nhận [quyết định phối hợp Hybrid CC–DSP](../decisions/2027-01-01-adaptive-pacing-scope.md) cho P3: Hybrid ưu tiên nội dung và mốc xác minh, DSP đề xuất nhịp nội suy khi đủ tin cậy; xung đột lớn không cưỡng ép đồng bộ. Chưa triển khai; [plan P3](../plans/2027-01-01-project3-adaptive-pacing.md) và [report](../reports/2027-01-01-project3-verification.md) giữ trạng thái chưa hoàn tất.
+
+- [Đối chiếu sau v0.6.0 và kế hoạch sửa lỗi trước khi nghiệm thu P3](../plans/2027-01-02-stabilization.md).
