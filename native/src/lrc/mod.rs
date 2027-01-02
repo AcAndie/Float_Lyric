@@ -1639,6 +1639,12 @@ fn collect_xml_text(node: roxmltree::Node<'_, '_>, out: &mut String) {
                 out.push_str(t);
             }
         } else if child.is_element() {
+            if child.tag_name().name().eq_ignore_ascii_case("br") {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                continue;
+            }
             let role = xml_ttm_role(child);
             if matches!(role, Some("x-translation" | "x-roman" | "x-bg")) {
                 continue;
@@ -1651,6 +1657,165 @@ fn collect_xml_text(node: roxmltree::Node<'_, '_>, out: &mut String) {
 fn xml_ttm_role<'a>(node: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
     node.attribute((TTM_NS, "role"))
         .or_else(|| node.attributes().find(|a| a.name() == "role").map(|a| a.value()))
+}
+
+struct TtmlParagraphAcc {
+    raw_tokens: Vec<(String, f64, f64)>,
+    full_text: String,
+    leading_text: String,
+    translations: Vec<(Option<String>, String)>,
+    roman: Option<String>,
+}
+
+impl TtmlParagraphAcc {
+    fn push_space_break(&mut self) {
+        if let Some(last) = self.raw_tokens.last_mut() {
+            if !last.0.ends_with(' ') {
+                last.0.push(' ');
+            }
+        }
+        if !self.full_text.is_empty() && !self.full_text.ends_with(' ') {
+            self.full_text.push(' ');
+        }
+    }
+
+    fn walk_children(&mut self, parent: roxmltree::Node<'_, '_>) {
+        for child in parent.children() {
+            if child.is_text() {
+                let Some(gap) = child.text() else {
+                    continue;
+                };
+                if gap.is_empty() {
+                    continue;
+                }
+                let has_leading_ws = gap.chars().next().is_some_and(char::is_whitespace);
+                let has_trailing_ws = gap.chars().next_back().is_some_and(char::is_whitespace);
+                let trimmed = gap.trim();
+                if self.raw_tokens.is_empty() {
+                    if !trimmed.is_empty() {
+                        if !self.leading_text.is_empty() && has_leading_ws && !self.leading_text.ends_with(' ') {
+                            self.leading_text.push(' ');
+                        }
+                        self.leading_text.push_str(trimmed);
+                        if has_trailing_ws {
+                            self.leading_text.push(' ');
+                        }
+                    }
+                } else {
+                    if !trimmed.is_empty() {
+                        if has_leading_ws {
+                            self.push_space_break();
+                        }
+                        if let Some(last) = self.raw_tokens.last_mut() {
+                            last.0.push_str(trimmed);
+                        }
+                        self.full_text.push_str(trimmed);
+                        if has_trailing_ws {
+                            self.push_space_break();
+                        }
+                    } else if gap.chars().any(char::is_whitespace) {
+                        self.push_space_break();
+                    }
+                }
+                continue;
+            }
+
+            if !child.is_element() {
+                continue;
+            }
+            let tag = child.tag_name().name();
+            if tag.eq_ignore_ascii_case("br") {
+                self.push_space_break();
+                continue;
+            }
+            if tag != "span" {
+                continue;
+            }
+
+            match xml_ttm_role(child) {
+                Some("x-translation") => {
+                    let mut buf = String::new();
+                    for sub in child.descendants().filter(|d| d.is_text()) {
+                        if let Some(t) = sub.text() {
+                            buf.push_str(t);
+                        }
+                    }
+                    let clean = clean_display_line(&buf);
+                    if !clean.is_empty() {
+                        let lang = xml_lang_attr(child).map(str::to_string);
+                        self.translations.push((lang, clean));
+                    }
+                    continue;
+                }
+                Some("x-roman") => {
+                    let mut buf = String::new();
+                    for sub in child.descendants().filter(|d| d.is_text()) {
+                        if let Some(t) = sub.text() {
+                            buf.push_str(t);
+                        }
+                    }
+                    let clean = clean_display_line(&buf);
+                    if !clean.is_empty() && self.roman.is_none() {
+                        self.roman = Some(clean);
+                    }
+                    continue;
+                }
+                Some("x-bg") => {
+                    // Cleanly skips entire nested background-vocal subtree without breaking outer <p>!
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some(ws) = child.attribute("begin").and_then(parse_ttml_time) {
+                let we = child
+                    .attribute("end")
+                    .and_then(parse_ttml_time)
+                    .unwrap_or(ws + 0.35)
+                    .max(ws + 0.08);
+                let mut text_piece = String::new();
+                collect_xml_text(child, &mut text_piece);
+                if !text_piece.is_empty() {
+                    if !self.leading_text.is_empty() {
+                        let prefix = std::mem::take(&mut self.leading_text);
+                        text_piece.insert_str(0, &prefix);
+                    }
+                    self.full_text.push_str(&text_piece);
+                    self.raw_tokens.push((text_piece, ws, we));
+                }
+            } else {
+                // Recurse into untimed wrapper <span> (e.g. <span style="s1"><span begin=...>...)
+                self.walk_children(child);
+            }
+        }
+    }
+}
+
+/// Shared primary-lyric extractor for TTML used by both scoring/language detection and line counting,
+/// guaranteeing the exact same `x-translation` / `x-roman` / `x-bg` exclusion rule as `parse_ttml_full`.
+pub(crate) fn extract_ttml_primary_lines(ttml_xml: &str) -> Option<Vec<String>> {
+    let cleaned_xml = ttml_xml.trim_start_matches('\u{feff}').trim();
+    let doc = roxmltree::Document::parse(cleaned_xml).ok()?;
+    let p_nodes: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "p")
+        .collect();
+    let has_timed_p = p_nodes
+        .iter()
+        .any(|p| p.attribute("begin").and_then(parse_ttml_time).is_some());
+    let mut out = Vec::new();
+    for p_node in p_nodes {
+        if has_timed_p && p_node.attribute("begin").and_then(parse_ttml_time).is_none() {
+            continue;
+        }
+        let mut buf = String::new();
+        collect_xml_text(p_node, &mut buf);
+        let display = clean_display_line(&buf);
+        if !display.is_empty() {
+            out.push(display);
+        }
+    }
+    Some(out)
 }
 
 /// Parses Apple Music / **AMLL TTML** syllable-synced XML lyrics via `roxmltree`,
@@ -1679,93 +1844,22 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
             .unwrap_or(line_start + 3.5)
             .max(line_start + 0.35);
 
-        let mut raw_tokens: Vec<(String, f64, f64)> = Vec::new();
-        let mut full_text = String::new();
-        let mut translations: Vec<(Option<String>, String)> = Vec::new();
-        let mut roman: Option<String> = None;
-        let mut found_span = false;
+        let mut acc = TtmlParagraphAcc {
+            raw_tokens: Vec::new(),
+            full_text: String::new(),
+            leading_text: String::new(),
+            translations: Vec::new(),
+            roman: None,
+        };
+        acc.walk_children(p_node);
 
-        for child in p_node.children() {
-            if child.is_text() {
-                if found_span {
-                    if let Some(gap) = child.text() {
-                        if gap.chars().any(char::is_whitespace) {
-                            if let Some(last) = raw_tokens.last_mut() {
-                                if !last.0.ends_with(' ') {
-                                    last.0.push(' ');
-                                }
-                            }
-                            if !full_text.ends_with(' ') && !full_text.is_empty() {
-                                full_text.push(' ');
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if !child.is_element() || child.tag_name().name() != "span" {
-                continue;
-            }
-
-            match xml_ttm_role(child) {
-                Some("x-translation") => {
-                    let mut buf = String::new();
-                    for sub in child.descendants().filter(|d| d.is_text()) {
-                        if let Some(t) = sub.text() {
-                            buf.push_str(t);
-                        }
-                    }
-                    let clean = clean_display_line(&buf);
-                    if !clean.is_empty() {
-                        let lang = xml_lang_attr(child).map(str::to_string);
-                        translations.push((lang, clean));
-                    }
-                    continue;
-                }
-                Some("x-roman") => {
-                    let mut buf = String::new();
-                    for sub in child.descendants().filter(|d| d.is_text()) {
-                        if let Some(t) = sub.text() {
-                            buf.push_str(t);
-                        }
-                    }
-                    let clean = clean_display_line(&buf);
-                    if !clean.is_empty() && roman.is_none() {
-                        roman = Some(clean);
-                    }
-                    continue;
-                }
-                Some("x-bg") => {
-                    // Cleanly skips entire nested background-vocal subtree without breaking outer <p>!
-                    continue;
-                }
-                _ => {}
-            }
-
-            if let Some(ws) = child.attribute("begin").and_then(parse_ttml_time) {
-                let we = child
-                    .attribute("end")
-                    .and_then(parse_ttml_time)
-                    .unwrap_or(ws + 0.35)
-                    .max(ws + 0.08);
-                let mut text_piece = String::new();
-                collect_xml_text(child, &mut text_piece);
-                if !text_piece.is_empty() {
-                    found_span = true;
-                    full_text.push_str(&text_piece);
-                    raw_tokens.push((text_piece, ws, we));
-                }
-            }
-        }
-
-        let words = if !raw_tokens.is_empty() {
-            group_timed_syllables(raw_tokens)
+        let words = if !acc.raw_tokens.is_empty() {
+            group_timed_syllables(acc.raw_tokens)
         } else {
             let mut plain_buf = String::new();
             collect_xml_text(p_node, &mut plain_buf);
             let plain_p = clean_display_line(&plain_buf);
-            full_text = plain_p.clone();
+            acc.full_text = plain_p.clone();
             let ws = split_line_into_words(&plain_p);
             if ws.is_empty() {
                 Vec::new()
@@ -1782,7 +1876,8 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
             }
         };
 
-        if words.is_empty() {
+        let display = clean_display_line(&acc.full_text);
+        if display.is_empty() || words.is_empty() {
             continue;
         }
 
@@ -1790,19 +1885,16 @@ pub fn parse_ttml_full(ttml_xml: &str) -> SyncedLyrics {
         let line_idx = lines.len();
         push_line_bubbles(&mut bubbles, &mut global_idx, line_idx, words);
 
-        let display = clean_display_line(&full_text);
-        let secondary = select_best_ttml_secondary(&display, &translations, roman)
+        let secondary = select_best_ttml_secondary(&display, &acc.translations, acc.roman)
             .filter(|s| *s != display);
-        if !display.is_empty() {
-            lines.push(SyncedLine {
-                start_time: line_start,
-                end_time: line_end,
-                text: display,
-                secondary,
-                word_start_idx,
-                word_end_idx: bubbles.len(),
-            });
-        }
+        lines.push(SyncedLine {
+            start_time: line_start,
+            end_time: line_end,
+            text: display,
+            secondary,
+            word_start_idx,
+            word_end_idx: bubbles.len(),
+        });
     }
 
     let mut synced = SyncedLyrics { bubbles, lines };

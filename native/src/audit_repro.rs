@@ -38,37 +38,79 @@ fn make_cue(start_sec: f64, dur_sec: f64, text: &str) -> YoutubeCaptionCue {
 }
 
 #[test]
-fn repro_b1_amll_ttml_with_zh_translation_is_hard_rejected_before_xml_lang_filter() {
-    // Synthetic Vietnamese TTML with standard AMLL zh-Hans x-translation spans
-    let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
-        <p begin="00:05.000" end="00:09.000"><span begin="00:05.000" end="00:09.000">Đêm nay trời xanh</span><span ttm:role="x-translation" xml:lang="zh-Hans">今晚天空蔚蓝</span></p>
-        <p begin="00:10.000" end="00:14.000"><span begin="00:10.000" end="00:14.000">Ánh sáng nhẹ trôi</span><span ttm:role="x-translation" xml:lang="zh-Hans">光芒轻轻飘过</span></p>
-        <p begin="00:15.000" end="00:19.000"><span begin="00:15.000" end="00:19.000">Gió thổi qua sông</span><span ttm:role="x-translation" xml:lang="zh-Hans">微风吹过河面</span></p>
-        <p begin="00:20.000" end="00:24.000"><span begin="00:20.000" end="00:24.000">Mùa thu bình yên</span><span ttm:role="x-translation" xml:lang="zh-Hans">宁静的秋天啊</span></p>
+fn test_c1_amll_ttml_monolingual_translation_roman_and_wrong_language_gate() {
+    let mono = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+        <p begin="00:05.000" end="00:09.000"><span begin="00:05.000" end="00:07.000">Đêm nay</span> <span begin="00:07.000" end="00:09.000">trời xanh</span></p>
+        <p begin="00:10.000" end="00:14.000"><span begin="00:10.000" end="00:12.000">Ánh sáng</span> <span begin="00:12.000" end="00:14.000">nhẹ trôi</span></p>
+        <p begin="00:15.000" end="00:19.000"><span begin="00:15.000" end="00:17.000">Gió thổi</span> <span begin="00:17.000" end="00:19.000">qua sông</span></p>
+        <p begin="00:20.000" end="00:24.000"><span begin="00:20.000" end="00:22.000">Mùa thu</span> <span begin="00:22.000" end="00:24.000">bình yên</span></p>
+    </div></body></tt>"#;
+
+    let with_zh_trans = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+        <p begin="00:05.000" end="00:09.000"><span begin="00:05.000" end="00:07.000">Đêm nay</span> <span begin="00:07.000" end="00:09.000">trời xanh</span><span ttm:role="x-translation" xml:lang="zh-Hans">今晚天空蔚蓝</span></p>
+        <p begin="00:10.000" end="00:14.000"><span begin="00:10.000" end="00:12.000">Ánh sáng</span> <span begin="00:12.000" end="00:14.000">nhẹ trôi</span><span ttm:role="x-translation" xml:lang="zh-Hans">光芒轻轻飘过</span></p>
+        <p begin="00:15.000" end="00:19.000"><span begin="00:15.000" end="00:17.000">Gió thổi</span> <span begin="00:17.000" end="00:19.000">qua sông</span><span ttm:role="x-translation" xml:lang="zh-Hans">微风吹过河面</span></p>
+        <p begin="00:20.000" end="00:24.000"><span begin="00:20.000" end="00:22.000">Mùa thu</span> <span begin="00:22.000" end="00:24.000">bình yên</span><span ttm:role="x-translation" xml:lang="zh-Hans">宁静的秋天啊</span></p>
+    </div></body></tt>"#;
+
+    let with_roman_and_en = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+        <p begin="00:05.000" end="00:09.000"><span begin="00:05.000" end="00:07.000">Đêm nay</span> <span begin="00:07.000" end="00:09.000">trời xanh</span><span ttm:role="x-roman">dem nay troi xanh</span><span ttm:role="x-translation" xml:lang="en">Blue sky tonight</span></p>
+        <p begin="00:10.000" end="00:14.000"><span begin="00:10.000" end="00:12.000">Ánh sáng</span> <span begin="00:12.000" end="00:14.000">nhẹ trôi</span><span ttm:role="x-roman">anh sang nhe troi</span><span ttm:role="x-translation" xml:lang="en">Light drifts softly</span></p>
+        <p begin="00:15.000" end="00:19.000"><span begin="00:15.000" end="00:17.000">Gió thổi</span> <span begin="00:17.000" end="00:19.000">qua sông</span><span ttm:role="x-roman">gio thoi qua song</span><span ttm:role="x-translation" xml:lang="en">Wind across river</span></p>
+        <p begin="00:20.000" end="00:24.000"><span begin="00:20.000" end="00:22.000">Mùa thu</span> <span begin="00:22.000" end="00:24.000">bình yên</span><span ttm:role="x-roman">mua thu binh yen</span><span ttm:role="x-translation" xml:lang="en">Peaceful autumn</span></p>
+    </div></body></tt>"#;
+
+    // Multi-line XML header on a Chinese-primary TTML must NOT leak Latin attrs to fool detector!
+    let wrong_lang_primary = r#"<tt
+        xmlns="http://www.w3.org/ns/ttml"
+        xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+        xmlns:itunes="http://music.apple.com/lyric_ttml_internal"><body><div>
+        <p begin="00:05.000" end="00:09.000"><span begin="00:05.000" end="00:09.000">今晚天空蔚蓝</span></p>
+        <p begin="00:10.000" end="00:14.000"><span begin="00:10.000" end="00:14.000">光芒轻轻飘过</span></p>
+        <p begin="00:15.000" end="00:19.000"><span begin="00:15.000" end="00:19.000">微风吹过河面</span></p>
+        <p begin="00:20.000" end="00:24.000"><span begin="00:20.000" end="00:24.000">宁静的秋天啊</span></p>
     </div></body></tt>"#;
 
     let empty = HashSet::new();
-    let detected = detect_script_lang(ttml);
-    let penalty = lyric_language_penalty(ttml, "Đêm Nay Trời Xanh", ScriptLang::Vietnamese, "vi", &empty);
-    let score = score_lyric_candidate(
-        1.0,
-        Some(1.0),
-        true,
-        Some(180.0),
-        Some(180.0),
-        "Đêm Nay Trời Xanh",
-        ttml,
-        &empty,
-        ScriptLang::Vietnamese,
-        "vi",
-    );
+    let score_for = |body: &str| {
+        score_lyric_candidate(
+            1.0,
+            Some(1.0),
+            true,
+            Some(180.0),
+            Some(180.0),
+            "Đêm Nay Trời Xanh",
+            body,
+            &empty,
+            ScriptLang::Vietnamese,
+            "vi",
+        )
+    };
 
-    println!("[REPRO B1] detected={detected:?} penalty={penalty} score={score:?}");
-    // BUG: strip_lyric_markup keeps x-translation Hanzi text, misclassifying Vietnamese TTML as Chinese
-    // and applying a -900 penalty so score_lyric_candidate returns None before parse_ttml_full runs.
-    assert_eq!(detected, ScriptLang::Chinese);
-    assert!(penalty >= 900.0);
-    assert!(score.is_none());
+    // 1..3: Monolingual, zh-Hans translation, and roman + en translation all score identically and preserve timings!
+    let s_mono = score_for(mono).expect("monolingual Vietnamese TTML must be accepted");
+    let s_zh = score_for(with_zh_trans).expect("Vietnamese TTML with zh-Hans x-translation must be accepted");
+    let s_en = score_for(with_roman_and_en).expect("Vietnamese TTML with x-roman + en must be accepted");
+    assert_eq!(detect_script_lang(mono), ScriptLang::Vietnamese);
+    assert_eq!(detect_script_lang(with_zh_trans), ScriptLang::Vietnamese);
+    assert_eq!(detect_script_lang(with_roman_and_en), ScriptLang::Vietnamese);
+    assert!((s_mono - s_zh).abs() < 1e-6);
+    assert!((s_mono - s_en).abs() < 1e-6);
+
+    // End-to-end candidate -> parse preserves exact word timing and secondary selection
+    let parsed_zh = crate::lrc::parse_any_lyrics(with_zh_trans, crate::lrc::LyricFormat::Ttml, None, 180.0);
+    assert_eq!(parsed_zh.lines.len(), 4);
+    assert_eq!(parsed_zh.lines[0].text, "Đêm nay trời xanh");
+    assert_eq!(parsed_zh.lines[0].secondary, None, "Unsolicited zh-Hans dropped for Vietnamese track");
+    assert!((parsed_zh.bubbles[parsed_zh.lines[0].word_start_idx].start_time - 5.0).abs() < 0.01);
+
+    let parsed_en = crate::lrc::parse_any_lyrics(with_roman_and_en, crate::lrc::LyricFormat::Ttml, None, 180.0);
+    assert_eq!(parsed_en.lines[0].secondary.as_deref(), Some("Blue sky tonight"));
+
+    // 4: Truly wrong-language primary TTML must STILL be rejected!
+    assert_eq!(detect_script_lang(wrong_lang_primary), ScriptLang::Chinese);
+    assert!(lyric_language_penalty(wrong_lang_primary, "Đêm Nay Trời Xanh", ScriptLang::Vietnamese, "vi", &empty) >= 900.0);
+    assert!(score_for(wrong_lang_primary).is_none());
 }
 
 #[test]
@@ -388,10 +430,6 @@ fn repro_lrc_parser_and_export_bugs() {
     let off_lines =
         parse_lrc_lines("[offset:+6000]\n[00:01.00] Line One\n[00:03.00] Line Two\n[00:05.00] Line Three");
 
-    // 18: TTML drops inter-span punctuation and glues <br/> words
-    let ttml_punct = r#"<tt><body><div><p begin="00:01" end="00:04"><span begin="00:01" end="00:02">Alpha</span>, <span begin="00:02" end="00:04">bravo</span>!</p><p begin="00:05" end="00:08">Alpha<br/>bravo</p></div></body></tt>"#;
-    let ttml_parsed = parse_ttml_full(ttml_punct);
-
     // 19: Thai tone marks (Mai Ek U+0E48 / Mai Tho U+0E49) shatter words into space-separated fragments;
     // Hebrew Niqqud & Arabic Harakat are not stripped so vocalized vs unvocalized forms never match.
     let th_tone = align_tokens("ไม่ก้าว");
@@ -401,11 +439,9 @@ fn repro_lrc_parser_and_export_bugs() {
     let ar_plain = align_tokens("محمد");
 
     println!(
-        "[REPRO PARSER] a2={a2_words:?} | yrc_l0={yrc_line0_words:?} | plain_dups={same_start_tail} | cjk_rt='{}' | offset_lines={} | ttml=('{}','{}') | th={th_tone:?} he_eq={} ar_eq={}",
+        "[REPRO PARSER] a2={a2_words:?} | yrc_l0={yrc_line0_words:?} | plain_dups={same_start_tail} | cjk_rt='{}' | offset_lines={} | th={th_tone:?} he_eq={} ar_eq={}",
         cjk_roundtrip.lines[0].text,
         off_lines.len(),
-        ttml_parsed.lines[0].text,
-        ttml_parsed.lines[1].text,
         he_vocalized == he_plain,
         ar_vocalized == ar_plain
     );
@@ -416,11 +452,39 @@ fn repro_lrc_parser_and_export_bugs() {
     assert_eq!(cjk_roundtrip.lines[0].text, "夜空 中最 亮的星");
     assert_eq!(off_lines.len(), 1);
     assert_eq!(off_lines[0].secondary.as_deref(), Some("Line Two"));
-    assert_eq!(ttml_parsed.lines[0].text, "Alpha bravo");
-    assert_eq!(ttml_parsed.lines[1].text, "Alphabravo");
     assert_eq!(th_tone, vec!["ไม", "ก", "าว"]);
     assert_ne!(he_vocalized, he_plain);
     assert_ne!(ar_vocalized, ar_plain);
+}
+
+#[test]
+fn test_ttml_punctuation_br_nested_spans_and_instrumental_symbol() {
+    let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><head><metadata><param name="p1"/></metadata></head><body><div>
+        <p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:02.000">Alpha</span>, <span begin="00:02.000" end="00:04.000">bravo</span>!</p>
+        <p begin="00:05.000" end="00:08.000">Alpha<br/>bravo</p>
+        <p begin="00:09.000" end="00:12.000"><span style="s1"><span begin="00:09.000" end="00:10.200">Gamma</span> <span begin="00:10.400" end="00:12.000">delta</span></span></p>
+        <p begin="00:13.000" end="00:14.000"><span begin="00:13.000" end="00:14.000">♪</span></p>
+        <p begin="00:15.000" end="00:18.000"><span begin="00:15.000" end="00:16.500">Epsilon</span> <span begin="00:16.500" end="00:18.000">zeta</span></p>
+    </div></body></tt>"#;
+
+    let parsed = parse_ttml_full(ttml);
+    assert_eq!(parsed.lines.len(), 4, "♪ line must not create a line or orphan bubble");
+    assert_eq!(parsed.lines[0].text, "Alpha, bravo!");
+    assert_eq!(parsed.lines[1].text, "Alpha bravo");
+    assert_eq!(parsed.lines[2].text, "Gamma delta");
+    // Nested wrapper <span> must preserve word-level timestamps (10.4s for 'delta', NOT uniform 10.5s!)
+    let delta_b = &parsed.bubbles[parsed.lines[2].word_start_idx + 1];
+    assert_eq!(delta_b.text, "delta");
+    assert!((delta_b.start_time - 10.4).abs() < 0.01, "nested span lost timing: {}", delta_b.start_time);
+    // Line after ♪ must NOT contain an orphaned '♪' bubble
+    let l3_words: Vec<&str> = parsed.bubbles
+        [parsed.lines[3].word_start_idx..parsed.lines[3].word_end_idx]
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect();
+    assert_eq!(l3_words, vec!["Epsilon", "zeta"]);
+    // count_meaningful_lyric_lines must ignore <param> and count only the 4 real <p> lines
+    assert_eq!(crate::providers::metadata::count_meaningful_lyric_lines(ttml), 4);
 }
 
 #[test]

@@ -223,8 +223,28 @@ pub fn is_vietnamese_diacritic(ch: char) -> bool {
     )
 }
 
-/// Strips LRC/YRC/KRC/TTML timestamp/tag markup so script analysis examines real lyric text only.
+/// Strips LRC/YRC/KRC/TTML timestamp/tag markup so script analysis examines real primary lyric text only.
 fn strip_lyric_markup(raw: &str) -> String {
+    // Share the exact TTML primary-line extractor with `parse_ttml_full` so `x-translation`,
+    // `x-roman`, `x-bg`, and multi-line XML attributes never pollute language detection.
+    if raw.contains("<tt") && raw.contains("<p") {
+        if let Some(lines) = crate::lrc::extract_ttml_primary_lines(raw) {
+            let mut out = String::with_capacity(raw.len().min(2048));
+            for line in lines {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                for ch in line.chars() {
+                    if out.len() >= 1800 {
+                        return out;
+                    }
+                    out.push(ch);
+                }
+            }
+            return out;
+        }
+    }
+
     let mut out = String::with_capacity(raw.len().min(2048));
     let mut in_sq = false;
     let mut in_ang = false;
@@ -619,34 +639,23 @@ pub fn count_meaningful_lyric_lines(raw: &str) -> usize {
     }
 
     if trimmed_raw.contains("<tt") && trimmed_raw.contains("<p") {
-        let mut count = 0usize;
-        let mut rest = trimmed_raw;
-        while let Some(p_start) = rest.find("<p") {
-            let after_p = &rest[p_start + 2..];
-            let Some(tag_end) = after_p.find('>') else {
-                break;
-            };
-            let content_start = &after_p[tag_end + 1..];
-            let Some(p_close) = content_start.find("</p>") else {
-                break;
-            };
-            let inner = strip_line_timing_tags(&content_start[..p_close]);
-            let t = inner.trim();
-            let alpha_count = t
-                .chars()
-                .filter(|c| {
-                    c.is_alphanumeric()
-                        || is_cjk_char(*c)
-                        || is_hangul(*c)
-                        || is_hiragana_or_katakana(*c)
+        if let Some(lines) = crate::lrc::extract_ttml_primary_lines(trimmed_raw) {
+            return lines
+                .into_iter()
+                .filter(|t| {
+                    let alpha_count = t
+                        .chars()
+                        .filter(|c| {
+                            c.is_alphanumeric()
+                                || is_cjk_char(*c)
+                                || is_hangul(*c)
+                                || is_hiragana_or_katakana(*c)
+                        })
+                        .count();
+                    alpha_count >= 2 && !is_credit_or_meta_line(t)
                 })
                 .count();
-            if alpha_count >= 2 && !is_credit_or_meta_line(t) {
-                count += 1;
-            }
-            rest = &content_start[p_close + 4..];
         }
-        return count;
     }
 
     let mut count = 0usize;
